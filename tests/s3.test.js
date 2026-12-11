@@ -101,6 +101,51 @@ test('GET 校验 ETag 和文件长度；过期的 PUT 不重试覆盖',async () 
   client.request = async () => ({status:412,text:'<Error><Code>PreconditionFailed</Code></Error>'});
   await assert.rejects(client.put('a',bytes),/412/);
 });
+test('DELETE 先验证服务执行 If-Match，再携带预览 ETag 删除目标', async () => {
+  const seen = [];
+  let present = true;
+  const client = new S3(settings, credentials, async req => {
+    const path = decodeURIComponent(new URL(req.url).pathname);
+    seen.push(req.method + ' ' + path);
+    if (path.endsWith('/probe-v1')) {
+      if (req.method === 'PUT') {
+        assert.equal(req.headers['if-none-match'], '*');
+        return { status: 412 };
+      }
+      assert.match(req.headers['if-match'], /invalid-etag/);
+      return { status: 412 };
+    }
+    assert.equal(req.method, 'DELETE');
+    assert.equal(req.headers['if-match'], tag);
+    assert.match(req.headers.authorization, /SignedHeaders=[^,]*if-match/);
+    assert.equal(req.body, undefined);
+    return { status: path.endsWith('/还在.md') ? 412 : 204 };
+  });
+  await assert.rejects(client.remove('还在.md', { etag: tag }), /412/);
+  await assert.rejects(client.remove('已恢复.md', { etag: tag }, () => {
+    if (present) throw Error('本地文件已变更');
+  }), /本地文件已变更/);
+  present = false;
+  await client.remove('已恢复.md', { etag: tag }, () => assert.equal(present, false));
+  assert.deepEqual(seen, [
+    'PUT /api/notes-bucket/obsidian/生活/.vault-s3-sync/probe-v1',
+    'DELETE /api/notes-bucket/obsidian/生活/.vault-s3-sync/probe-v1',
+    'DELETE /api/notes-bucket/obsidian/生活/还在.md',
+    'DELETE /api/notes-bucket/obsidian/生活/已恢复.md'
+  ]);
+});
+test('存储服务忽略删除条件时，实际文件不会收到 DELETE', async () => {
+  let calls = 0;
+  const client = new S3(settings, credentials, async req => {
+    calls++;
+    assert.ok(new URL(req.url).pathname.endsWith('/.vault-s3-sync/probe-v1'));
+    return { status: req.method === 'PUT' ? 200 : 204 };
+  });
+  await assert.rejects(client.remove('note.md', { etag: '*' }), /ETag/);
+  assert.equal(calls, 0);
+  await assert.rejects(client.remove('note.md', { etag: tag }), /If-Match 条件删除/);
+  assert.equal(calls, 2);
+});
 test('AWS 区域、虚拟主机、独立远端目录', () => {
   assert.equal(destination({...settings,endpoint:'',region:'cn-north-1',pathStyle:false}).root,'https://notes-bucket.s3.cn-north-1.amazonaws.com.cn');
   assert.throws(() => destination({...settings,prefix:''}));

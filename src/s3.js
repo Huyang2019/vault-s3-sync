@@ -1,6 +1,9 @@
 import { AwsV4Signer } from 'aws4fetch';
 import SparkMD5 from 'spark-md5';
 
+const WRITE_PROBE = '.vault-s3-sync/probe-v1';
+const PROBE_MISMATCH = '"vault-s3-sync-invalid-etag"';
+
 export async function sha256(bytes) {
   const digest = await crypto.subtle.digest('SHA-256', bytes);
   return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
@@ -147,14 +150,29 @@ export class S3 {
       return;
     }
     // Probe only a reserved marker. Some compatible services silently ignore preconditions.
-    const marker = '.vault-s3-sync/probe-v1';
-    const probe = headers => this.send('PUT', marker, { headers, body: new ArrayBuffer(0) });
+    const probe = headers => this.send('PUT', WRITE_PROBE, { headers, body: new ArrayBuffer(0) });
     const create = { 'if-none-match': '*' };
     const first = await probe(create);
     expected(first, [200, 201, 204, 412]);
     if (first.status !== 412 && (await probe(create)).status !== 412) throw Error('服务未执行 If-None-Match 条件，已暂停上传。');
-    const mismatch = await probe({ 'if-match': '"vault-s3-sync-invalid-etag"' });
+    const mismatch = await probe({ 'if-match': PROBE_MISMATCH });
     if (mismatch.status !== 412) throw Error('服务未执行 If-Match 条件，已暂停上传。');
+  }
+
+  async remove(path, item, beforeDelete = () => {}) {
+    if (this.oss) return this.removeOssVersion(path, item, beforeDelete);
+    if (!/^"[!#-~]+"$/.test(item.etag)) throw Error('云端 ETag 无法用于条件删除。');
+    if (!this.deleteVerified) {
+      const marker = await this.send('PUT', WRITE_PROBE, { headers: { 'if-none-match': '*' }, body: new ArrayBuffer(0) });
+      expected(marker, [200, 201, 204, 412]);
+      const probe = await this.send('DELETE', WRITE_PROBE, { headers: { 'if-match': PROBE_MISMATCH } });
+      if (probe.status === 403) throw Error('需要 s3:DeleteObject 权限才能删除云端文件。');
+      if (probe.status !== 412) throw Error('服务未能验证 If-Match 条件删除（S3 ' + probe.status + '），已暂停云端删除。');
+      this.deleteVerified = true;
+    }
+    await beforeDelete();
+    const res = await this.send('DELETE', path, { headers: { 'if-match': item.etag } });
+    expected(res, [204]);
   }
 
   async checkOssVersioning() {
@@ -224,20 +242,42 @@ export class S3 {
     if (current.etag !== etag || current.size !== bytes.byteLength) {
       throw Error('OSS 写入后的 ETag 或大小不符，请核对版本历史。');
     }
-    if (parent?.id !== before?.id) {
-      // An intervening writer won the race. Remove only our own just-created version.
-      // Addressing the version ID also protects any newer writer that arrives during rollback.
-      let undone;
-      try {
-        undone = await this.send('DELETE', path, { query: { versionId: id } });
-      } catch { /* An ambiguous response must not be reported as a successful rollback. */ }
-      if (!undone || ![200, 204].includes(undone.status) || versionId(undone) !== id) {
-        throw Error('OSS 发生并发写入，撤回结果未确认。请在版本历史中核对本次版本 ' + id +
-          ' 和并发版本 ' + (parent?.id || '（目标已变化）') + '。');
-      }
-      throw Error('OSS 发生并发写入，已撤回本次版本并保留其他设备的改动，请重新预览。');
-    }
+    if (parent?.id !== before?.id) await this.undoOssVersion(path, id, parent?.id, '写入');
     return current.etag;
+  }
+
+  async removeOssVersion(path, item, beforeDelete) {
+    await this.checkOssVersioning();
+    const [before] = await this.ossVersions(path);
+    if (!before || before.deleted || before.etag !== item.etag || before.size !== item.size) {
+      throw Error('OSS 远端文件已变更，请重新预览。');
+    }
+    await beforeDelete();
+    const res = await this.send('DELETE', path);
+    if (res.status === 403) throw Error('需要 oss:DeleteObject 权限才能删除云端文件。');
+    expected(res, [204]);
+    const id = versionId(res);
+    const marker = header(res, 'x-oss-delete-marker') || header(res, 'x-amz-delete-marker');
+    if (!id || id === 'null' || id === before.id || marker !== 'true') {
+      throw Error('OSS 删除回执缺少有效的删除标记，请核对桶的版本历史。');
+    }
+    const [current, parent] = await this.ossVersions(path);
+    if (current?.id !== id || !current.deleted || parent?.id !== before.id) {
+      await this.undoOssVersion(path, id, current?.id === id ? parent?.id : current?.id, '删除');
+    }
+  }
+
+  async undoOssVersion(path, id, concurrentId, operation) {
+    // Address only our version so rollback protects newer writes as well.
+    let undone;
+    try {
+      undone = await this.send('DELETE', path, { query: { versionId: id } });
+    } catch { /* An ambiguous response must not be reported as a successful rollback. */ }
+    if (!undone || ![200, 204].includes(undone.status) || versionId(undone) !== id) {
+      throw Error('OSS 发生并发' + operation + '，撤回结果未确认。请在版本历史中核对本次版本 ' + id +
+        ' 和并发版本 ' + (concurrentId || '（目标已变化）') + '。');
+    }
+    throw Error('OSS 发生并发' + operation + '，已撤回本次版本并保留其他设备的改动，请重新预览。');
   }
 }
 

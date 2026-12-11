@@ -1,5 +1,5 @@
 import { FileSystemAdapter, normalizePath, Platform, TFile, TFolder } from 'obsidian';
-import { BACKUPS, LIMIT } from './sync.js';
+import { BACKUPS } from './sync.js';
 import { sha256 } from './s3.js';
 import { digestBytes } from './digests.js';
 
@@ -23,13 +23,16 @@ export class LocalVault {
   folders() {
     return this.vault.getAllFolders().map(f => f.path);
   }
-  file(path) {
+  file(path, expectedSize) {
     const f = this.vault.getAbstractFileByPath(path);
-    if (!(f instanceof TFile) || f.path !== path || f.stat.size > LIMIT) throw changed();
+    if (!(f instanceof TFile) || f.path !== path || (expectedSize !== undefined && f.stat.size !== expectedSize)) throw changed();
     return f;
   }
-  async read(path) {
-    return this.vault.readBinary(this.file(path));
+  async read(path, expectedSize) {
+    return this.vault.readBinary(this.file(path, expectedSize));
+  }
+  async assertMissing(path) {
+    if (await this.vault.adapter.exists(path) || this.vault.getAbstractFileByPath(path)) throw changed();
   }
   invalidate(file) {
     this.revisions.delete(file);
@@ -47,7 +50,7 @@ export class LocalVault {
     return [this.revisions.get(file), file.stat.mtime, file.stat.ctime, size].join('/');
   }
   async digests(path, size) {
-    if (!this.fs) return digestBytes(await this.read(path), size);
+    if (!this.fs) return digestBytes(await this.read(path, size), size);
     const hash = this.crypto.createHash('sha256');
     const md5 = this.crypto.createHash('md5');
     let length = 0;
@@ -80,10 +83,10 @@ export class LocalVault {
     const stamp = new Date().toISOString().replace(/:/g, '-') + '-' + crypto.randomUUID().slice(0, 8);
     await this.create([BACKUPS, stamp + '-' + side, path].join('/'), data);
   }
-  async write(path, data, hash, backup) {
+  async write(path, data, hash, backup, expectedSize) {
     if (hash === null) { await this.create(path, data); return; }
-    const file = this.file(path);
-    const previous = await this.read(path);
+    const file = this.file(path, expectedSize);
+    const previous = await this.read(path, expectedSize);
     if (await sha256(previous) !== hash) throw changed();
     if (backup) await this.backup(path, previous, '本地');
     if (/\.(md|txt|base|canvas|json|csv|svg|css|html|xml|ya?ml)$/i.test(path)) {
@@ -99,7 +102,7 @@ export class LocalVault {
       }
     }
     const { mtime, size } = file.stat;
-    const latest = await this.read(path);
+    const latest = await this.read(path, expectedSize);
     if (await sha256(latest) !== hash || file !== this.file(path) ||
         file.stat.mtime !== mtime || file.stat.size !== size) throw changed();
     await this.vault.modifyBinary(file, data);

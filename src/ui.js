@@ -1,7 +1,7 @@
 import { Modal, PluginSettingTab, Setting } from 'obsidian';
 import { needsVersionChoice } from './sync.js';
 
-const labels = { up: '上传', down: '下载', conflict: '两端冲突', review: '待核对', missing: '单侧移除', skip: '跳过' };
+const labels = { up: '上传', down: '下载', deleteRemote: '删除云端', conflict: '两端冲突', review: '待核对', missing: '单侧移除', skip: '跳过' };
 const options = { up: '采用本地', down: '采用云端' };
 
 class Preview extends Modal {
@@ -21,7 +21,8 @@ class Preview extends Modal {
     for (const row of this.items) counts.set(row.action, (counts.get(row.action) || 0) + 1);
     this.contentEl.createEl('p', { text: counts.size ? [...counts].map(([key, n]) => labels[key] + ' ' + n).join(' · ') : '两端文件内容一致。' });
     if (counts.has('conflict') || counts.has('review')) this.contentEl.createEl('p', { text: '冲突和待核对文件默认跳过。手动选择版本后，另一份会存入库内的「云笺冲突副本」。' });
-    if (counts.has('missing')) this.contentEl.createEl('p', { text: '曾同步的文件在一侧消失时，默认保留现状。你可以逐项恢复。' });
+    if (counts.has('deleteRemote')) this.contentEl.createEl('p', { text: '执行同步会处理标为「删除云端」的文件。你可以逐项跳过或恢复到本地。' });
+    if (counts.has('missing')) this.contentEl.createEl('p', { text: '「单侧移除」默认保留现状。你可以逐项恢复。' });
     this.list = this.contentEl.createDiv({ cls: 'vault-s3-plan' });
     this.showPage();
     new Setting(this.contentEl).addButton(b => b.setButtonText('取消').onClick(() => this.close()))
@@ -34,12 +35,18 @@ class Preview extends Modal {
     this.list.empty();
     const size = 40;
     for (const row of this.items.slice(this.page * size, (this.page + 1) * size)) {
-      const setting = new Setting(this.list).setName(row.path).setDesc(row.reason || labels[row.action]);
-      if (needsVersionChoice(row.action) || row.action === 'missing') setting.addDropdown(d => {
-        d.addOption('', '跳过');
-        if (needsVersionChoice(row.action)) for (const [k, label] of Object.entries(options)) d.addOption(k, label);
-        else if (row.entry) d.addOption('down', '恢复到本地');
-        else d.addOption('up', '恢复到云端');
+      const choosingVersion = needsVersionChoice(row.action);
+      const blockedOption = choosingVersion ? row.blocked?.up : row.action === 'deleteRemote' ? row.blocked?.down : '';
+      const description = [row.reason || labels[row.action], blockedOption].filter(Boolean).join(' · ');
+      const setting = new Setting(this.list).setName(row.path).setDesc(description);
+      if (choosingVersion || row.action === 'missing' || row.action === 'deleteRemote') setting.addDropdown(d => {
+        if (row.action === 'deleteRemote') d.addOption('', '删除云端').addOption('skip', '跳过本次');
+        else d.addOption('', '跳过');
+        if (choosingVersion) {
+          for (const [k, label] of Object.entries(options)) if (!row.blocked?.[k]) d.addOption(k, label);
+        } else if (row.entry) {
+          if (!row.blocked?.down) d.addOption('down', '恢复到本地');
+        } else d.addOption('up', '恢复到云端');
         d.setValue(row.choice || '').onChange(v => { row.choice = v; });
       });
     }
@@ -72,9 +79,26 @@ export class SyncSettings extends PluginSettingTab {
     const secrets = plugin.secrets();
     const text = (key, name, hint, placeholder, secret = false) => {
       const source = secret ? secrets : draft;
-      new Setting(el).setName(name).setDesc(hint).addText(t => {
-        if (secret) { t.inputEl.type = 'password'; t.inputEl.autocomplete = 'off'; }
+      let input;
+      const setting = new Setting(el).setName(name).setDesc(hint).addText(t => {
+        input = t.inputEl;
+        if (secret) {
+          input.type = 'password';
+          input.autocomplete = 'off';
+          input.spellcheck = false;
+          input.autocapitalize = 'off';
+        }
         t.setPlaceholder(placeholder).setValue(source[key] || '').onChange(v => { source[key] = v.trim(); });
+      });
+      if (secret) setting.addExtraButton(b => {
+        const show = visible => {
+          input.type = visible ? 'text' : 'password';
+          const label = (visible ? '隐藏 ' : '显示 ') + name;
+          b.setIcon(visible ? 'eye-off' : 'eye').setTooltip(label);
+          b.extraSettingsEl.setAttribute('aria-label', label);
+        };
+        show(false);
+        b.onClick(() => show(input.type === 'password'));
       });
     };
     text('endpoint', 'Endpoint', 'AWS 可留空。兼容服务填写完整地址，建议使用 HTTPS。', 'https://…');
@@ -86,6 +110,15 @@ export class SyncSettings extends PluginSettingTab {
     text('accessKeyId', 'Access Key ID', '使用具备此目录列出、读取和写入权限的密钥。', 'Access Key ID', true);
     text('secretAccessKey', 'Secret Access Key', '凭据保存在本机 Obsidian 密钥存储中。', 'Secret Access Key', true);
     text('sessionToken', 'Session Token', '使用临时凭据时填写。', '可选', true);
+    for (const [key, action] of [['uploadLimitMiB', '上传'], ['downloadLimitMiB', '下载']]) {
+      new Setting(el).setName('单文件' + action + '上限（MiB）').setDesc('超出上限的文件会跳过' + action + '。')
+        .addText(t => {
+          t.inputEl.type = 'number';
+          t.inputEl.min = '1';
+          t.inputEl.step = '1';
+          t.setValue(String(draft[key])).onChange(v => { draft[key] = Number(v); });
+        });
+    }
     new Setting(el).setName('定时同步').setDesc('库打开期间运行。此目标首次手动同步完成后生效。')
       .addDropdown(d => {
         for (const [v, label] of [['0', '关闭'], ['5', '每 5 分钟'], ['15', '每 15 分钟'], ['30', '每 30 分钟'], ['60', '每小时']]) d.addOption(v, label);

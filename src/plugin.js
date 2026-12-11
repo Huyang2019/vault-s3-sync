@@ -1,6 +1,6 @@
 import { Notice, Platform, Plugin, requestUrl } from 'obsidian';
 import { S3 } from './s3.js';
-import { planSync, applyPlan } from './sync.js';
+import { DEFAULT_LIMIT_MIB, validLimitMiB, planSync, applyPlan } from './sync.js';
 import { LocalVault } from './local.js';
 import { openIndex } from './state.js';
 import { DigestCache } from './digests.js';
@@ -14,6 +14,9 @@ export default class VaultS3Sync extends Plugin {
     const saved = this.app.loadLocalStorage(NS + 'settings');
     this.settings = { region: 'us-east-1', bucket: '', prefix: 'obsidian/' + this.app.vault.getName(),
       endpoint: '', pathStyle: true, minutes: 0, ...saved };
+    for (const key of ['uploadLimitMiB', 'downloadLimitMiB']) {
+      if (!validLimitMiB(this.settings[key])) this.settings[key] = DEFAULT_LIMIT_MIB;
+    }
     this.vaultId = this.app.loadLocalStorage(NS + 'device-vault') || crypto.randomUUID();
     this.app.saveLocalStorage(NS + 'device-vault', this.vaultId);
     this.local = new LocalVault(this.app.vault);
@@ -46,6 +49,8 @@ export default class VaultS3Sync extends Plugin {
   }
   configure(draft, secrets) {
     if (this.busy) throw Error('请先完成或取消当前同步预览。');
+    if (!validLimitMiB(draft.uploadLimitMiB)) throw Error('单文件上传上限须填写 MiB 正整数。');
+    if (!validLimitMiB(draft.downloadLimitMiB)) throw Error('单文件下载上限须填写 MiB 正整数。');
     this.client(draft, secrets);
     for (const [field, id] of Object.entries(keys)) {
       if (secrets[field] || this.app.secretStorage.getSecret(NS + id)) this.app.secretStorage.setSecret(NS + id, secrets[field] || '');
@@ -80,7 +85,7 @@ export default class VaultS3Sync extends Plugin {
           this.status.setText('云笺 · 已复用 ' + cache.hits + ' · 已读取 ' + cache.reads);
           lastUpdate = performance.now();
         }
-      }, cache);
+      }, cache, this.settings);
       await index.saveDigests(cache.changes);
       active();
       if (manual && !await preview(this.app, rows, this.settings.bucket + '/' + remote.prefix, this,
@@ -91,7 +96,7 @@ export default class VaultS3Sync extends Plugin {
       active();
       this.app.saveLocalStorage(readyKey, true);
       this.summary = '云笺 · ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) +
-        ' ↑' + n.up + ' ↓' + n.down + (n.conflict ? ' · 冲突 ' + n.conflict : '') +
+        ' ↑' + n.up + ' ↓' + n.down + (n.deleteRemote ? ' · 删除云端 ' + n.deleteRemote : '') + (n.conflict ? ' · 冲突 ' + n.conflict : '') +
         (n.review ? ' · 待核对 ' + n.review : '') + (n.missing ? ' · 单侧移除 ' + n.missing : '') +
         (n.skip ? ' · 跳过 ' + n.skip : '');
       this.app.saveLocalStorage(NS + 'summary', this.summary);

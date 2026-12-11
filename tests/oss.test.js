@@ -55,6 +55,13 @@ function service() {
     }
     if (req.method==='DELETE') {
       const id=u.searchParams.get('versionId');
+      if (!id) {
+        api.beforeDelete?.();
+        const marker = { id: 'v' + (++seq), deleted: true };
+        history.unshift(marker);
+        api.afterDelete?.();
+        return { status: 204, headers: { 'x-oss-version-id': marker.id, 'x-oss-delete-marker': 'true' } };
+      }
       assert.ok(id && id!=='null');
       if(api.denyUndo)return {status:403};
       const index=history.findIndex(v=>v.id===id);
@@ -79,6 +86,32 @@ test('OSS 版本化新增、更新、空文件及重建删除标记后的对象'
   await s.client.put(path,data(''));
   assert.equal(s.history[0].size,0);
   assert.equal(s.history[1].id,'deleted-before');
+});
+
+test('OSS 删除保留历史版本，并在检查到过期预览时保护最新版本', async () => {
+  const s = service();
+  const original = s.add('原文');
+  await assert.rejects(s.client.remove(path, { etag: '"stale"', size: original.size }), /远端文件已变更/);
+  assert.deepEqual(s.history, [original]);
+  await s.client.remove(path, original);
+  assert.equal(s.history[0].deleted, true);
+  assert.equal(s.history[1], original);
+  const deletions = s.calls.filter(c => c.method === 'DELETE');
+  assert.equal(deletions.length, 1);
+  assert.equal(deletions[0].url.searchParams.has('versionId'), false);
+});
+
+for (const timing of ['beforeDelete', 'afterDelete']) test('OSS 并发写入时只撤回自己的删除标记 ' + timing, async () => {
+  const s = service();
+  const original = s.add('原文');
+  let edit;
+  s[timing] = () => { edit = s.add('其他设备'); };
+  await assert.rejects(s.client.remove(path, original), /已撤回本次版本/);
+  assert.deepEqual(s.history, [edit, original]);
+  const deletions = s.calls.filter(c => c.method === 'DELETE');
+  assert.equal(deletions.length, 2);
+  const undoneId = deletions[1].url.searchParams.get('versionId');
+  assert.ok(undoneId && ![original.id, edit.id].includes(undoneId));
 });
 test('OSS 停用版本控制、目标抢先创建和过期预览都在 PUT 前停止', async () => {
   const s=service();
