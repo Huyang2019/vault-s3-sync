@@ -1,0 +1,243 @@
+import { AwsV4Signer } from 'aws4fetch';
+import SparkMD5 from 'spark-md5';
+
+export async function sha256(bytes) {
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function component(value) {
+  return encodeURIComponent(value).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+}
+
+export function destination(settings) {
+  const { bucket, region } = settings;
+  if (!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket) || bucket.includes('..')) throw Error('请填写有效的 Bucket 名称。');
+  if (!/^[a-z0-9-]+$/.test(region)) throw Error('请填写服务商提供的 Region。');
+  const suffix = region.startsWith('cn-') ? 'amazonaws.com.cn' : 'amazonaws.com';
+  const url = new URL(settings.endpoint || ('https://s3.' + region + '.' + suffix));
+  if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw Error('Endpoint 应填写服务地址，可包含端口或路径。');
+  if (!settings.pathStyle) url.hostname = bucket + '.' + url.hostname;
+  const root = url.href.replace(/\/+$/, '') + (settings.pathStyle ? '/' + bucket : '');
+  const input = settings.prefix.trim();
+  if (input === '/') return { root, prefix: '', scope: JSON.stringify([root, '']) };
+  const dir = input.replace(/^\/+|\/+$/g, '');
+  // eslint-disable-next-line no-control-regex -- Reject control characters in user-supplied S3 prefixes.
+  if (!dir || dir.split('/').some(p => !p || p === '.' || p === '..' || /[\\\x00-\x1f]/.test(p))) throw Error('请为此库填写独立的远端目录，例如 obsidian/生活。');
+  return { root, prefix: dir + '/', scope: JSON.stringify([root, dir]) };
+}
+
+function xml(text) {
+  const doc = new DOMParser().parseFromString(text, 'application/xml');
+  if (!doc.documentElement || doc.getElementsByTagName('parsererror').length) throw Error('服务返回的 XML 无效，请核对 Endpoint。');
+  return doc.documentElement;
+}
+
+function field(node, key) {
+  return node.getElementsByTagName(key)[0]?.textContent ?? '';
+}
+
+function header(response, key) {
+  return Object.entries(response.headers || {}).find(([name]) => name.toLowerCase() === key)?.[1];
+}
+
+function versionId(response) {
+  return header(response, 'x-amz-version-id') || header(response, 'x-oss-version-id');
+}
+
+function expected(response, statuses) {
+  if (statuses.includes(response.status)) return;
+  const code = response.text?.match(/<Code>([A-Za-z0-9_-]+)<\/Code>/)?.[1] || '';
+  const hint = {
+    301: '请核对 Endpoint 和 Region。', 400: '请核对服务地址、Region 和签名设置。',
+    403: '请核对密钥、权限、Region 和设备时间。', 404: '请核对 Bucket，或重新预览文件。',
+    409: '远端正在变更，请重新预览。', 412: '远端文件已变更，请重新预览。'
+  }[response.status] || '请检查服务后重试。';
+  throw Error(['S3', response.status, code, hint].filter(Boolean).join(' '));
+}
+
+export class S3 {
+  constructor(settings, credentials, transport) {
+    Object.assign(this, destination(settings));
+    this.oss = /(?:^|\.)oss(?:-[a-z0-9-]+)?(?:\.dualstack)?\.aliyuncs\.com(?:\.cn)?$/i.test(new URL(this.root).hostname);
+    this.request = transport;
+    this.signing = { ...credentials, service: 's3', region: settings.region, cache: new Map() };
+  }
+
+  async send(method, key, { query, headers = {}, body } = {}) {
+    const url = new URL(this.root + (key === null ? '/' : '/' + (this.prefix + key).split('/').map(component).join('/')));
+    for (const [name, value] of Object.entries(query || {})) url.searchParams.set(name, value);
+    const signed = await new AwsV4Signer({ ...this.signing, method, url: url.href,
+      headers: { ...headers, 'x-amz-content-sha256': body ? await sha256(body) : 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' }, body }).sign();
+    return this.request({ method, url: signed.url.href, headers: Object.fromEntries(signed.headers), body, throw: false });
+  }
+
+  async page(token, max = '1000') {
+    const query = { 'list-type': '2', 'max-keys': max };
+    if (this.prefix) query.prefix = this.prefix;
+    if (token) query['continuation-token'] = token;
+    const read = async params => {
+      const response = await this.send('GET', null, { query: params });
+      expected(response, [200]);
+      return response.text;
+    };
+    const rawListing = await read(query);
+    let root;
+    try {
+      root = xml(rawListing);
+    } catch {
+      // Some S3 keys contain characters that cannot appear in XML 1.0.
+      root = xml(await read({ ...query, 'encoding-type': 'url' }));
+    }
+    if (root.localName !== 'ListBucketResult') throw Error('Endpoint 未返回 S3 对象列表。');
+    const encoded = field(root, 'EncodingType') === 'url';
+    const files = new Map();
+    for (const entry of root.getElementsByTagName('Contents')) {
+      const raw = field(entry, 'Key');
+      // Form-encoded listings use "+" for space and "%2B" for a literal plus.
+      const key = encoded ? decodeURIComponent(raw.replace(/\+/g, ' ')) : raw;
+      if (!key.startsWith(this.prefix)) throw Error('服务返回了远端目录以外的对象。');
+      if (key.endsWith('/')) continue;
+      const etag = field(entry, 'ETag');
+      const sizeText = field(entry, 'Size');
+      const size = Number(sizeText);
+      if (!etag || !sizeText || !Number.isSafeInteger(size) || size < 0) throw Error('S3 对象信息不完整。');
+      files.set(key.slice(this.prefix.length), { etag, size });
+    }
+    const next = field(root, 'IsTruncated') === 'true' ? field(root, 'NextContinuationToken') : null;
+    if (next === '') throw Error('S3 分页信息不完整。');
+    return { files, next };
+  }
+
+  async list() {
+    const files = new Map();
+    const seen = new Set();
+    let token;
+    do {
+      const page = await this.page(token);
+      for (const [path, item] of page.files) files.set(path, item);
+      token = page.next;
+      if (token && seen.has(token)) throw Error('S3 返回了重复的分页标记。');
+      seen.add(token);
+    } while (token);
+    return files;
+  }
+
+  async get(path, item) {
+    const res = await this.send('GET', path, { headers: { 'if-match': item.etag } });
+    expected(res, [200]);
+    const bytes = res.arrayBuffer;
+    if (header(res, 'etag') !== item.etag || bytes.byteLength !== item.size) throw Error('云端版本或大小已变更，请重新预览。');
+    return bytes;
+  }
+
+  async put(path, bytes, previous) {
+    if (this.oss) return this.putOssVersion(path, bytes, previous);
+    const headers = previous ? { 'if-match': previous.etag } : { 'if-none-match': '*' };
+    const res = await this.send('PUT', path, { headers, body: bytes });
+    expected(res, [200, 201, 204]);
+    const etag = header(res, 'etag');
+    if (!etag) throw Error('上传响应缺少 ETag，请重新预览。');
+    return etag;
+  }
+
+  async verifyWrites() {
+    if (this.oss) {
+      await this.checkOssVersioning();
+      return;
+    }
+    // Probe only a reserved marker. Some compatible services silently ignore preconditions.
+    const marker = '.vault-s3-sync/probe-v1';
+    const probe = headers => this.send('PUT', marker, { headers, body: new ArrayBuffer(0) });
+    const create = { 'if-none-match': '*' };
+    const first = await probe(create);
+    expected(first, [200, 201, 204, 412]);
+    if (first.status !== 412 && (await probe(create)).status !== 412) throw Error('服务未执行 If-None-Match 条件，已暂停上传。');
+    const mismatch = await probe({ 'if-match': '"vault-s3-sync-invalid-etag"' });
+    if (mismatch.status !== 412) throw Error('服务未执行 If-Match 条件，已暂停上传。');
+  }
+
+  async checkOssVersioning() {
+    const res = await this.send('GET', null, { query: { versioning: '' } });
+    if (res.status === 403) throw Error('需要 OSS 权限 oss:GetBucketVersioning 才能验证版本控制。');
+    expected(res, [200]);
+    const root = xml(res.text);
+    if (root.localName !== 'VersioningConfiguration' || field(root, 'Status') !== 'Enabled') {
+      throw Error('请在阿里云 OSS 为此桶开启版本控制，再重新同步。');
+    }
+  }
+
+  async ossVersions(path) {
+    const key = this.prefix + path;
+    // An exact key sorts before longer keys with the same prefix. OSS returns newest revisions first.
+    const res = await this.send('GET', null, { query: { versions: '', prefix: key, 'max-keys': '2' } });
+    if (res.status === 403) throw Error('需要 OSS 权限 oss:ListObjectVersions 才能核对远端版本。');
+    expected(res, [200]);
+    const root = xml(res.text);
+    const truncated = field(root, 'IsTruncated');
+    if (root.localName !== 'ListVersionsResult' || field(root, 'Prefix') !== key || !['true', 'false'].includes(truncated)) {
+      throw Error('OSS 返回的版本列表与目标路径不符。');
+    }
+    const versions = [];
+    let listed = 0;
+    for (const node of root.childNodes) {
+      if (node.localName !== 'Version' && node.localName !== 'DeleteMarker') continue;
+      const name = field(node, 'Key');
+      if (!name.startsWith(key)) throw Error('OSS 返回了目标前缀以外的版本。');
+      listed++;
+      if (name !== key) continue;
+      const id = field(node, 'VersionId');
+      const deleted = node.localName === 'DeleteMarker';
+      const etag = field(node, 'ETag');
+      const rawSize = field(node, 'Size');
+      const size = Number(rawSize);
+      if (!id || field(node, 'IsLatest') !== String(versions.length === 0) ||
+          (!deleted && (!etag || !rawSize || !Number.isSafeInteger(size) || size < 0))) {
+        throw Error('OSS 返回的版本信息不完整，请重新预览。');
+      }
+      versions.push({ id, deleted, etag, size });
+    }
+    if (truncated === 'true' && listed < 2) throw Error('OSS 版本页不完整，请重新预览。');
+    return versions;
+  }
+
+  async putOssVersion(path, bytes, previous) {
+    const md5 = btoa(SparkMD5.ArrayBuffer.hash(bytes, true));
+    await this.checkOssVersioning();
+    const [before] = await this.ossVersions(path);
+    const existed = !!before && !before.deleted;
+    if (existed !== !!previous || (existed && (before.etag !== previous.etag ||
+        (previous.size !== undefined && previous.size !== before.size)))) {
+      throw Error('OSS 远端文件已变更，请重新预览。');
+    }
+
+    const res = await this.send('PUT', path, { body: bytes, headers: { 'content-md5': md5 } });
+    expected(res, [200, 201, 204]);
+    const id = versionId(res);
+    const etag = header(res, 'etag');
+    if (!id || id === 'null' || id === before?.id || !etag) throw Error('OSS 写入回执缺少版本号或有效 ETag，请核对桶的版本历史。');
+
+    const [current, parent] = await this.ossVersions(path);
+    if (!current || current.id !== id || current.deleted) {
+      throw Error('上传后 OSS 出现了更新的版本，请重新预览。');
+    }
+    if (current.etag !== etag || current.size !== bytes.byteLength) {
+      throw Error('OSS 写入后的 ETag 或大小不符，请核对版本历史。');
+    }
+    if (parent?.id !== before?.id) {
+      // An intervening writer won the race. Remove only our own just-created version.
+      // Addressing the version ID also protects any newer writer that arrives during rollback.
+      let undone;
+      try {
+        undone = await this.send('DELETE', path, { query: { versionId: id } });
+      } catch { /* An ambiguous response must not be reported as a successful rollback. */ }
+      if (!undone || ![200, 204].includes(undone.status) || versionId(undone) !== id) {
+        throw Error('OSS 发生并发写入，撤回结果未确认。请在版本历史中核对本次版本 ' + id +
+          ' 和并发版本 ' + (parent?.id || '（目标已变化）') + '。');
+      }
+      throw Error('OSS 发生并发写入，已撤回本次版本并保留其他设备的改动，请重新预览。');
+    }
+    return current.etag;
+  }
+}
+
