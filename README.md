@@ -4,18 +4,20 @@
 
 ## 安装
 
-在 Obsidian 的 **设置 → 第三方插件 → 浏览** 中搜索「云笺 S3 同步」，安装并启用。已安装时，可在同一页检查更新。
+在 Obsidian 的 **设置 → 第三方插件 → 浏览** 中搜索 **Yunjian S3 Sync**，安装并启用。已安装时，可在同一页检查更新。
 
-手动安装时，将 GitHub Release 附件中的 `main.js` 和 `manifest.json` 放进笔记库的 `.obsidian/plugins/vault-s3-sync/`，重开 Obsidian 后启用插件。
+手动安装时，将 GitHub Release 附件中的 `main.js` 和 `manifest.json` 放进笔记库的 `.obsidian/plugins/yunjian-vault-sync/`，重开 Obsidian 后启用插件。
+
+从 1.0.6 或更早的手动安装版迁移时，先在第三方插件列表停用旧版「云笺 S3 同步」，再安装并启用 **Yunjian S3 Sync**。同一设备、同一笔记库会读取已有的同步设置、凭据和记录。若曾为同步命令分配快捷键，请为新版的命令重新设置。
 
 ## 第一次使用
 
-1. 打开 **设置 → 第三方插件 → 云笺 S3 同步**。
+1. 打开 **设置 → 第三方插件 → Yunjian S3 Sync**。
 2. 填写 Bucket、Region、Access Key ID 和 Secret Access Key。AWS 通常可留空 Endpoint；其他服务填写 S3 API 的完整服务地址。Cloudflare R2 可填 `https://<账户 ID>.r2.cloudflarestorage.com`，Region 填 `auto`。MinIO 填 S3 API 地址和实际 Region。按服务商要求选择路径式访问。
 3. 填写远端目录，例如 `obsidian/my-vault`。若原配置使用整个存储桶，填 `/` 即可沿用桶根目录。其他设备使用同一个 Bucket 和远端目录。各设备分别填写凭据。临时凭据另填 Session Token，到期后需要更新。
 4. 点击 **测试连接 → 保存设置 → 预览同步**。核对目标和清单，点击 **执行同步**。第一次可先用一个空库和独立测试目录试传。
 5. 切换正式库时，先暂停旧插件的自动同步。旧插件使用加密、压缩或专用索引时，从已有完整笔记的设备上传到新目录。
-6. 日后点击侧栏云朵图标，或在命令面板选择 **云笺 S3 同步：预览并同步**。定时同步默认关闭，可在设置中改为 5、15、30 或 60 分钟。仅在库打开且该目标首次手动同步完成后运行。
+6. 日后点击侧栏云朵图标，或在命令面板选择 **Yunjian S3 Sync：预览并同步**。定时同步默认关闭，可在设置中改为 5、15、30 或 60 分钟。仅在库打开且该目标首次手动同步完成后运行。
 
 ## 文件如何处理
 

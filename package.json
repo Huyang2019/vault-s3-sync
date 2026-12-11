@@ -1,6 +1,6 @@
 {
-  "name": "vault-s3-sync",
-  "version": "1.0.6",
+  "name": "yunjian-vault-sync",
+  "version": "1.0.7",
   "private": true,
   "type": "module",
   "scripts": {
