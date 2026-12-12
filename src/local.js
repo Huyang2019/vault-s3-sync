@@ -17,9 +17,11 @@ export class LocalVault {
       this.crypto = require('crypto');
     }
     this.revisions = new WeakMap();
+    this.renames = new Map();
+    this.writing = new Set();
   }
   files() {
-    return new Map(this.vault.getFiles().map(f => [f.path, { size: f.stat.size }]));
+    return new Map(this.vault.getFiles().map(f => [f.path, { size: f.stat.size, mtime: f.stat.mtime }]));
   }
   folders() {
     return this.vault.getAllFolders().map(f => f.path);
@@ -40,6 +42,15 @@ export class LocalVault {
   }
   invalidate(file) {
     this.revisions.delete(file);
+  }
+  renamed(file, oldPath) {
+    this.invalidate(file);
+    if (file instanceof TFolder) {
+      for (const child of file.children) this.renamed(child, oldPath + '/' + child.name);
+    } else {
+      // The same TFile follows subsequent moves, including moves of its parent.
+      this.renames.set(oldPath, file);
+    }
   }
   async stamp(path, size) {
     const file = this.file(path);
@@ -82,10 +93,25 @@ export class LocalVault {
       await this.vault.createFolder(dir);
     }
   }
+  async withWrite(path, task) {
+    if (this.writing.has(path)) throw changed();
+    this.writing.add(path);
+    try { return await task(); }
+    finally { this.writing.delete(path); }
+  }
+  async move(source, path, size, stamp, active) {
+    const file = this.file(source, size);
+    await this.ensureParent(path);
+    if (stamp && await this.stamp(source, size) !== stamp) throw changed();
+    await this.assertMissing(path);
+    if (this.file(source, size) !== file) throw changed();
+    active();
+    await this.withWrite(path, () => this.vault.rename(file, path));
+  }
   async create(path, data) {
     await this.ensureParent(path);
     if (this.vault.getAbstractFileByPath(path) || await this.vault.adapter.exists(path)) throw changed();
-    await this.vault.createBinary(path, data);
+    await this.withWrite(path, () => this.vault.createBinary(path, data));
   }
   async backup(path, data, side) {
     const stamp = new Date().toISOString().replace(/:/g, '-') + '-' + crypto.randomUUID().slice(0, 8);
@@ -102,10 +128,10 @@ export class LocalVault {
       try { before = decoder.decode(previous); after = decoder.decode(data); }
       catch { /* Non-UTF-8 text follows the binary path. */ }
       if (after !== undefined) {
-        await this.vault.process(file, current => {
+        await this.withWrite(path, () => this.vault.process(file, current => {
           if (file.path !== path || current !== before) throw changed();
           return after;
-        });
+        }));
         return;
       }
     }
@@ -113,7 +139,7 @@ export class LocalVault {
     const latest = await this.read(path, expectedSize);
     if (await sha256(latest) !== hash || file !== this.file(path) ||
         file.stat.mtime !== mtime || file.stat.size !== size) throw changed();
-    await this.vault.modifyBinary(file, data);
+    await this.withWrite(path, () => this.vault.modifyBinary(file, data));
   }
 }
 

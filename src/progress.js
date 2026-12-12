@@ -1,0 +1,135 @@
+export class SyncCancelled extends Error {}
+
+// Pause only between files or listing pages. Never interrupt a conditional write,
+// its verification or its checkpoint.
+export class SyncProgress {
+  constructor(render) {
+    this.render = render;
+    this.info = { stage: 'list', done: 0 };
+    this.lastPaint = -Infinity;
+  }
+  get state() {
+    return this.cancelled ? 'stopping' : this.wake ? 'paused' : this.requested ? 'pausing' : 'running';
+  }
+  toggle() {
+    if (this.cancelled) return;
+    this.requested = !this.requested;
+    if (!this.requested) this.release();
+    this.render(this.info, this.state);
+  }
+  release() {
+    this.wake?.();
+    this.wake = null;
+  }
+  cancel() {
+    this.cancelled = true;
+    this.release();
+    this.render(this.info, this.state);
+  }
+  async wait(flush) {
+    if (this.requested && !this.cancelled) {
+      if (flush) await flush();
+      if (this.requested && !this.cancelled) {
+        const paused = new Promise(resolve => { this.wake = resolve; });
+        this.render(this.info, this.state);
+        await paused;
+      }
+    }
+    if (this.cancelled) throw new SyncCancelled();
+  }
+  async step(info, flush) {
+    const changed = info.stage !== this.info.stage;
+    this.info = info;
+    const now = performance.now();
+    const yieldUI = now - this.lastPaint >= 100;
+    if (changed || yieldUI || info.stage !== 'scan') {
+      if (yieldUI) this.lastPaint = now;
+      this.render(info, this.state);
+      // A warm scan may otherwise stay on the microtask queue for the entire vault.
+      if (info.done && yieldUI) await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    if (this.requested || this.cancelled) await this.wait(flush);
+  }
+  complete(info) {
+    this.info = info;
+    this.render(info, 'done');
+  }
+}
+
+const verbs = { merge: '合并', up: '上传', down: '下载', move: '云端移动', moveLocal: '本地移动', deleteRemote: '删除云端' };
+function size(n) {
+  if (n < 1024) return n + ' B';
+  if (n < 1048576) return (n / 1024).toFixed(1) + ' KiB';
+  return (n / 1048576).toFixed(1) + ' MiB';
+}
+
+export function progressText(info, state) {
+  const { stage, done, total, bytes, totalBytes, path, source, action } = info;
+  const label = { pausing: '当前项完成后暂停', paused: '已暂停', stopping: '正在结束', done: '已完成' }[state] ||
+    (stage === 'list' ? '读取云端清单' : stage === 'scan' ? '比较文件' : '同步中');
+  const count = stage === 'list' ? done + ' 项' : done + '/' + total;
+  const detail = stage === 'scan' ? '复用 ' + info.hits + ' · 读取 ' + info.reads :
+    stage === 'sync' && totalBytes ? size(bytes) + ' / ' + size(totalBytes) : '';
+  const file = path ? [verbs[action], source ? source + ' → ' + path : path].filter(Boolean).join(' · ') : '';
+  return { title: '云笺 · ' + label + ' ' + count, detail, file };
+}
+
+// Use one non-blocking Obsidian notice on desktop and mobile.
+export class ProgressPanel {
+  constructor(Notice, status, manual) {
+    this.Notice = Notice;
+    this.status = status;
+    this.job = new SyncProgress((info, state) => this.paint(info, state));
+    this.timer = window.setTimeout(() => this.show(), manual ? 250 : 1000);
+  }
+  show() {
+    window.clearTimeout(this.timer);
+    if (!this.root?.isConnected) {
+      const fragment = document.createDocumentFragment();
+      const root = this.root = document.createElement('div');
+      Object.assign(root.style, { display: 'grid', gap: '6px', overflowWrap: 'anywhere' });
+      root.onclick = event => event.stopPropagation();
+      const add = tag => root.appendChild(document.createElement(tag));
+      this.title = add('strong');
+      this.bar = add('progress');
+      this.bar.style.width = '100%';
+      this.bar.setAttribute('aria-label', '云笺同步进度');
+      this.detail = add('small');
+      this.file = add('div');
+      Object.assign(this.file.style, { maxHeight: '4.5em', overflow: 'auto' });
+      const buttons = add('div');
+      Object.assign(buttons.style, { display: 'flex', gap: '8px', flexWrap: 'wrap' });
+      const button = (label, click) => {
+        const b = buttons.appendChild(document.createElement('button'));
+        b.textContent = label;
+        b.onclick = click;
+        return b;
+      };
+      this.toggle = button('暂停', () => this.job.toggle());
+      this.stop = button('结束本轮', () => this.job.cancel());
+      button('收起', () => this.hide());
+      fragment.appendChild(root);
+      this.notice = new this.Notice(fragment, 0);
+    }
+    this.paint(this.job.info, this.job.state);
+  }
+  paint(info, state) {
+    const text = progressText(info, state);
+    this.status?.setText(text.title);
+    if (!this.root) return;
+    this.title.textContent = text.title;
+    this.detail.textContent = text.detail;
+    this.file.textContent = text.file;
+    if (info.total) {
+      this.bar.max = info.total;
+      this.bar.value = info.done;
+    } else this.bar.removeAttribute('value');
+    this.toggle.textContent = state === 'paused' ? '继续' : state === 'pausing' ? '取消暂停' : '暂停';
+    this.toggle.disabled = this.stop.disabled = state === 'stopping';
+  }
+  hide() {
+    window.clearTimeout(this.timer);
+    this.notice?.hide();
+    this.root = this.notice = null;
+  }
+}

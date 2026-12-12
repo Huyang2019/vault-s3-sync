@@ -38,6 +38,7 @@ export class DigestCache {
       const record = { ...result, stamp, size };
       this.entries.set(path, record);
       this.changes.set(path, record);
+      return record;
     }
     return result;
   }

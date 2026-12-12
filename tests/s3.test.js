@@ -56,6 +56,17 @@ test('拒绝无效列表和忽略条件写入的服务',async () => {
   await assert.rejects(client.verifyWrites(),/If-Match/);
 });
 
+test('跨设备改名前仅 HEAD 明确返回 404 才接受云端原路径缺失', async () => {
+  let status = 404;
+  const client = new S3(settings, credentials, async req => {
+    assert.equal(req.method, 'HEAD');
+    assert.ok(req.url.endsWith('/old.md'));
+    return { status };
+  });
+  await client.assertMissing('old.md');
+  for (status of [200, 403, 500]) await assert.rejects(client.assertMissing('old.md'), /已恢复|S3/);
+});
+
 test('原始列表保留空格、字面加号和百分号，并按原名读取对象', async () => {
   const prefix = '旅行 + 资料';
   const paths = ['New database/A B.md', 'New+database/A+B.md', 'New%2Bdatabase/A%20B.md'];
@@ -240,3 +251,18 @@ test('桶根目录与旧配置使用相同的列表范围和对象路径', async
   assert.notEqual(client.scope,destination(settings).scope);
 });
 
+
+test('云端复制使用源版本条件与目标创建条件，拒绝 HTTP 200 内嵌错误', async () => {
+  const client = new S3(settings, credentials, async req => {
+    assert.equal(req.method, 'PUT');
+    assert.equal(req.body, undefined);
+    assert.equal(req.headers['x-amz-copy-source'], '/notes-bucket/obsidian/%E7%94%9F%E6%B4%BB/a%20%2B.jpg');
+    assert.equal(req.headers['if-none-match'], '*');
+    assert.equal(req.headers['x-amz-copy-source-if-match'], tag);
+    return { status: 200, text: '<CopyObjectResult><ETag>"new"</ETag></CopyObjectResult>' };
+  });
+  client.copyVerified = true;
+  assert.equal(await client.copy('a +.jpg', { etag: tag }, '新.jpg'), '"new"');
+  client.request = async () => ({ status: 200, text: '<Error><Code>InternalError</Code></Error>' });
+  await assert.rejects(client.copy('a +.jpg', { etag: tag }, '新.jpg'), /复制未获确认/);
+});

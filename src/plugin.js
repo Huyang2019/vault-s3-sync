@@ -1,10 +1,13 @@
-import { Notice, Platform, Plugin, requestUrl } from 'obsidian';
-import { S3 } from './s3.js';
-import { DEFAULT_LIMIT_MIB, DEFAULT_DELETE_BATCH_LIMIT, validLimitMiB, validDeleteBatchLimit, compileExclusions, planSync, applyPlan } from './sync.js';
+import { Notice, Platform, Plugin, requestUrl, TFolder } from 'obsidian';
+import { noteText, commitNote } from './merge.js';
+import { S3, sha256 } from './s3.js';
+import { MIB, DEFAULT_LIMIT_MIB, DEFAULT_DELETE_BATCH_LIMIT, validLimitMiB, validDeleteBatchLimit, compileExclusions, pathIssue, planSync, applyPlan } from './sync.js';
 import { LocalVault } from './local.js';
 import { openIndex, forgetMatchingBaselines } from './state.js';
 import { DigestCache } from './digests.js';
-import { SyncSettings, preview } from './ui.js';
+import { SyncSettings, preview, historyPage } from './ui.js';
+import { SyncScheduler } from './scheduler.js';
+import { ProgressPanel, SyncCancelled } from './progress.js';
 
 const NS = 'vault-s3-sync-';
 const keys = { accessKeyId: 'access-key', secretAccessKey: 'secret-key', sessionToken: 'session-token' };
@@ -13,7 +16,8 @@ export default class VaultS3Sync extends Plugin {
   async onload() {
     const saved = this.app.loadLocalStorage(NS + 'settings');
     this.settings = { region: 'us-east-1', bucket: '', prefix: 'obsidian/' + this.app.vault.getName(),
-      endpoint: '', pathStyle: true, minutes: 0, excludedFolders: '', excludedExtensions: '', ...saved };
+      endpoint: '', pathStyle: true, minutes: 0, autoOpen: false, autoFocus: false, idleSeconds: 0,
+      excludedFolders: '', excludedExtensions: '', ...saved };
     for (const key of ['uploadLimitMiB', 'downloadLimitMiB']) {
       if (!validLimitMiB(this.settings[key])) this.settings[key] = DEFAULT_LIMIT_MIB;
     }
@@ -22,8 +26,23 @@ export default class VaultS3Sync extends Plugin {
     this.vaultId = this.app.loadLocalStorage(NS + 'device-vault') || crypto.randomUUID();
     this.app.saveLocalStorage(NS + 'device-vault', this.vaultId);
     this.local = new LocalVault(this.app.vault);
-    this.registerEvent(this.app.vault.on('modify', file => this.local.invalidate(file)));
-    this.registerEvent(this.app.vault.on('rename', file => this.local.invalidate(file)));
+    this.scheduler = new SyncScheduler(() => this.run(false));
+    const changed = (file, oldPath) => {
+      this.local.invalidate(file);
+      if (this.local.writing.has(file.path)) return;
+      if (oldPath) this.local.renamed(file, oldPath);
+      if (!this.settings.idleSeconds || (!oldPath && file instanceof TFolder)) return;
+      const included = path => path && !pathIssue(path, this.local.configDir) && !this.excluded(path);
+      if (included(file.path) || included(oldPath)) this.scheduler.changed();
+    };
+    this.excluded = compileExclusions(this.settings);
+    for (const event of ['modify', 'create', 'delete']) {
+      this.registerEvent(this.app.vault.on(event, file => changed(file)));
+    }
+    this.registerEvent(this.app.vault.on('rename', changed));
+    const foreground = () => { if (!document.hidden) this.scheduler.foreground(); };
+    this.registerDomEvent(window, 'focus', foreground);
+    this.registerDomEvent(document, 'visibilitychange', foreground);
     this.summary = this.app.loadLocalStorage(NS + 'summary') || '';
     if (Platform.isDesktopApp) {
       this.status = this.addStatusBarItem();
@@ -33,13 +52,32 @@ export default class VaultS3Sync extends Plugin {
     }
     this.addRibbonIcon('cloud-upload', '云笺 · 预览同步', () => this.run(true));
     this.addCommand({ id: 'preview-sync', name: '预览并同步', callback: () => this.run(true) });
+    this.addCommand({ id: 'note-history', name: '历史版本与合并', callback: () => this.history(this.app.workspace.getActiveFile()) });
+    this.registerEvent(this.app.workspace.on('file-menu', (menu, file) => {
+      if (file?.extension === 'md') menu.addItem(item => item.setTitle('云笺 · 历史版本与合并')
+        .setIcon('history').onClick(() => this.history(file)));
+    }));
+    this.addCommand({ id: 'pause-resume-sync', name: '暂停或继续同步', checkCallback: checking => {
+      if (!this.progress) return false;
+      if (!checking) {
+        this.progress.job.toggle();
+        this.progress.show();
+      }
+      return true;
+    } });
     this.addSettingTab(new SyncSettings(this.app, this));
-    this.app.workspace.onLayoutReady(() => { if (!this.stopped) this.schedule(); });
+    this.app.workspace.onLayoutReady(() => {
+      if (this.stopped) return;
+      this.scheduler.configure(this.settings);
+      this.scheduler.opened();
+    });
   }
   onunload() {
     this.stopped = true;
     this.dialog?.close();
-    window.clearInterval(this.timer);
+    this.scheduler?.stop();
+    this.progress?.job.cancel();
+    this.progress?.hide();
   }
   secrets() {
     return Object.fromEntries(Object.entries(keys).map(([field, id]) =>
@@ -57,6 +95,7 @@ export default class VaultS3Sync extends Plugin {
     const excluded = compileExclusions(draft);
     this.client(draft, secrets);
     this.busy = true;
+    this.scheduler.setBusy(true);
     try {
       if (this.settings.excludedFolders !== draft.excludedFolders || this.settings.excludedExtensions !== draft.excludedExtensions) {
         const previous = compileExclusions(this.settings);
@@ -69,59 +108,133 @@ export default class VaultS3Sync extends Plugin {
       }
       this.app.saveLocalStorage(NS + 'settings', draft);
       this.settings = { ...draft };
-      this.schedule();
+      this.excluded = excluded;
+      this.scheduler.configure(this.settings);
     } finally {
       this.busy = false;
+      this.scheduler.setBusy(false);
     }
   }
-  schedule() {
-    window.clearInterval(this.timer);
-    if ([5, 15, 30, 60].includes(this.settings.minutes)) this.timer = window.setInterval(() => this.run(false), this.settings.minutes * 60000);
+  async history(file) {
+    if (this.stopped) return;
+    if (this.busy) return new Notice('请先完成当前同步。');
+    if (file?.extension !== 'md') return new Notice('请先打开一篇 Markdown 笔记。');
+    const path = file.path;
+    if (pathIssue(path, this.local.configDir) || this.excluded(path) || this.local.normal(path) !== path) {
+      return new Notice('这篇笔记不在同步范围内。');
+    }
+    this.busy = true;
+    this.scheduler.setBusy(true);
+    let index;
+    const active = () => {
+      if (this.stopped || file.path !== path || this.app.vault.getAbstractFileByPath(path) !== file) throw Error('笔记路径或插件状态已变化。');
+    };
+    try {
+      const remote = this.client();
+      if (!remote.oss) throw Error('历史版本需要阿里云 OSS 版本控制。');
+      const size = file.stat.size, limit = this.settings.uploadLimitMiB * MIB;
+      const readLimit = this.settings.downloadLimitMiB * MIB;
+      if (size > limit) throw Error('当前笔记超过上传上限。');
+      const hash = await sha256(await this.local.read(path, size));
+      index = await openIndex(this.vaultId, remote.scope);
+      const snapshots = [...(await index.history(path)).values()].sort((a, b) => b.time - a.time);
+      const ctx = { path, hash, snapshots, versions: [],
+        more: async () => {
+          const page = await remote.versionPage(path, ctx.next);
+          ctx.versions.push(...page.versions);
+          ctx.next = page.next;
+        },
+        read: async version => {
+          if (version.size > readLimit) throw Error('该版本超过下载上限。');
+          return noteText(await remote.readVersion(path, version));
+        }
+      };
+      await ctx.more();
+      const entry = ctx.versions[0];
+      const base = (await index.load()).get(path);
+      ctx.cloudChanged = !entry || entry.deleted || entry.etag !== base?.etag || hash !== base?.hash;
+      active();
+      const text = await historyPage(this, ctx);
+      if (text === null) return;
+      active();
+      const value = await commitNote({ path, text, hash, size, entry }, this.local, remote, index.archive, active, limit);
+      await index.save(new Map([[path, value]]));
+      new Notice('已更新本地和 OSS，原稿可在历史中查看。');
+    } catch (error) {
+      if (!this.stopped) new Notice('云笺历史 · ' + error.message, 10000);
+    } finally {
+      index?.close();
+      this.busy = false;
+      this.scheduler.setBusy(false);
+    }
   }
   async run(manual) {
     if (this.stopped) return;
-    if (this.busy) { if (manual) new Notice('云笺正在同步或等待预览确认。'); return; }
+    if (this.busy) {
+      if (manual && this.progress) this.progress.show();
+      else if (manual) new Notice('云笺正在保存设置或等待预览确认。');
+      return;
+    }
     this.busy = true;
+    this.scheduler.setBusy(true);
     let index;
     const active = () => { if (this.stopped) throw Error('插件已停用。'); };
     try {
       const remote = this.client();
       const readyKey = NS + 'ready-' + remote.scope;
-      if (!manual && !this.app.loadLocalStorage(readyKey)) return;
+      const lastSync = this.app.loadLocalStorage(readyKey);
+      if (!manual && !lastSync) return;
+      const startedAt = Date.now();
+      this.progress = new ProgressPanel(Notice, this.status, manual);
       this.status?.setText('云笺 · 正在比较');
       index = await openIndex(this.vaultId, remote.scope);
       const [baseline, storedDigests] = await Promise.all([index.load(), index.loadDigests()]);
       const cache = new DigestCache(storedDigests);
       const local = this.local;
-      let lastUpdate = performance.now();
-      const rows = await planSync(local, remote, baseline, () => {
-        active();
-        if (this.status && performance.now() - lastUpdate > 500) {
-          this.status.setText('云笺 · 已复用 ' + cache.hits + ' · 已读取 ' + cache.reads);
-          lastUpdate = performance.now();
-        }
-      }, cache, this.settings);
-      await index.saveDigests(cache.changes);
+      const progress = this.progress.job;
+      let rows;
+      try {
+        rows = await planSync(local, remote, baseline, active, cache,
+          { ...this.settings, progress, lastSync: Number.isFinite(lastSync) ? lastSync : 0 });
+      } finally { await index.saveDigests(cache.changes); }
       active();
       const checkpoint = changes => index.save(changes);
       const verified = rows.filter(row => row.action === 'same' && row.verifiedByOssCrc64);
       if (verified.length) await applyPlan(verified, local, remote, baseline, checkpoint, active);
+      await progress.wait();
       active();
-      const approval = manual ? await preview(this.app, rows, this.settings.bucket + '/' + remote.prefix, this,
-        { hits: cache.hits, reads: cache.reads, verifiedByOssCrc64: verified.length }) : null;
-      if (manual && !approval) return;
+      let approval;
+      if (manual) {
+        this.progress.hide();
+        this.progress = null;
+        this.status?.setText('云笺 · 等待确认');
+        approval = await preview(this.app, rows, remote.root + '/' + remote.prefix, this,
+          { hits: cache.hits, reads: cache.reads, verifiedByOssCrc64: verified.length });
+        if (!approval) {
+          this.scheduler.configure(this.settings);
+          return;
+        }
+        active();
+        this.progress = new ProgressPanel(Notice, this.status, true);
+      }
       active();
       this.status?.setText('云笺 · 正在同步');
       const n = await applyPlan(rows, local, remote, baseline, checkpoint, active,
-        { ...this.settings, manual, batchApproved: approval?.batchApproved });
+        { ...this.settings, manual, archive: index.archive, batchApproved: approval?.batchApproved, progress: this.progress.job });
+      for (const path of local.renames.keys()) {
+        if (!baseline.has(path) || this.app.vault.getAbstractFileByPath(path)) local.renames.delete(path);
+      }
       active();
-      this.app.saveLocalStorage(readyKey, true);
-      const pending = n.pendingDelete ? ' · 待确认删除 ' + n.pendingDelete : '';
+      this.app.saveLocalStorage(readyKey, startedAt);
+      const pending = (n.pendingDelete ? ' · 待确认删除 ' + n.pendingDelete : '') +
+        (n.pendingMove ? ' · 待确认云端移动 ' + n.pendingMove : '');
       if (!manual && pending && !this.summary.endsWith(pending)) {
-        new Notice(`有 ${n.pendingDelete} 个云端文件待确认删除。请打开同步预览。`);
+        new Notice('云笺' + pending + '。请打开同步预览。');
       }
       this.summary = '云笺 · ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) +
-        ' ↑' + n.up + ' ↓' + n.down + (n.deleteRemote ? ' · 删除云端 ' + n.deleteRemote : '') + (n.conflict ? ' · 冲突 ' + n.conflict : '') +
+        (n.merge ? ' · 合并 ' + n.merge : '') +
+        (n.moveLocal ? ' · 本地移动 ' + n.moveLocal : '') +
+        ' ↑' + n.up + ' ↓' + n.down + (n.move ? ' · 云端移动 ' + n.move : '') + (n.deleteRemote ? ' · 删除云端 ' + n.deleteRemote : '') + (n.conflict ? ' · 冲突 ' + n.conflict : '') +
         (n.review ? ' · 待核对 ' + n.review : '') + (n.missing ? ' · 单侧移除 ' + n.missing : '') +
         (n.skip ? ' · 跳过 ' + n.skip : '') + (n.excluded ? ' · 按规则排除 ' + n.excluded : '') +
         (verified.length ? ' · OSS 校验一致 ' + verified.length : '') + pending;
@@ -129,14 +242,19 @@ export default class VaultS3Sync extends Plugin {
       if (manual) new Notice(this.summary);
     } catch (err) {
       if (!this.stopped) {
-        const message = '云笺同步暂停 · ' + err.message;
+        const cancelled = err instanceof SyncCancelled;
+        if (cancelled) this.scheduler.configure(this.settings);
+        const message = cancelled ? '云笺 · 已结束本轮，已完成的进度已保存。' : '云笺同步暂停 · ' + err.message;
         if (manual || this.summary !== message) new Notice(message, 10000);
         this.summary = message;
       }
     } finally {
+      this.progress?.hide();
+      this.progress = null;
       index?.close();
       this.busy = false;
       if (!this.stopped) this.status?.setText(this.summary || '云笺 · 待同步');
+      this.scheduler.setBusy(false);
     }
   }
 };

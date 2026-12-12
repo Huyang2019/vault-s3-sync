@@ -25,7 +25,7 @@ export async function forgetMatchingBaselines(vaultId, matches) {
     keys.onsuccess = () => {
       for (const key of keys.result) {
         const [group, path] = key;
-        if (group !== digestGroup && matches(path)) store.delete(key);
+        if (group !== digestGroup && !group.startsWith('history:') && matches(path)) store.delete(key);
       }
     };
     await finish(tx);
@@ -57,6 +57,9 @@ export async function openIndex(vaultId, scope) {
     close: () => db.close(),
     load: () => load(scope),
     save: changes => save(scope, changes),
+    history: path => load('history:' + JSON.stringify([scope, path])),
+    archive: (path, snapshot) => save('history:' + JSON.stringify([scope, path]),
+      new Map([[crypto.randomUUID(), { ...snapshot, time: Date.now() }]])),
     loadDigests: () => load(digestGroup),
     saveDigests: changes => save(digestGroup, changes)
   };

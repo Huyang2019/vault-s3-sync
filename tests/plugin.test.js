@@ -1,0 +1,117 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { setImmediate as settle } from 'node:timers/promises';
+import { runInNewContext } from 'node:vm';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
+import { sha256 } from '../src/s3.js';
+import { SyncProgress, SyncCancelled } from '../src/progress.js';
+
+// Run the plugin, scheduler and vault adapter together, without touching disk or S3.
+const { outputFiles } = await build({
+  entryPoints: [fileURLToPath(new URL('../src/plugin.js', import.meta.url))],
+  bundle: true, write: false, format: 'cjs', platform: 'node',
+  external: ['obsidian', './s3.js', './state.js', './ui.js', './progress.js']
+});
+
+async function harness(settings, ready = true) {
+  const events = new Map(), timers = new Map(), calls = [], document = { hidden: false };
+  const window = { setTimeout(fn, ms) { timers.set(fn, ms); return fn; }, clearTimeout: fn => timers.delete(fn) };
+  const on = (name, fn) => { events.set(name, fn); return () => events.delete(name); };
+  const emit = (name, ...args) => events.get(name)(...args);
+  const fire = async ms => {
+    for (const [fn, delay] of [...timers]) if (delay === ms) { timers.delete(fn); fn(); }
+    await settle();
+  };
+  class Plugin {
+    cleanup = [];
+    registerEvent(off) { this.cleanup.push(off); }
+    registerDomEvent(target, name, fn) { this.registerEvent(on(name, fn)); }
+    unload() { this.onunload(); this.cleanup.forEach(off => off()); }
+    addRibbonIcon() {} addCommand() {} addSettingTab() {}
+  }
+  class TFile {}
+  const file = new TFile(), data = new Uint8Array([1, 2]).buffer;
+  const vault = {
+    on, getName: () => '笔记', getFiles: () => [], getAllFolders: () => [],
+    adapter: { exists: () => false }, getAbstractFileByPath: path => file.path === path ? file : null,
+    createBinary(path) { Object.assign(file, { path, stat: { size: data.byteLength } }); emit('create', file); },
+    readBinary: () => data, modifyBinary() { emit('modify', file); },
+    rename(f, path) { const old = f.path; f.path = path; emit('rename', f, old); }
+  };
+  const store = new Map([['vault-s3-sync-settings', { bucket: 'notes', ...settings }], ['vault-s3-sync-ready-test', ready]]);
+  const app = {
+    vault, workspace: { on, onLayoutReady(fn) { app.ready = fn; } }, secretStorage: { getSecret: () => 'test' },
+    loadLocalStorage: k => store.get(k), saveLocalStorage: (k, v) => store.set(k, v)
+  };
+  const deps = {
+    obsidian: { Plugin, TFile, TFolder: class {}, Platform: {}, Notice: class {} },
+    './s3.js': { sha256, S3: class { scope = 'test'; list() { calls.push('list'); return new Map(); } } },
+    './state.js': { openIndex: () => ({ load: () => new Map(), loadDigests: () => new Map(), saveDigests() {}, close() {} }) },
+    './ui.js': { SyncSettings: class {}, preview: () => new Promise(resolve => { app.confirm = resolve; }) },
+    './progress.js': { SyncCancelled, ProgressPanel: class { job = new SyncProgress(() => {}); hide() {} } }
+  };
+  const module = {};
+  runInNewContext(outputFiles[0].text, { module, require: id => deps[id], crypto, TextDecoder, window, document });
+  const plugin = new module.exports.default();
+  plugin.app = app;
+  await plugin.onload();
+  return { plugin, app, fire, emit, calls, timers, events, document, file, data };
+}
+
+test('布局就绪后开库同步，后台不触发，卸载清理监听与定时器', async () => {
+  const { plugin, app, fire, emit, calls, timers, events, document } = await harness({ autoOpen: true, autoFocus: true });
+  emit('focus');
+  assert.equal(timers.size, 0);
+  app.ready();
+  await fire(1000);
+  assert.equal(calls.length, 1);
+  await fire(30000);
+  document.hidden = true;
+  emit('visibilitychange');
+  emit('focus');
+  assert.equal(timers.size, 0);
+  document.hidden = false;
+  emit('visibilitychange');
+  emit('focus');
+  await fire(1000);
+  assert.equal(calls.length, 2);
+  plugin.unload();
+  app.ready();
+  assert.deepEqual([timers.size, events.size], [0, 0]);
+});
+
+test('首次手动同步前不请求，预览期间修改合并到确认后，取消预览会清掉排队任务', async () => {
+  const { plugin, app, fire, emit, calls } = await harness({ autoOpen: true, idleSeconds: 10 }, false);
+  app.ready();
+  await fire(1000);
+  assert.equal(calls.length, 0);
+  for (const approval of [{}, null]) {
+    const before = calls.length;
+    const run = plugin.run(true);
+    await settle();
+    emit('modify', { path: '新笔记.md' });
+    await fire(10000);
+    assert.equal(calls.length, before + 1);
+    app.confirm(approval);
+    await run;
+    await settle();
+    assert.equal(calls.length, before + (approval ? 2 : 1));
+  }
+});
+
+test('下载新建、覆盖及本地移动不触发回传，忽略排除项，移出同步范围仍触发', async () => {
+  const { plugin, app, emit, timers, file, data } = await harness({ idleSeconds: 10, excludedFolders: '归档/', excludedExtensions: 'zip' });
+  app.ready();
+  const local = plugin.local;
+  await local.create('a.bin', data);
+  await local.write('a.bin', data, await sha256(data), false, data.byteLength);
+  await local.move('a.bin', 'b.bin', data.byteLength, null, () => {});
+  emit('create', { path: '项目.ZIP' });
+  emit('delete', { path: '归档/笔记.md' });
+  emit('modify', { path: '.obsidian/config' });
+  assert.deepEqual([local.writing.size, local.renames.size, timers.size], [0, 0, 0]);
+  app.vault.rename(file, '归档/b.bin');
+  assert.equal(local.renames.get('b.bin'), file);
+  assert.deepEqual([...timers.values()], [10000]);
+});

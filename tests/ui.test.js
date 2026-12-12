@@ -1,0 +1,296 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { runInNewContext } from 'node:vm';
+import { transform } from 'esbuild';
+import * as merge from '../src/merge.js';
+import * as sync from '../src/sync.js';
+
+// Run the actual UI handlers with in-memory Obsidian controls.
+class View {
+  children = [];
+  style = {};
+  classList = { toggle() {} };
+  setAttribute(name, value) { this[name] = value; }
+  empty() { this.children = []; }
+  setText(text) { this.text = text; }
+  appendChild(child) {
+    this.children = this.children.filter(v => v !== child);
+    this.children.push(child);
+  }
+  createEl(tag, props) {
+    const child = new View();
+    child.tag = tag;
+    child.setText(props?.text);
+    this.children.push(child);
+    return child;
+  }
+  createDiv() { return this.createEl('div'); }
+}
+class Modal {
+  scope = {};
+  originalScope = this.scope;
+  contentEl = new View();
+  setTitle() {}
+  open() { this.onOpen(); }
+  close() {
+    assert.equal(this.scope, this.originalScope, '预览必须保留 Modal 的快捷键作用域');
+    this.onClose?.();
+  }
+}
+class PluginSettingTab {
+  containerEl = new View();
+  constructor(app) { this.app = app; }
+}
+class Setting {
+  settingEl = { style: {} };
+  controlEl = { style: {} };
+  fields = [];
+  constructor(parent) { parent.children.push(this); }
+  setName(name) { this.name = name; return this; }
+  setDesc(desc) { this.desc = desc; return this; }
+}
+for (const kind of ['Text', 'TextArea', 'Dropdown', 'Toggle', 'Button', 'ExtraButton']) {
+  Setting.prototype['add' + kind] = function (init) {
+    const field = {
+      inputEl: {}, extraSettingsEl: { setAttribute() {} },
+      setPlaceholder() { return this; }, setCta() { return this; }, setIcon() { return this; },
+      setTooltip() { return this; }, addOption() { return this; },
+      setButtonText(text) { this.text = text; return this; },
+      setValue(value) { this.value = value; return this; },
+      setDisabled(value) { this.disabled = value; return this; },
+      onChange(fn) { this.change = value => { this.value = value; fn(value); }; return this; },
+      onClick(fn) { this.click = fn; return this; }
+    };
+    this.fields.push(field);
+    init(field);
+    return this;
+  };
+}
+const { code } = await transform(await readFile(new URL('../src/ui.js', import.meta.url)), { format: 'cjs' });
+const module = {};
+const deps = { './merge.js': merge, obsidian: { Modal, PluginSettingTab, Setting }, './sync.js': sync };
+runInNewContext(code, { module, structuredClone, require: id => deps[id] });
+const { preview, SyncSettings } = module.exports;
+
+test('两端一致时取消和确认都能关闭预览', async () => {
+  const plugin = { settings: { deleteBatchLimit: 10 } };
+  for (const confirm of [false, true]) {
+    const result = preview({}, [], '', plugin, { hits: 2907, reads: 0 });
+    const dialog = plugin.dialog;
+    assert.equal(dialog.execute.text, '确认完成');
+    if (confirm) dialog.execute.click();
+    else dialog.contentEl.children.at(-1).fields[0].click();
+    assert.equal(plugin.dialog, null);
+    assert.equal(Boolean(await result), confirm);
+  }
+});
+
+test('批量删除跳过、恢复或重新选择后仍须确认，预览和按钮同步更新数量', async () => {
+  const plugin = { settings: { deleteBatchLimit: 10 } };
+  const rows = Array.from({ length: 10 }, (_, i) => ({ path: i + '.md', entry: {}, action: 'deleteRemote' }));
+  const approval = preview({}, rows, 'https://storage.example/notes/a/', plugin, { hits: 0, reads: 0 });
+  const { list, batchToggle, deleteReview, execute, summary } = plugin.dialog;
+  const choices = list.children.map(item => item.fields[0]);
+  choices[0].change('skip');
+  assert.equal(deleteReview.settingEl.style.display, '');
+  assert.match(deleteReview.desc, /已选 9/);
+  assert.match(summary.text, /跳过 1 · 待确认删除 9 · 本次删除 0/);
+  assert.match(execute.text, /不删除/);
+  batchToggle.change(true);
+  assert.match(execute.text, /删除云端 9/);
+  choices[1].change('down');
+  assert.equal(batchToggle.value, false);
+  assert.match(summary.text, /下载 1 · 待确认删除 8/);
+  for (const choice of choices.slice(2)) choice.change('skip');
+  assert.equal(deleteReview.settingEl.style.display, 'none');
+  assert.equal(execute.text, '执行同步');
+  choices[0].change('');
+  assert.equal(deleteReview.settingEl.style.display, '');
+  assert.match(summary.text, /待确认删除 1/);
+  execute.click();
+  assert.equal((await approval).batchApproved, false);
+});
+
+test('手动预览默认删除旧文件，批量调整跨页并保留下载限制', async () => {
+  const plugin = { settings: { deleteBatchLimit: 10 } };
+  const rows = Array.from({ length: 58 }, (_, i) => ({
+    path: i + '.md', entry: {}, action: 'deleteRemote', choice: 'skip', holdDelete: true
+  }));
+  rows[57].blocked = { down: '超过下载上限' };
+  rows.push({ path: '大视频', action: 'skip' });
+  const approval = preview({}, rows, 'notes', plugin, { hits: 0, reads: 0 });
+  const { list, summary, batchToggle, contentEl } = plugin.dialog;
+  const buttons = contentEl.children.find(c => c.name === '批量调整').fields;
+  assert.equal(list.children[0].fields[0].value, '');
+  assert.match(summary.text, /待确认删除 58/);
+  batchToggle.change(true);
+  buttons[1].click();
+  assert.equal(batchToggle.value, false);
+  assert.equal(summary.text, '跳过 59');
+  buttons[2].click();
+  assert.equal(summary.text, '下载 57 · 跳过 2');
+  buttons[0].click();
+  assert.match(summary.text, /跳过 1 · 待确认删除 58/);
+  plugin.dialog.close();
+  assert.equal(await approval, null);
+});
+
+test('预览分类和路径筛选叠加，批量调整只影响筛选内各页，全局统计和确认保留', async () => {
+  const plugin = { settings: { deleteBatchLimit: 10 } };
+  const rows = Array.from({ length: 42 }, (_, i) => ({ path: '资料/PDF/' + i, action: 'deleteRemote', entry: {} }));
+  rows.push({ path: '其他/标题.md', action: 'deleteRemote', entry: {} }, { path: '资料/PDF/待处理.md', action: 'conflict' });
+  const approval = preview({}, rows, 'notes', plugin, { hits: 0, reads: 0 });
+  const { filters, input, list, bulk, filterNotice, batchToggle, deleteReview, execute, search, summary } = plugin.dialog;
+  assert.equal(filters.get('').text, '全部 44');
+  filters.get('deleteRemote').onclick();
+  assert.equal(filters.get('deleteRemote')['aria-pressed'], 'true');
+  input.change(' 资料/pdf ');
+  assert.match(bulk.desc, /42 个/);
+  assert.equal(search.desc, '匹配 42 / 44 项');
+  list.children.at(-1).fields[1].click();
+  assert.equal(list.children[0].name, '资料/PDF/40');
+  batchToggle.change(true);
+  bulk.fields[1].click();
+  assert.equal(batchToggle.value, false);
+  assert.ok(rows.slice(0, 42).every(r => r.choice === 'skip'));
+  assert.equal(rows[42].choice, '');
+  assert.equal(deleteReview.settingEl.style.display, '');
+  assert.match(filterNotice.text, /完整清单.*筛选外另有 1 项/);
+  assert.match(summary.text, /跳过 42.*待确认删除 1/);
+  filters.get('conflict').onclick();
+  assert.equal(list.children.length, 1);
+  assert.equal(bulk.settingEl.style.display, 'none');
+  list.children[0].fields[0].change('down');
+  input.change('不存在');
+  assert.match(list.children[0].text, /无匹配/);
+  assert.match(execute.text, /不删除/);
+  search.fields[1].click();
+  assert.equal(input.value, '');
+  assert.equal(list.children[0].fields[0].value, 'skip');
+  assert.equal(rows[43].choice, 'down');
+  assert.equal(filterNotice.text, '');
+  execute.click();
+  assert.equal((await approval).batchApproved, false);
+});
+
+test('移动筛选合并两个方向，搜索新旧路径，云端移动参与删除确认，本地移动不计入', async () => {
+  const plugin = { settings: { deleteBatchLimit: 2 } };
+  const rows = [
+    { path: '原位置/旧.md', action: 'moveSource' },
+    { path: '新/Café.md', source: '原位置/旧.md', action: 'move' },
+    { path: '旧图.jpg', action: 'moveLocalSource' },
+    { path: '新图.jpg', source: '旧图.jpg', action: 'moveLocal' },
+    { path: '已移除.md', action: 'deleteRemote', entry: {} }
+  ];
+  const approval = preview({}, rows, 'notes', plugin, { hits: 0, reads: 0 });
+  const { filters, list, input, execute, batchToggle, deleteReview, summary } = plugin.dialog;
+  assert.equal(filters.get('').text, '全部 3');
+  assert.equal(filters.get('move').text, '移动 2');
+  filters.get('move').onclick();
+  input.change('旧图');
+  assert.equal(list.children[0].name, '新图.jpg');
+  assert.match(list.children[0].desc, /旧图.jpg/);
+  assert.match(deleteReview.desc, /删除 1 项，云端移动 1 项/);
+  assert.match(summary.text, /待确认云端移动 1/);
+  batchToggle.change(true);
+  list.children[0].fields[0].change('skip');
+  assert.equal(batchToggle.value, true);
+  assert.match(execute.text, /移除 2 个云端旧路径/);
+  input.change('Cafe\u0301');
+  assert.equal(list.children[0].name, '新/Café.md');
+  input.change('原位置/旧');
+  list.children[0].fields[0].change('skip');
+  assert.equal(batchToggle.value, false);
+  assert.match(summary.text, /待确认删除 1/);
+  plugin.dialog.close();
+  assert.equal(await approval, null);
+});
+
+test('开库、前台和编辑后同步默认关闭，设置后按布尔值和秒数保存', async () => {
+  const plugin = { settings: {}, secrets: () => ({}), async configure(settings) { this.saved = settings; } };
+  const tab = new SyncSettings({}, plugin);
+  tab.display();
+  const controls = tab.containerEl.children;
+  const field = name => controls.find(c => c.name === name).fields[0];
+  const open = field('打开笔记库时同步'), focus = field('切回前台时同步'), idle = field('停止编辑后同步');
+  assert.deepEqual([open.value, focus.value, idle.value], [false, false, '0']);
+  open.change(true);
+  focus.change(true);
+  idle.change('30');
+  await controls.flatMap(c => c.fields || []).find(f => f.text === '保存设置').click();
+  assert.deepEqual([plugin.saved.autoOpen, plugin.saved.autoFocus, plugin.saved.idleSeconds], [true, true, 30]);
+});
+
+test('保存并预览使用当前目标和密钥，保存失败时留在原页且不发起同步', async () => {
+  const events = [];
+  const plugin = {
+    settings: { endpoint: 'https://old.example', bucket: 'notes' }, secrets: () => ({}),
+    async configure(settings, secrets) {
+      if (!secrets.secretAccessKey) throw Error('缺少密钥');
+      await Promise.resolve();
+      this.settings = settings;
+      events.push(secrets.secretAccessKey);
+    },
+    run(manual) { events.push([manual, this.settings.endpoint]); }
+  };
+  const tab = new SyncSettings({ setting: { close: () => events.push('close') } }, plugin);
+  tab.display();
+  const controls = tab.containerEl.children;
+  const change = (name, value) => controls.find(c => c.name === name).fields[0].change(value);
+  const button = controls.flatMap(c => c.fields || []).find(f => f.text === '保存并预览');
+  change('Endpoint', 'https://new.example');
+  await button.click();
+  assert.deepEqual(events, []);
+  assert.ok(controls.some(c => c.text === '缺少密钥'));
+  assert.equal(button.disabled, false);
+  change('Secret Access Key', 'example-key');
+  await button.click();
+  assert.deepEqual(events, ['example-key', 'close', [true, 'https://new.example']]);
+});
+
+function findControl(view, text) {
+  for (const child of view.children || []) {
+    if (child.tag === 'button' && child.text === text) return child.onclick;
+    const match = child.fields?.find(field => field.text === text);
+    if (match) return match.click;
+    const nested = findControl(child, text);
+    if (nested) return nested;
+  }
+}
+
+test('逐处选择可撤销，应用只更改所选段落，返回后仍需确认同步', async () => {
+  const plugin = { settings: { deleteBatchLimit: 10 } };
+  const row = { path: 'a.md', action: 'merge', plan: merge.mergeNotes('a\nb', 'A\nB', '甲\n乙', 'local') };
+  const result = preview({}, [row], '', plugin, { hits: 0, reads: 0 });
+  const dialog = plugin.dialog;
+  findControl(dialog.contentEl, '逐处选择')();
+  findControl(dialog.child.contentEl, '选择云端')();
+  dialog.child.close();
+  assert.equal(merge.mergedText(row.plan), 'A\nB');
+  findControl(dialog.contentEl, '逐处选择')();
+  findControl(dialog.child.contentEl, '下一处')();
+  findControl(dialog.child.contentEl, '选择云端')();
+  findControl(dialog.child.contentEl, '采用此结果并返回预览')();
+  assert.equal(merge.mergedText(row.plan), 'A\n乙');
+  assert.equal(dialog.execute.text, '执行同步');
+  dialog.execute.click();
+  assert.ok(await result);
+});
+
+test('历史页恢复需要再次确认，空稿不等同取消，后续修改阻止旧合并覆盖', async () => {
+  const plugin = {};
+  const ctx = { path: 'a.md', versions: [], hash: 'changed',
+    snapshots: [{ text: '', result: 'old', plan: merge.mergeNotes('a', 'A', '甲', 'local') }] };
+  const result = module.exports.historyPage(plugin, ctx);
+  const root = plugin.dialog.contentEl;
+  findControl(root, '逐处选择')();
+  assert.equal(findControl(root, '应用合并结果'), undefined);
+  findControl(root, '返回历史')();
+  findControl(root, '查看')();
+  findControl(root, '恢复此版本')();
+  assert.ok(plugin.dialog);
+  findControl(root, '确认更新本地和 OSS')();
+  assert.equal(await result, '');
+  assert.equal(plugin.dialog, null);
+});

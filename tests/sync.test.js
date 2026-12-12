@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { planSync, applyPlan, compileExclusions, DEFAULT_LIMIT_MIB, MIB } from '../src/sync.js';
 import { sha256 } from '../src/s3.js';
 import { DigestCache, digestBytes } from '../src/digests.js';
+import { SyncProgress, SyncCancelled, progressText } from '../src/progress.js';
 
 const bytes = value => new TextEncoder().encode(value).buffer;
 function device(start = {}) {
@@ -161,6 +162,36 @@ test('手动同步达到删除阈值时，需要确认本批删除才会执行',
   assert.equal(cloud.data.size, 0);
   assert.equal(base.size, 0);
 });
+
+test('批量删除跳过一项并恢复一项后，不得绕开原始阈值，确认只删除所选项', async () => {
+  const local = device({ a: 'A', b: 'B', c: 'C' }), cloud = service(), base = new Map();
+  await sync(local, cloud, base);
+  local.content.clear();
+  const rows = await planSync(local, cloud, base);
+  rows[0].choice = 'skip';
+  rows[1].choice = 'down';
+  const policy = { manual: true, deleteBatchLimit: 3 };
+  const n = await applyPlan(rows, local, cloud, base, () => {}, undefined, policy);
+  assert.deepEqual([n.skip, n.down, n.pendingDelete, n.deleteRemote], [1, 1, 1, 0]);
+  assert.deepEqual(local.content.get('b'), bytes('B'));
+  assert.ok(base.get('a').pendingDelete && base.get('c').pendingDelete);
+  assert.equal(base.get('b').pendingDelete, undefined);
+  assert.equal(cloud.data.size, 3);
+  const next = await planSync(local, cloud, base);
+  const scheduled = await applyPlan(next, local, cloud, base, () => {}, undefined,
+    { manual: false, deleteMode: 'scheduled', deleteBatchLimit: 3 });
+  assert.equal(scheduled.pendingDelete, 2);
+  assert.equal(cloud.data.size, 3);
+
+  local.content.delete('b');
+  const approved = await planSync(local, cloud, base);
+  approved[0].choice = 'skip';
+  approved[1].choice = 'down';
+  const result = await applyPlan(approved, local, cloud, base, () => {}, undefined, { ...policy, batchApproved: true });
+  assert.equal(result.deleteRemote, 1);
+  assert.deepEqual([...cloud.data.keys()], ['a', 'b']);
+});
+
 test('重命名先上传新路径，上传失败时保留云端旧路径', async () => {
   const local = device({ a: 'note' }), cloud = service(), base = new Map();
   await sync(local, cloud, base);
@@ -175,6 +206,103 @@ test('重命名先上传新路径，上传失败时保留云端旧路径', async
   cloud.put = put;
   await apply(plan, local, cloud, base);
   assert.deepEqual([...cloud.data.keys()], ['z']);
+});
+
+test('已知改名只在新路径确实上传或校验一致后才自动清旧', async () => {
+  const local = device({ a: 'note' }), cloud = service(), base = new Map();
+  await sync(local, cloud, base);
+  local.content.set('z', local.content.get('a'));
+  local.content.delete('a');
+  local.renames = new Map([['a', { path: 'z' }]]);
+  const policy = { manual: false, deleteMode: 'scheduled' };
+  const plan = await planSync(local, cloud, base);
+  const partial = await applyPlan([plan[0]], local, cloud, base, () => {}, undefined, policy);
+  assert.equal(partial.pendingDelete, 1);
+  assert.ok(cloud.data.has('a'));
+  await cloud.put('z', local.content.get('z'));
+  const next = await planSync(local, cloud, base);
+  assert.equal(next[1].action, 'same');
+  const n = await applyPlan(next, local, cloud, base, () => {}, undefined, policy);
+  assert.equal(n.deleteRemote, 1);
+  assert.deepEqual([...cloud.data.keys()], ['z']);
+});
+
+for (const [reason, settings] of [
+  ['排除目录', { excludedFolders: '归档/' }],
+  ['排除扩展名', { excludedExtensions: '.pdf' }],
+  ['超过上传上限', { uploadLimitMiB: 1 }]
+]) test('离线改名后新路径' + reason + '，定时和默认手动同步保留旧副本，解除限制才清旧', async () => {
+  const local = device({ '普通删除.md': 'note' }), cloud = service(), base = new Map();
+  const data = settings.uploadLimitMiB ? new ArrayBuffer(MIB + 1) : bytes('attachment');
+  local.content.set('旧名.bin', data);
+  await sync(local, cloud, base);
+  local.content.clear();
+  local.content.set('归档/新名.pdf', data);
+  const policy = { manual: false, deleteMode: 'scheduled' };
+  const read = local.read;
+  local.read = async () => assert.fail('不得为识别改名读取被排除或超限的文件');
+  for (const options of [policy, policy, { manual: true }]) {
+    const plan = await planSync(local, cloud, base, undefined, undefined, settings);
+    const old = plan.find(r => r.path === '旧名.bin');
+    assert.equal(old.choice, 'skip');
+    assert.match(old.reason, /改名或移动/);
+    const n = await applyPlan(plan, local, cloud, base, () => {}, undefined, options);
+    if (!options.manual) assert.equal(n.pendingDelete, 1);
+    assert.deepEqual([...cloud.data.keys()], ['旧名.bin']);
+    assert.ok(base.has('旧名.bin'));
+    if (settings.excludedFolders) local.content.set('归档/新名.pdf', bytes('edited after first scan'));
+  }
+  local.read = read;
+  const plan = await planSync(local, cloud, base);
+  const n = await applyPlan(plan, local, cloud, base, () => {}, undefined, policy);
+  assert.deepEqual([n.up, n.deleteRemote], [1, 1]);
+  assert.deepEqual([...cloud.data.keys()], ['归档/新名.pdf']);
+});
+
+test('已知改名后又编辑，跨重启保留旧副本，可手动明确选择删除', async () => {
+  const local = device({ '旧名.md': 'old' }), cloud = service(), base = new Map();
+  await sync(local, cloud, base);
+  local.content.clear();
+  local.content.set('归档/新名.md', bytes('edited after rename'));
+  local.renames = new Map([['旧名.md', { path: '归档/新名.md' }]]);
+  const settings = { excludedFolders: '归档/', manual: false, deleteMode: 'scheduled' };
+  const rows = await planSync(local, cloud, base, undefined, undefined, settings);
+  const saved = new Map();
+  const n = await applyPlan(rows, local, cloud, base, changes => {
+    for (const [path, value] of changes) saved.set(path, value);
+  }, undefined, settings);
+  assert.equal(n.pendingDelete, 1);
+  assert.equal(saved.get('旧名.md').renamedTo, '归档/新名.md');
+  local.renames.clear();
+  const next = await planSync(local, cloud, saved, undefined, undefined, settings);
+  const old = next.find(r => r.path === '旧名.md');
+  assert.equal(old.choice, 'skip');
+  assert.match(old.reason, /归档\/新名.md/);
+  old.choice = '';
+  await applyPlan(next, local, cloud, saved, () => {}, undefined, settings);
+  assert.ok(cloud.data.has('旧名.md'));
+  await apply(next, local, cloud, saved);
+  assert.ok(!cloud.data.has('旧名.md'));
+});
+
+test('离线改名又编辑导致大小变化时，近期未同步文件触发保护，后续仍需手动核对', async () => {
+  const local = device({ '原稿.md': 'old' }), cloud = service(), base = new Map();
+  await sync(local, cloud, base);
+  local.content.clear();
+  local.files = () => new Map([['归档/新稿.md', { size: 100, mtime: 150 }]]);
+  const policy = { manual: false, deleteMode: 'scheduled', excludedFolders: '归档/' };
+  const previewAt = lastSync => planSync(local, cloud, base, undefined, undefined, { ...policy, lastSync });
+  const unrelated = await previewAt(200);
+  assert.equal(unrelated.find(r => r.path === '原稿.md').choice, undefined);
+  for (const lastSync of [100, 200]) {
+    const plan = await previewAt(lastSync);
+    const old = plan.find(r => r.path === '原稿.md');
+    assert.equal(old.choice, 'skip');
+    assert.match(old.reason, /手动核对/);
+    const n = await applyPlan(plan, local, cloud, base, () => {}, undefined, policy);
+    assert.equal(n.pendingDelete, 1);
+    assert.ok(cloud.data.has('原稿.md'));
+  }
 });
 for (const choice of ['up', 'down']) test('双端离线修改，保留另一个版本再' + choice, async () => {
   const a = device({'note.md':'v1'}), cloud = service(), base = new Map();
@@ -496,3 +624,188 @@ test('校验期间文件变化时不缓存，缓存命中也不能绕过写入�
   assert.equal(cloud.data.size,0);
 });
 
+
+test('离线移动复用云端内容，已复制的目标可重试，旧路径最后清理', async () => {
+  const local = device({ '旧/a.jpg': 'photo' }), cloud = service(), base = new Map();
+  await sync(local, cloud, base);
+  local.content.set('新/a.jpg', local.content.get('旧/a.jpg'));
+  local.content.delete('旧/a.jpg');
+  let copies = 0;
+  cloud.copy = async (source, entry, path) => {
+    copies++;
+    assert.equal(cloud.data.get(source).etag, entry.etag);
+    cloud.data.set(path, cloud.data.get(source));
+    return entry.etag;
+  };
+  cloud.put = cloud.get = () => assert.fail('移动不应传输文件');
+  cloud.assertVersion = () => { throw Error('目标已变更'); };
+  const first = await planSync(local, cloud, base);
+  assert.equal(first.find(r => r.action === 'move').source, '旧/a.jpg');
+  await assert.rejects(apply(first, local, cloud, base), /目标已变更/);
+  assert.ok(cloud.data.has('旧/a.jpg'));
+  cloud.assertVersion = (path, item) => assert.equal(cloud.data.get(path).etag, item.etag);
+  const retry = await planSync(local, cloud, base);
+  const n = await apply(retry, local, cloud, base);
+  assert.equal(n.move, 1);
+  assert.equal(copies, 1);
+  assert.deepEqual([...base.keys()], ['新/a.jpg']);
+  assert.deepEqual([...cloud.data.keys()], ['新/a.jpg']);
+});
+
+test('云端移动遵守自动删除策略，和普通删除共用批量保护', async () => {
+  const local = device({ 'a.md': 'first', 'b.md': 'second' }), cloud = service(), base = new Map();
+  await sync(local, cloud, base);
+  local.content.set('new.md', local.content.get('a.md'));
+  local.content.delete('a.md');
+  cloud.copy = async (from, entry, to) => {
+    cloud.data.set(to, cloud.data.get(from));
+    return entry.etag;
+  };
+  cloud.assertVersion = (p, e) => assert.equal(cloud.data.get(p).etag, e.etag);
+  const run = async options => applyPlan(await planSync(local, cloud, base), local, cloud, base,
+    () => {}, undefined, { manual: false, deleteBatchLimit: 2, ...options });
+  assert.equal((await run({})).pendingMove, 1);
+  assert.deepEqual([...cloud.data.keys()], ['a.md', 'b.md']);
+  local.content.delete('b.md');
+  const held = await run({ deleteMode: 'scheduled' });
+  assert.deepEqual([held.pendingMove, held.pendingDelete], [1, 1]);
+  local.content.set('b.md', bytes('second'));
+  assert.equal((await run({ deleteMode: 'scheduled' })).pendingMove, 1);
+  assert.equal((await run({ manual: true })).move, 1);
+  local.content.set('newer.md', local.content.get('new.md'));
+  local.content.delete('new.md');
+  assert.equal((await run({ deleteMode: 'scheduled' })).move, 1);
+  assert.deepEqual([...cloud.data.keys()], ['b.md', 'newer.md']);
+});
+
+test('电脑改名后手机自动跟随，两端相同且不重复传输正文', async () => {
+  const old = '待办/计划.md', path = '归档/本月计划.md';
+  const a = device({ [old]: '本月计划' }), b = device(), cloud = service();
+  const ba = new Map(), bb = new Map();
+  await sync(a, cloud, ba);
+  await sync(b, cloud, bb);
+  cloud.copy = async (source, entry, target) => {
+    assert.equal(cloud.data.get(source).etag, entry.etag);
+    assert.ok(!cloud.data.has(target));
+    cloud.data.set(target, cloud.data.get(source));
+    return entry.etag;
+  };
+  cloud.assertMissing = p => assert.equal(cloud.data.has(p), false);
+  cloud.assertVersion = (p, entry) => assert.equal(cloud.data.get(p).etag, entry.etag);
+  cloud.get = cloud.put = () => assert.fail('改名无需上传和下载正文');
+  b.move = async (source, target) => {
+    assert.equal(source, old);
+    assert.equal(target, path);
+    b.content.set(target, b.content.get(source));
+    b.content.delete(source);
+  };
+  a.content.set(path, a.content.get(old));
+  a.content.delete(old);
+  a.renames = new Map([[old, { path }]]);
+  const auto = async (local, base) => applyPlan(await planSync(local, cloud, base), local, cloud, base,
+    () => {}, undefined, { manual: false, deleteMode: 'scheduled' });
+  assert.equal((await auto(a, ba)).move, 1);
+  assert.equal((await auto(b, bb)).moveLocal, 1);
+  assert.deepEqual([...b.content.keys()], [path]);
+  assert.deepEqual(a.content, b.content);
+  assert.deepEqual(ba, bb);
+  assert.deepEqual(await sync(a, cloud, ba), ['same']);
+  assert.deepEqual(await sync(b, cloud, bb), ['same']);
+});
+
+test('离线移动有多个未核对候选时，同内容的副本不能绕过旧路径保护', async () => {
+  const local = device({ 'old.md': 'abc' }), cloud = service(), base = new Map();
+  await sync(local, cloud, base);
+  local.content.clear();
+  for (const p of ['copy.md', 'a.tmp', 'b.tmp']) local.content.set(p, bytes('abc'));
+  cloud.copy = cloud.remove = () => assert.fail('无法确定目标时应保留旧路径');
+  const options = { manual: false, deleteMode: 'scheduled', excludedExtensions: 'tmp' };
+  const rows = await planSync(local, cloud, base, undefined, undefined, options);
+  const n = await applyPlan(rows, local, cloud, base, () => {}, undefined, options);
+  assert.deepEqual([n.pendingDelete, n.up], [1, 1]);
+  assert.ok(cloud.data.has('old.md'));
+});
+
+test('复制后删除中断，目标 ETag 无法直接比较也能重试，不重复复制', async () => {
+  const local = device({ 'old.md': 'abc' }), cloud = service(), base = new Map();
+  await sync(local, cloud, base);
+  local.content.set('new.md', local.content.get('old.md'));
+  local.content.delete('old.md');
+  cloud.copy = async (source, entry, path) => {
+    cloud.data.set(path, { ...cloud.data.get(source), etag: '"opaque"' });
+    return '"opaque"';
+  };
+  cloud.assertVersion = (p, e) => assert.equal(cloud.data.get(p).etag, e.etag);
+  const remove = cloud.remove;
+  cloud.remove = async (p, item, before) => { await before(); throw Error('离线'); };
+  const saved = new Map(base);
+  const first = await planSync(local, cloud, base);
+  await assert.rejects(applyPlan(first, local, cloud, base, changes => {
+    for (const [path, value] of changes) saved.set(path, value);
+  }), /离线/);
+  assert.equal(saved.get('new.md').etag, '"opaque"');
+  assert.equal(saved.get('old.md').renamedTo, 'new.md');
+  cloud.copy = () => assert.fail('不重复复制');
+  cloud.remove = remove;
+  const retry = await planSync(local, cloud, saved);
+  assert.equal((await apply(retry, local, cloud, saved)).move, 1);
+  assert.deepEqual([...cloud.data.keys()], ['new.md']);
+});
+
+for (const next of ['继续', '结束', '修改后继续']) test('文件间暂停并保存已完成进度 · ' + next, async () => {
+  const local = device({ a: 'abc', b: 'defg' }), cloud = service(), base = new Map();
+  const rows = await planSync(local, cloud, base);
+  let signal;
+  const paused = new Promise(resolve => { signal = resolve; });
+  const progress = new SyncProgress((info, state) => { if (state === 'paused') signal(info); });
+  const put = cloud.put;
+  cloud.put = async (...args) => {
+    if (args[0] === 'a') progress.toggle();
+    return put(...args);
+  };
+  const saved = new Map();
+  const work = applyPlan(rows, local, cloud, base, changes => {
+    for (const [path, value] of changes) saved.set(path, value);
+  }, undefined, { progress });
+  const info = await paused;
+  assert.deepEqual([...cloud.data.keys()], ['a']);
+  assert.deepEqual([...saved.keys()], ['a']);
+  assert.deepEqual([info.done, info.total, info.path, info.bytes, info.totalBytes], [1, 2, 'b', 3, 7]);
+  assert.match(progressText(info, 'paused').title, /已暂停 1\/2/);
+  if (next === '结束') {
+    progress.cancel();
+    await assert.rejects(work, SyncCancelled);
+    assert.deepEqual((await planSync(local, cloud, base)).map(r => r.action), ['same', 'up']);
+  } else if (next === '修改后继续') {
+    local.content.set('b', bytes('edit'));
+    progress.toggle();
+    await assert.rejects(work, /本地文件已变更/);
+    assert.equal(cloud.data.has('b'), false);
+  } else {
+    progress.toggle();
+    assert.equal((await work).up, 2);
+    assert.equal(progress.info.bytes, 7);
+    assert.equal(progress.info.done, 2);
+    assert.deepEqual([...saved.keys()], ['a', 'b']);
+  }
+});
+
+test('比较可暂停和结束，未确认删除及跳过项不计入传输总数，冲突备份计入字节', async () => {
+  const local = device({ a: 'abc', b: 'removed' }), cloud = service(), base = new Map();
+  await sync(local, cloud, base);
+  local.content.delete('b');
+  local.content.set('a', bytes('edit'));
+  local.content.set('ignore.txt', bytes('ignore'));
+  await cloud.put('a', bytes('cloud'), cloud.data.get('a'));
+  const progress = new SyncProgress((info, state) => {
+    if (info.stage === 'scan' && state === 'running') progress.toggle();
+    if (state === 'paused') progress.cancel();
+  });
+  await assert.rejects(planSync(local, cloud, base, undefined, undefined, { progress }), SyncCancelled);
+  const rows = await planSync(local, cloud, base, undefined, undefined, { excludedExtensions: 'txt' });
+  rows.find(r => r.path === 'a').choice = 'up';
+  const transfer = new SyncProgress(() => {});
+  const n = await applyPlan(rows, local, cloud, base, () => {}, undefined, { progress: transfer, deleteBatchLimit: 1 });
+  assert.deepEqual([n.pendingDelete, n.excluded, n.up], [1, 1, 1]);
+  assert.deepEqual([transfer.info.done, transfer.info.total, transfer.info.bytes, transfer.info.totalBytes], [1, 1, 9, 9]);
+});

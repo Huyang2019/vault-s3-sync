@@ -247,3 +247,42 @@ test('正常同步流程仅在 OSS 确认版本后保存基线，并发失败保
   assert.equal(saved.get(path).etag,second.etag);
   assert.equal(baseline.get(path).etag,second.etag);
 });
+
+test('OSS 历史按精确路径翻页，校验版本号、大小、ETag 和原始编辑时间', async () => {
+  const key = settings.prefix + '/' + path;
+  let wrong = false;
+  const client = new S3(settings, keys, req => {
+    const query = new URL(req.url).searchParams;
+    if (query.has('versions')) {
+      const second = query.has('key-marker');
+      if (second) {
+        assert.equal(query.get('key-marker'), key);
+        assert.equal(query.get('version-id-marker'), 'v+2');
+      }
+      const node = second ?
+        '<Version><Key>'+key+'</Key><VersionId>v+1</VersionId><ETag>"abc"</ETag><Size>3</Size><IsLatest>false</IsLatest><LastModified>2025-01-01T00:00:00Z</LastModified></Version><Version><Key>'+key+'.bak</Key></Version>' :
+        '<DeleteMarker><Key>'+key+'</Key><VersionId>v+2</VersionId><IsLatest>true</IsLatest></DeleteMarker><NextKeyMarker>'+key+'</NextKeyMarker><NextVersionIdMarker>v+2</NextVersionIdMarker>';
+      return { status: 200, text: '<ListVersionsResult><Prefix>'+key+'</Prefix><IsTruncated>'+!second+'</IsTruncated>'+node+'</ListVersionsResult>' };
+    }
+    assert.equal(query.get('versionId'), 'v+1');
+    return { status: 200, arrayBuffer: data('abc'), headers: { etag: '"abc"', 'x-oss-version-id': wrong ? 'v2' : 'v+1', 'x-oss-meta-yunjian-mtime': '123' } };
+  });
+  const first = await client.versionPage(path);
+  assert.equal(first.versions[0].deleted, true);
+  const second = await client.versionPage(path, first.next);
+  assert.equal(second.versions.length, 1);
+  const [item] = second.versions;
+  assert.equal(item.modified, Date.parse('2025-01-01T00:00:00Z'));
+  assert.deepEqual(await client.readVersion(path, item), data('abc'));
+  assert.equal(item.modified, 123);
+  wrong = true;
+  await assert.rejects(client.readVersion(path, item), /不匹配/);
+});
+
+test('历史恢复遇到同内容新版本也停止', async () => {
+  const api = service();
+  const previous = api.add('same');
+  api.add('same');
+  await assert.rejects(api.client.put(path, data('restore'), previous), /已变更/);
+  assert.equal(api.history.length, 2);
+});

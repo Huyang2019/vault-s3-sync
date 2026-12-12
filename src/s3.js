@@ -69,6 +69,7 @@ function expected(response, statuses) {
 export class S3 {
   constructor(settings, credentials, transport) {
     Object.assign(this, destination(settings));
+    this.bucket = settings.bucket;
     this.oss = /(?:^|\.)oss(?:-[a-z0-9-]+)?(?:\.dualstack)?\.aliyuncs\.com(?:\.cn)?$/i.test(new URL(this.root).hostname);
     this.request = transport;
     this.signing = { ...credentials, service: 's3', region: settings.region, cache: new Map() };
@@ -119,11 +120,12 @@ export class S3 {
     return { files, next };
   }
 
-  async list() {
+  async list(beforePage) {
     const files = new Map();
     const seen = new Set();
     let token;
     do {
+      if (beforePage) await beforePage(files.size);
       const page = await this.page(token);
       for (const [path, item] of page.files) files.set(path, item);
       token = page.next;
@@ -150,8 +152,63 @@ export class S3 {
     return parseCrc64(header(response, 'x-oss-hash-crc64ecma'));
   }
 
-  async put(path, bytes, previous) {
-    if (this.oss) return (await this.putOssVersion(path, bytes, previous)).etag;
+  copySource(path) {
+    return '/' + [this.bucket, ...(this.prefix + path).split('/')].map(component).join('/');
+  }
+
+  async assertVersion(path, item) {
+    const res = await this.send('HEAD', path, { headers: { 'if-match': item.etag } });
+    expected(res, [200]);
+    const size = header(res, 'content-length');
+    if (header(res, 'etag') !== item.etag || !/^\d+$/.test(size) || Number(size) !== item.size) {
+      throw Error('云端目标已变更，请重新预览。');
+    }
+  }
+
+  async assertMissing(path) {
+    const res = await this.send('HEAD', path);
+    if (res.status === 200) throw Error('云端原路径已恢复，请重新预览。');
+    expected(res, [404]);
+  }
+
+  async copy(source, item, path) {
+    let from = this.copySource(source), before;
+    if (this.oss) {
+      await this.checkOssVersioning();
+      const [version] = await this.ossVersions(source);
+      if (!version || version.deleted || version.etag !== item.etag || version.size !== item.size) {
+        throw Error('云端原文件已变更，请重新预览。');
+      }
+      from += '?versionId=' + component(version.id);
+      [before] = await this.ossVersions(path);
+      if (before && !before.deleted) throw Error('云端目标已存在，请重新预览。');
+    } else if (!this.copyVerified) {
+      await this.verifyWrites();
+      const probe = await this.send('PUT', WRITE_PROBE, { headers: {
+        'x-amz-copy-source': this.copySource(WRITE_PROBE), 'x-amz-metadata-directive': 'REPLACE', 'if-none-match': '*'
+      } });
+      if (probe.status !== 412) throw Error('服务未验证云端复制的目标保护条件，已保留原文件。');
+      this.copyVerified = true;
+    }
+    const headers = { 'x-amz-copy-source': from, 'x-amz-copy-source-if-match': item.etag };
+    if (!this.oss) headers['if-none-match'] = '*';
+    const res = await this.send('PUT', path, { headers });
+    expected(res, [200]);
+    const root = xml(res.text);
+    const etag = field(root, 'ETag');
+    if (root.localName !== 'CopyObjectResult' || !etag) throw Error('云端复制未获确认，请重新预览。');
+    if (this.oss) {
+      const id = versionId(res);
+      const [current, parent] = await this.ossVersions(path);
+      if (!id || id === 'null' || id === before?.id || current?.id !== id || current.deleted ||
+          current.etag !== etag || current.size !== item.size) throw Error('OSS 复制版本未获确认，请重新预览。');
+      if (before?.id !== parent?.id) await this.undoOssVersion(path, id, parent?.id, '复制');
+    }
+    return etag;
+  }
+
+  async put(path, bytes, previous, mtime) {
+    if (this.oss) return (await this.putOssVersion(path, bytes, previous, mtime)).etag;
     const headers = previous ? { 'if-match': previous.etag } : { 'if-none-match': '*' };
     const res = await this.send('PUT', path, { headers, body: bytes });
     expected(res, [200, 201, 204]);
@@ -273,9 +330,15 @@ export class S3 {
   }
 
   async ossVersions(path) {
+    return (await this.versionPage(path, null, 2)).versions;
+  }
+
+  async versionPage(path, cursor, limit = 50) {
     const key = this.prefix + path;
     // An exact key sorts before longer keys with the same prefix. OSS returns newest revisions first.
-    const res = await this.send('GET', null, { query: { versions: '', prefix: key, 'max-keys': '2' } });
+    const query = { versions: '', prefix: key, 'max-keys': String(limit) };
+    if (cursor) Object.assign(query, { 'key-marker': key, 'version-id-marker': cursor });
+    const res = await this.send('GET', null, { query });
     if (res.status === 403) throw Error('需要 OSS 权限 oss:ListObjectVersions 才能核对远端版本。');
     expected(res, [200]);
     const root = xml(res.text);
@@ -296,27 +359,49 @@ export class S3 {
       const etag = field(node, 'ETag');
       const rawSize = field(node, 'Size');
       const size = Number(rawSize);
-      if (!id || field(node, 'IsLatest') !== String(versions.length === 0) ||
+      if (!id || field(node, 'IsLatest') !== String(!cursor && versions.length === 0) ||
           (!deleted && (!etag || !rawSize || !Number.isSafeInteger(size) || size < 0))) {
         throw Error('OSS 返回的版本信息不完整，请重新预览。');
       }
-      versions.push({ id, deleted, etag, size });
+      const modified = Date.parse(field(node, 'LastModified'));
+      versions.push({ id, deleted, etag, size, modified });
     }
-    if (truncated === 'true' && listed < 2) throw Error('OSS 版本页不完整，请重新预览。');
-    return versions;
+    if (truncated === 'true' && listed < 2 && limit === 2) throw Error('OSS 版本页不完整，请重新预览。');
+    let next = null;
+    if (limit !== 2 && truncated === 'true' && listed === versions.length) {
+      next = field(root, 'NextVersionIdMarker');
+      if (!next || next === cursor || field(root, 'NextKeyMarker') !== key) throw Error('OSS 历史分页信息不完整。');
+    }
+    return { versions, next };
   }
 
-  async putOssVersion(path, bytes, previous) {
+  async readVersion(path, item) {
+    if (!item.id || item.deleted) throw Error('无法读取删除标记。');
+    const res = await this.send('GET', path, { query: { versionId: item.id } });
+    if (res.status === 403) throw Error('读取历史需要 OSS 权限 oss:GetObjectVersion。');
+    expected(res, [200]);
+    const data = res.arrayBuffer;
+    if (versionId(res) !== item.id || header(res, 'etag') !== item.etag || data.byteLength !== item.size) {
+      throw Error('OSS 返回的历史版本不匹配。');
+    }
+    const modified = Number(header(res, 'x-amz-meta-yunjian-mtime') || header(res, 'x-oss-meta-yunjian-mtime'));
+    if (Number.isSafeInteger(modified) && modified > 0) item.modified = modified;
+    return data;
+  }
+
+  async putOssVersion(path, bytes, previous, mtime) {
     const md5 = btoa(SparkMD5.ArrayBuffer.hash(bytes, true));
     await this.checkOssVersioning();
     const [before] = await this.ossVersions(path);
     const existed = !!before && !before.deleted;
-    if (existed !== !!previous || (existed && (before.etag !== previous.etag ||
+    if ((previous?.id && before?.id !== previous.id) || existed !== (!!previous && !previous.deleted) || (existed && (before.etag !== previous.etag ||
         (previous.size !== undefined && previous.size !== before.size)))) {
       throw Error('OSS 远端文件已变更，请重新预览。');
     }
 
-    const res = await this.send('PUT', path, { body: bytes, headers: { 'content-md5': md5 } });
+    const headers = { 'content-md5': md5 };
+    if (/\.md$/i.test(path) && Number.isFinite(mtime)) headers['x-amz-meta-yunjian-mtime'] = String(Math.floor(mtime));
+    const res = await this.send('PUT', path, { body: bytes, headers });
     expected(res, [200, 201, 204]);
     const id = versionId(res);
     const etag = header(res, 'etag');
