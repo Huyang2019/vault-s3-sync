@@ -146,6 +146,80 @@ test('存储服务忽略删除条件时，实际文件不会收到 DELETE', asyn
   await assert.rejects(client.remove('note.md', { etag: tag }), /If-Match 条件删除/);
   assert.equal(calls, 2);
 });
+
+function diagnosticService({ list = true, upload = true, conditionalDelete = true } = {}) {
+  const calls = [];
+  let present = false;
+  const root = '/api/notes-bucket/obsidian/生活/';
+  const client = new S3(settings, credentials, async ({ url, method, headers, body }) => {
+    const target = new URL(url);
+    const path = decodeURIComponent(target.pathname);
+    calls.push({ path, method, headers });
+    if (target.searchParams.has('list-type')) {
+      assert.equal(target.searchParams.get('prefix'), 'obsidian/生活/');
+      if (!list) return { status: 403 };
+      const sample = ['../unsafe.md', 'example.md'].map(name =>
+        '<Contents><Key>obsidian/生活/' + name + '</Key><ETag>&quot;old&quot;</ETag><Size>4</Size></Contents>');
+      return { status: 200, text: '<ListBucketResult>' + sample.join('') + '</ListBucketResult>' };
+    }
+    if (method === 'HEAD') {
+      assert.equal(path, root + 'example.md');
+      return { status: 200 };
+    }
+    assert.ok(path.startsWith(root));
+    assert.match(path.slice(root.length), /^\.vault-s3-sync\/connection-test-[0-9a-f-]+$/);
+    if (method === 'PUT') {
+      if (!upload) return { status: 403 };
+      assert.equal(body.byteLength, 0);
+      if (headers['if-none-match'] === '*' && present) return { status: 412 };
+      if (headers['if-match'] !== undefined && headers['if-match'] !== tag) return { status: 412 };
+      present = true;
+      return { status: 200, headers: { etag: tag } };
+    }
+    assert.equal(present, true);
+    if (method === 'GET') {
+      assert.equal(headers['if-match'], tag);
+      return { status: 200, headers: { etag: tag }, arrayBuffer: new ArrayBuffer(0) };
+    }
+    assert.equal(method, 'DELETE');
+    if (conditionalDelete && headers['if-match'] !== tag) return { status: 412 };
+    present = false;
+    return { status: 204 };
+  });
+  return { client, calls, present: () => present };
+}
+
+test('S3 连接测试验证条件上传、读取和条件删除，只写入本次独立测试对象', async () => {
+  const service = diagnosticService();
+  const results = await service.client.diagnose();
+  assert.deepEqual(results.map(r => [r.name, r.status]), [
+    ['列出', 'ok'], ['上传', 'ok'], ['读取', 'ok'], ['条件删除', 'ok']
+  ]);
+  const writes = service.calls.filter(r => r.method === 'PUT');
+  const deletions = service.calls.filter(r => r.method === 'DELETE');
+  assert.equal(new Set([...writes, ...deletions].map(r => r.path)).size, 1);
+  assert.equal(writes.at(-1).headers['if-match'], tag);
+  assert.equal(deletions.length, 2);
+  assert.equal(deletions.at(-1).headers['if-match'], tag);
+  assert.equal(service.present(), false);
+});
+
+test('连接测试分开报告权限和条件支持，无法上传时用元数据检查读取', async () => {
+  const readOnly = diagnosticService({ upload: false });
+  const list = await readOnly.client.diagnose();
+  assert.deepEqual(list.map(r => r.status), ['ok', 'failed', 'ok', 'skipped']);
+  assert.match(list[1].detail, /403/);
+  assert.ok(readOnly.calls.some(r => r.method === 'HEAD'));
+  assert.ok(readOnly.calls.every(r => r.method !== 'DELETE'));
+
+  const unsupported = diagnosticService({ list: false, conditionalDelete: false });
+  const partial = await unsupported.client.diagnose();
+  assert.deepEqual(partial.map(r => r.status), ['failed', 'ok', 'ok', 'failed']);
+  assert.match(partial.at(-1).detail, /If-Match 条件删除/);
+  assert.equal(unsupported.calls.filter(r => r.method === 'DELETE').length, 1);
+  assert.equal(unsupported.present(), false);
+});
+
 test('AWS 区域、虚拟主机、独立远端目录', () => {
   assert.equal(destination({...settings,endpoint:'',region:'cn-north-1',pathStyle:false}).root,'https://notes-bucket.s3.cn-north-1.amazonaws.com.cn');
   assert.throws(() => destination({...settings,prefix:''}));

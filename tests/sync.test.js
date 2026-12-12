@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { planSync, applyPlan, DEFAULT_LIMIT_MIB, MIB } from '../src/sync.js';
+import { planSync, applyPlan, compileExclusions, DEFAULT_LIMIT_MIB, MIB } from '../src/sync.js';
 import { sha256 } from '../src/s3.js';
-import { DigestCache } from '../src/digests.js';
+import { DigestCache, digestBytes } from '../src/digests.js';
 
 const bytes = value => new TextEncoder().encode(value).buffer;
 function device(start = {}) {
@@ -97,6 +97,70 @@ test('本地删除只传播到未改动的已同步文件，预览后的本地�
   assert.deepEqual(cloud.data.get('a').bytes, bytes('remote edit'));
   assert.deepEqual(await sync(device(), cloud, new Map()), ['down']);
 });
+
+test('定时同步默认等待手动删除，允许定时删除后可执行未达到阈值的删除', async () => {
+  const local = device({ a: 'note' }), cloud = service(), base = new Map();
+  await sync(local, cloud, base);
+  local.content.delete('a');
+  const rows = await planSync(local, cloud, base);
+  const pending = await applyPlan(rows, local, cloud, base, () => {}, undefined, { manual: false });
+  assert.equal(pending.pendingDelete, 1);
+  assert.equal(cloud.data.has('a'), true);
+  const done = await applyPlan(rows, local, cloud, base, () => {}, undefined, { manual: false, deleteMode: 'scheduled' });
+  assert.equal(done.deleteRemote, 1);
+  assert.equal(cloud.data.has('a'), false);
+});
+
+test('定时批量保护保留待删记录并照常上传和下载，数量降低后仍需手动确认', async () => {
+  const local = device({ a: 'A', b: 'B' }), cloud = service(), base = new Map();
+  await sync(local, cloud, base);
+  local.content.delete('a');
+  local.content.delete('b');
+  local.content.set('upload', bytes('new local'));
+  await cloud.put('download', bytes('new remote'));
+  const rows = await planSync(local, cloud, base);
+  const persisted = new Map(base);
+  const checkpoint = changes => {
+    for (const [path, value] of changes) {
+      if (value === null) persisted.delete(path);
+      else persisted.set(path, value);
+    }
+  };
+  const policy = { manual: false, deleteMode: 'scheduled', deleteBatchLimit: 2 };
+  const pending = await applyPlan(rows, local, cloud, base, checkpoint, undefined, policy);
+  assert.deepEqual([pending.up, pending.down, pending.pendingDelete, pending.deleteRemote], [1, 1, 2, 0]);
+  assert.ok(persisted.get('a').pendingDelete && persisted.get('b').pendingDelete);
+  assert.ok(cloud.data.has('upload') && local.content.has('download'));
+
+  local.content.set('a', bytes('A'));
+  const restarted = new Map(persisted);
+  const next = await planSync(local, cloud, restarted);
+  const stillPending = await applyPlan(next, local, cloud, restarted, checkpoint, undefined, policy);
+  assert.equal(stillPending.pendingDelete, 1);
+  assert.equal(cloud.data.has('b'), true);
+  assert.equal(persisted.get('a').pendingDelete, undefined);
+  assert.match(next.find(r => r.path === 'b').reason, /等待手动确认/);
+
+  const approved = await applyPlan(next, local, cloud, restarted, checkpoint, undefined, { ...policy, manual: true });
+  assert.equal(approved.deleteRemote, 1);
+  assert.equal(persisted.has('b'), false);
+  assert.equal(cloud.data.has('b'), false);
+});
+
+test('手动同步达到删除阈值时，需要确认本批删除才会执行', async () => {
+  const local = device({ a: 'A', b: 'B' }), cloud = service(), base = new Map();
+  await sync(local, cloud, base);
+  local.content.clear();
+  const rows = await planSync(local, cloud, base);
+  const policy = { manual: true, deleteBatchLimit: 2 };
+  const pending = await applyPlan(rows, local, cloud, base, () => {}, undefined, policy);
+  assert.equal(pending.pendingDelete, 2);
+  assert.equal(cloud.data.size, 2);
+  const done = await applyPlan(rows, local, cloud, base, () => {}, undefined, { ...policy, batchApproved: true });
+  assert.equal(done.deleteRemote, 2);
+  assert.equal(cloud.data.size, 0);
+  assert.equal(base.size, 0);
+});
 test('重命名先上传新路径，上传失败时保留云端旧路径', async () => {
   const local = device({ a: 'note' }), cloud = service(), base = new Map();
   await sync(local, cloud, base);
@@ -182,6 +246,55 @@ test('忽略配置和备份，跳过穿越、大小写别名、目录冲突和�
   assert.ok(rows.every(r => r.action === 'skip'));
 });
 
+test('同步范围匹配完整目录路径和文件扩展名，兼容大小写与 Unicode 文件名', () => {
+  const excludes = compileExclusions({ excludedFolders: '视频/\r\n素材\\Café/', excludedExtensions: 'mp4，.tar.gz\n.PDF' });
+  assert.match(excludes('视频/原片/a.png'), /排除目录/);
+  assert.match(excludes('素材/Cafe\u0301/a.png'), /排除目录/);
+  assert.match(excludes('笔记/附件.MP4'), /排除文件类型 .mp4/);
+  assert.match(excludes('归档/archive.TAR.GZ'), /排除文件类型 .tar.gz/);
+  assert.match(excludes('手册.Pdf'), /排除文件类型 .pdf/);
+  for (const path of ['视频备份/a.png', '其他/视频/a.png', '视频.md', '档案.tar', '素材/Café备份/a.png']) {
+    assert.equal(excludes(path), '', path);
+  }
+  assert.throws(() => compileExclusions({ excludedFolders: '../视频' }), /相对笔记库的路径/);
+  assert.throws(() => compileExclusions({ excludedFolders: '/视频/' }), /相对笔记库的路径/);
+  assert.throws(() => compileExclusions({ excludedExtensions: '*.mp4' }), /填写扩展名/);
+});
+
+test('排除项同时跳过上传、下载和云端删除，并保留原文件与同步记录', async () => {
+  const local = device({ '视频/本地.png': 'local', 'local.MP4': 'local', 'notes.md': 'notes' });
+  const cloud = service();
+  await cloud.put('视频/云端.png', bytes('remote folder copy'));
+  const etag = await cloud.put('synced.mp4', bytes('remote only'));
+  await cloud.put('image.png', bytes('included'));
+  const baseline = new Map([['synced.mp4', { hash: await sha256(bytes('remote only')), etag, pendingDelete: true }]]);
+  const read = local.read;
+  const reads = [];
+  local.read = async path => { reads.push(path); return read(path); };
+  const rules = { excludedFolders: '视频/', excludedExtensions: '.mp4' };
+  const rows = await planSync(local, cloud, baseline, undefined, undefined, rules);
+  const byPath = new Map(rows.map(row => [row.path, row]));
+  for (const path of ['视频/本地.png', 'local.MP4', '视频/云端.png', 'synced.mp4']) {
+    assert.equal(byPath.get(path).action, 'excluded');
+  }
+  assert.deepEqual(reads, ['notes.md']);
+  const result = await applyPlan(rows, local, cloud, baseline, () => {}, undefined, { manual: false, deleteMode: 'scheduled' });
+  assert.deepEqual([result.up, result.down, result.deleteRemote, result.excluded], [1, 1, 0, 4]);
+  assert.ok(local.content.has('视频/本地.png') && local.content.has('local.MP4'));
+  assert.ok(cloud.data.has('视频/云端.png') && cloud.data.has('synced.mp4'));
+  assert.ok(!cloud.data.has('local.MP4') && !local.content.has('synced.mp4'));
+  assert.equal(baseline.get('synced.mp4').etag, etag);
+});
+
+test('被排除的已有文件仍参与路径碰撞检查，保护现存副本', async () => {
+  const local = device({ 'Attachments/clip.mp4': 'video' }), cloud = service();
+  await cloud.put('attachments/note.md', bytes('note'));
+  const rows = await planSync(local, cloud, new Map(), undefined, undefined, { excludedExtensions: '.mp4' });
+  assert.deepEqual(rows.map(row => [row.path, row.action]), [
+    ['Attachments/clip.mp4', 'excluded'], ['attachments/note.md', 'skip']
+  ]);
+});
+
 test('分别使用上传和下载上限，边界文件可传输，超限新增文件无需读取内容', async () => {
   const local = device(), cloud = service();
   local.files = () => new Map([
@@ -207,6 +320,108 @@ test('分别使用上传和下载上限，边界文件可传输，超限新增�
   assert.deepEqual(reads, ['update-with-large-remote', 'upload-at-limit']);
 });
 
+test('同尺寸分片对象超限时仍标为待核对，有匹配的缓存时可识别两端一致', async () => {
+  const local = device(), cloud = service();
+  const sizes = new Map([
+    ['cold.mov', 431 * MIB], ['small-enough-to-upload.mov', 135 * MIB], ['verified.mov', 450 * MIB]
+  ]);
+  local.files = () => new Map([...sizes].map(([path, size]) => [path, { size }]));
+  local.stamp = async path => path;
+  const md5 = 'f'.repeat(32), hash = 'a'.repeat(64);
+  const reads = [];
+  local.digests = async (path, size) => {
+    assert.equal(size, sizes.get(path));
+    reads.push(path);
+    return { hash, md5 };
+  };
+  const multipart = '"' + 'e'.repeat(32) + '-10"';
+  cloud.list = async () => new Map([...sizes].map(([path, size]) => [path, { size, etag: path === 'verified.mov' ? '"' + md5 + '"' : multipart }]));
+  const cached = new DigestCache(new Map([['verified.mov', { stamp: 'verified.mov', size: sizes.get('verified.mov'), hash, md5 }]]));
+  const policy = { uploadLimitMiB: 420, downloadLimitMiB: 128 };
+  const rows = await planSync(local, cloud, new Map(), undefined, cached, policy);
+  assert.deepEqual(rows.map(row => row.action), ['review', 'review', 'same']);
+  assert.deepEqual(reads, ['small-enough-to-upload.mov']);
+  assert.match(rows[0].reason, /431 MiB.*分片上传.*420 MiB 上传上限.*128 MiB 下载上限/);
+  assert.match(rows[1].reason, /135 MiB.*分片上传.*128 MiB 下载上限/);
+  assert.equal(rows[2].hash, hash);
+  cloud.get = async () => assert.fail('待核对文件默认保留两端');
+  const counts = await apply(rows, local, cloud, new Map());
+  assert.equal(counts.review, 2);
+  assert.equal(counts.skip, 0);
+});
+
+test('OSS 核对超限分片对象后保存基线，下一轮复用结果且无需传输', async () => {
+  const local = device({ 'small.mov': '123456789' }), cloud = service();
+  const small = local.files().get('small.mov');
+  const large = { size: 814 * MIB };
+  local.files = () => new Map([['small.mov', small], ['large.mov', large]]);
+  local.canStreamDigests = true;
+  local.stamp = async path => path;
+  const checksum = 0x995dc9bbdf1939fan.toString();
+  const streamed = [];
+  const read = local.read;
+  local.digests = async (path, size, options) => {
+    if (path === 'small.mov') return digestBytes(await read(path), size, options);
+    assert.equal(size, large.size);
+    assert.equal(options.crc64, true);
+    streamed.push(path);
+    return { hash: 'a'.repeat(64), md5: 'b'.repeat(32), crc64: checksum };
+  };
+  cloud.oss = true;
+  let etag = '"' + 'c'.repeat(32) + '-9"';
+  cloud.list = async () => new Map([['small.mov', { ...small, etag }], ['large.mov', { ...large, etag }]]);
+  const head = [];
+  cloud.getOssCrc64 = async (path, entry) => { head.push(path); assert.equal(entry.etag, etag); return checksum; };
+  cloud.get = cloud.put = cloud.remove = async () => assert.fail('内容一致的对象不得传输或删除');
+  const initialCache = new DigestCache();
+  const baseline = new Map();
+  const first = await planSync(local, cloud, baseline, undefined, initialCache);
+  assert.deepEqual(first.map(row => [row.action, row.verifiedByOssCrc64]), [['same', true], ['same', true]]);
+  assert.deepEqual(streamed, ['large.mov']);
+  assert.deepEqual(head, ['large.mov', 'small.mov']);
+  const saved = new Map();
+  await applyPlan(first, local, cloud, baseline, changes => {
+    for (const [path, entry] of changes) saved.set(path, entry);
+  });
+  assert.equal(saved.get('large.mov').etag, etag);
+  assert.equal(saved.get('small.mov').hash, await sha256(bytes('123456789')));
+
+  const warmCache = new DigestCache(structuredClone(initialCache.entries));
+  head.length = 0;
+  const next = await planSync(local, cloud, new Map(saved), undefined, warmCache);
+  assert.ok(next.every(row => row.action === 'same' && !row.verifiedByOssCrc64));
+  assert.deepEqual(head, []);
+  assert.equal(warmCache.reads, 0);
+  etag = '"' + 'd'.repeat(32) + '-12"';
+  const rechecked = await planSync(local, cloud, new Map(saved), undefined, warmCache);
+  assert.ok(rechecked.every(row => row.action === 'same' && row.verifiedByOssCrc64));
+  assert.deepEqual(head, ['large.mov', 'small.mov']);
+  assert.equal(warmCache.reads, 0);
+});
+
+test('OSS 校验值缺失或不同时保留现有副本，移动端避免整块读取超限文件', async () => {
+  const local = device({ 'different.mov': 'original', 'missing-crc.mov': 'original' }), cloud = service();
+  const files = local.files();
+  files.set('oversized.mov', { size: 814 * MIB });
+  local.files = () => files;
+  local.canStreamDigests = false;
+  cloud.oss = true;
+  cloud.list = async () => new Map([...files].map(([path, file]) => [path, { ...file, etag: '"' + 'e'.repeat(32) + '-2"' }]));
+  const head = [];
+  cloud.getOssCrc64 = async path => {
+    head.push(path);
+    return path === 'different.mov' ? '0' : null;
+  };
+  cloud.get = cloud.put = cloud.remove = async () => assert.fail('未知或冲突的对象默认保留两端');
+  const base = new Map();
+  const rows = await planSync(local, cloud, base);
+  assert.deepEqual(rows.map(row => row.action), ['conflict', 'review', 'review']);
+  assert.match(rows[0].reason, /CRC-64 校验值不同/);
+  assert.deepEqual(head, ['different.mov', 'missing-crc.mov']);
+  await apply(rows, local, cloud, base);
+  assert.equal(base.size, 0);
+});
+
 test('下载可处理超过上传上限的本地旧文件，超限的云端备份不能绕过下载上限', async () => {
   const local = device(), cloud = service();
   local.files = () => new Map([
@@ -225,7 +440,7 @@ test('下载可处理超过上传上限的本地旧文件，超限的云端备�
     ['deleted-local', { hash: 'previous', etag: '"unchanged"' }]
   ]);
   const rows = await planSync(local, cloud, base, undefined, undefined, { uploadLimitMiB: 1, downloadLimitMiB: 2 });
-  assert.deepEqual(rows.map(row => row.action), ['down', 'skip', 'deleteRemote']);
+  assert.deepEqual(rows.map(row => row.action), ['down', 'conflict', 'deleteRemote']);
   assert.match(rows[1].blocked.up, /备份云端文件/);
   assert.match(rows[2].blocked.down, /下载上限/);
   rows[1].choice = 'up';

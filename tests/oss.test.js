@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { DOMParser } from '@xmldom/xmldom';
 import { S3, sha256 } from '../src/s3.js';
 import { applyPlan } from '../src/sync.js';
+import { Crc64, parseCrc64 } from '../src/crc64.js';
 
 globalThis.DOMParser = DOMParser;
 const settings = { endpoint:'https://oss-cn-hangzhou.aliyuncs.com', bucket:'notes-test',
@@ -13,9 +14,54 @@ const path = '笔记/A + B.md';
 const data = s => new TextEncoder().encode(s).buffer;
 const escape = s => s.replaceAll('&','&amp;').replaceAll('<','&lt;');
 
-function service() {
+test('OSS CRC-64 使用 CRC-64/XZ，分块计算保留完整 64 位精度', () => {
+  const crc = new Crc64();
+  assert.equal(crc.digest(), '0');
+  crc.update(new Uint8Array(data('123')));
+  crc.update(new Uint8Array(data('456789')));
+  assert.equal(crc.digest(), 0x995dc9bbdf1939fan.toString());
+  assert.equal(parseCrc64('18446744073709551615'), '18446744073709551615');
+  assert.equal(parseCrc64('18446744073709551616'), null);
+  assert.equal(parseCrc64('1e10'), null);
+  assert.equal(parseCrc64(123), null);
+});
+
+test('OSS CRC-64 只从同一 ETag 和大小的 HEAD 回执读取', async () => {
+  const entry = { etag: '"abc-2"', size: 9 };
+  const validHeaders = { ETag: entry.etag, 'Content-Length': '9', 'X-Oss-Hash-Crc64ecma': '18446744073709551615' };
+  let response = { status: 200, headers: validHeaders };
+  const client = new S3(settings, keys, request => {
+    const url = new URL(request.url);
+    assert.equal(decodeURIComponent(url.pathname), '/' + settings.prefix + '/' + path);
+    assert.equal(request.method, 'HEAD');
+    assert.equal(request.headers['if-match'], entry.etag);
+    assert.equal(request.body, undefined);
+    return response;
+  });
+  assert.equal(await client.getOssCrc64(path, entry), '18446744073709551615');
+  for (const invalid of [
+    { status: 412, headers: validHeaders },
+    { status: 200, headers: { ...validHeaders, ETag: '"updated"' } },
+    { status: 200, headers: { ...validHeaders, 'Content-Length': '8' } },
+    { status: 200, headers: { ...validHeaders, 'X-Oss-Hash-Crc64ecma': '' } },
+    { status: 200, headers: { ...validHeaders, 'X-Oss-Hash-Crc64ecma': '18446744073709551616' } }
+  ]) {
+    response = invalid;
+    assert.equal(await client.getOssCrc64(path, entry), null);
+  }
+});
+
+function service({ diagnostic = false } = {}) {
   const history = [], calls = [];
   let seq = 0;
+  let testKey;
+  function checkKey(key) {
+    if (!diagnostic) { assert.equal(key, settings.prefix + '/' + path); return; }
+    assert.ok(key.startsWith(settings.prefix + '/'));
+    assert.match(key.slice(settings.prefix.length + 1), /^\.vault-s3-sync\/connection-test-[0-9a-f-]+$/);
+    testKey ||= key;
+    assert.equal(key, testKey);
+  }
   function add(text) {
     const value = Buffer.from(text);
     const record = { id:'v'+(++seq), etag:'"'+createHash('md5').update(value).digest('hex')+'"', size:value.byteLength };
@@ -26,13 +72,17 @@ function service() {
   api.client = new S3(settings,keys, async req => {
     const u = new URL(req.url);
     calls.push({method:req.method, url:u});
+    if (u.searchParams.has('list-type')) {
+      assert.ok(diagnostic);
+      return { status: 200, text: '<ListBucketResult/>' };
+    }
     if (req.method==='GET' && u.searchParams.has('versioning')) {
       return {status:200,text:'<VersioningConfiguration><Status>' +
         (api.enabled?'Enabled':'Suspended')+'</Status></VersioningConfiguration>'};
     }
     if (req.method==='GET' && u.searchParams.has('versions')) {
       const key=u.searchParams.get('prefix');
-      assert.equal(key,settings.prefix+'/'+path);
+      checkKey(key);
       assert.equal(u.searchParams.get('max-keys'),'2');
       const entries = history.slice(0,2).map((v,i)=>{
         const tag=v.deleted?'DeleteMarker':'Version';
@@ -43,7 +93,11 @@ function service() {
       return {status:200,text:'<ListVersionsResult><Prefix>'+escape(key)+'</Prefix><IsTruncated>'+
         (history.length>2)+'</IsTruncated>'+entries.join('')+'</ListVersionsResult>'};
     }
-    assert.equal(decodeURIComponent(u.pathname),'/'+settings.prefix+'/'+path);
+    checkKey(decodeURIComponent(u.pathname).slice(1));
+    if (req.method === 'GET' && diagnostic) {
+      assert.equal(req.headers['if-match'], history[0].etag);
+      return { status: 200, headers: { etag: history[0].etag }, arrayBuffer: new ArrayBuffer(0) };
+    }
     if (req.method==='PUT') {
       assert.equal(req.headers['if-match'],undefined);
       assert.equal(req.headers['if-none-match'],undefined);
@@ -86,6 +140,24 @@ test('OSS 版本化新增、更新、空文件及重建删除标记后的对象'
   await s.client.put(path,data(''));
   assert.equal(s.history[0].size,0);
   assert.equal(s.history[1].id,'deleted-before');
+});
+
+test('OSS 连接测试独立报告版本控制，并清理自己的测试对象与删除标记', async () => {
+  const s = service({ diagnostic: true });
+  const result = await s.client.diagnose();
+  assert.deepEqual(result.map(r => [r.name, r.status]), [
+    ['列出', 'ok'], ['OSS 版本控制', 'ok'], ['上传', 'ok'], ['读取', 'ok'], ['OSS 版本化删除', 'ok'], ['OSS 清理测试版本', 'ok']
+  ]);
+  const ids = s.calls.filter(c => c.method === 'DELETE').map(c => c.url.searchParams.get('versionId'));
+  assert.deepEqual(ids, [null, 'v1', 'v2']);
+  assert.equal(s.history.length, 0);
+
+  const suspended = service({ diagnostic: true });
+  suspended.enabled = false;
+  const partial = await suspended.client.diagnose();
+  assert.deepEqual(partial.map(r => r.status), ['ok', 'failed', 'skipped', 'skipped', 'skipped']);
+  assert.match(partial[1].detail, /开启版本控制/);
+  assert.ok(suspended.calls.every(c => c.method === 'GET'));
 });
 
 test('OSS 删除保留历史版本，并在检查到过期预览时保护最新版本', async () => {

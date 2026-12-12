@@ -2,6 +2,7 @@ import { FileSystemAdapter, normalizePath, Platform, TFile, TFolder } from 'obsi
 import { BACKUPS } from './sync.js';
 import { sha256 } from './s3.js';
 import { digestBytes } from './digests.js';
+import { Crc64 } from './crc64.js';
 
 const changed = () => Error('本地文件已变更，请重新预览。');
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -22,6 +23,9 @@ export class LocalVault {
   }
   folders() {
     return this.vault.getAllFolders().map(f => f.path);
+  }
+  get canStreamDigests() {
+    return Boolean(this.fs);
   }
   file(path, expectedSize) {
     const f = this.vault.getAbstractFileByPath(path);
@@ -49,19 +53,23 @@ export class LocalVault {
     if (!this.revisions.has(file)) this.revisions.set(file, crypto.randomUUID());
     return [this.revisions.get(file), file.stat.mtime, file.stat.ctime, size].join('/');
   }
-  async digests(path, size) {
-    if (!this.fs) return digestBytes(await this.read(path, size), size);
+  async digests(path, size, { crc64 = false } = {}) {
+    if (!this.fs) return digestBytes(await this.read(path, size), size, { crc64 });
     const hash = this.crypto.createHash('sha256');
     const md5 = this.crypto.createHash('md5');
+    const checksum = crc64 ? new Crc64() : null;
     let length = 0;
     const stream = this.fs.createReadStream(this.vault.adapter.getFullPath(path), { end: size, highWaterMark: 512 * 1024 });
     for await (const chunk of stream) {
       length += chunk.length;
       hash.update(chunk);
       md5.update(chunk);
+      checksum?.update(chunk);
     }
     if (length !== size) throw changed();
-    return { hash: hash.digest('hex'), md5: md5.digest('hex') };
+    const result = { hash: hash.digest('hex'), md5: md5.digest('hex') };
+    if (checksum) result.crc64 = checksum.digest();
+    return result;
   }
   async ensureParent(path) {
     const parts = path.split('/');

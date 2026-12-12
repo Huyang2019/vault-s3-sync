@@ -1,3 +1,5 @@
+const digestGroup = 'local-digests-v1';
+
 function finish(tx) {
   return new Promise((resolve, reject) => {
     tx.oncomplete = resolve;
@@ -5,13 +7,33 @@ function finish(tx) {
   });
 }
 
-export async function openIndex(vaultId, scope) {
-  const db = await new Promise((resolve, reject) => {
+function openDatabase(vaultId) {
+  return new Promise((resolve, reject) => {
     const req = indexedDB.open('vault-s3-sync/' + vaultId, 1);
     req.onupgradeneeded = () => req.result.createObjectStore('files');
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
+}
+
+export async function forgetMatchingBaselines(vaultId, matches) {
+  const db = await openDatabase(vaultId);
+  try {
+    const tx = db.transaction('files', 'readwrite');
+    const store = tx.objectStore('files');
+    const keys = store.getAllKeys();
+    keys.onsuccess = () => {
+      for (const key of keys.result) {
+        const [group, path] = key;
+        if (group !== digestGroup && matches(path)) store.delete(key);
+      }
+    };
+    await finish(tx);
+  } finally { db.close(); }
+}
+
+export async function openIndex(vaultId, scope) {
+  const db = await openDatabase(vaultId);
   async function load(group) {
     const tx = db.transaction('files');
     const store = tx.objectStore('files');
@@ -31,7 +53,6 @@ export async function openIndex(vaultId, scope) {
     }
     await finish(tx);
   }
-  const digestGroup = 'local-digests-v1';
   return {
     close: () => db.close(),
     load: () => load(scope),
