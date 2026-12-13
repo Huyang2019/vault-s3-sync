@@ -80,7 +80,7 @@ test('两端一致时取消和确认都能关闭预览', async () => {
     const dialog = plugin.dialog;
     assert.equal(dialog.execute.text, '确认完成');
     if (confirm) dialog.execute.click();
-    else dialog.contentEl.children.at(-1).fields[0].click();
+    else findControl(dialog.contentEl, '取消')();
     assert.equal(plugin.dialog, null);
     assert.equal(Boolean(await result), confirm);
   }
@@ -238,7 +238,9 @@ test('保存并预览使用当前目标和密钥，保存失败时留在原页�
   tab.display();
   const controls = tab.containerEl.children;
   const change = (name, value) => controls.find(c => c.name === name).fields[0].change(value);
-  const button = controls.flatMap(c => c.fields || []).find(f => f.text === '保存并预览');
+  assert.equal(controls[0].name, '手动同步');
+  const button = controls[0].fields[0];
+  assert.equal(button.text, '保存并预览');
   change('Endpoint', 'https://new.example');
   await button.click();
   assert.deepEqual(events, []);
@@ -293,4 +295,25 @@ test('历史页恢复需要再次确认，空稿不等同取消，后续修改�
   findControl(root, '确认更新本地和 OSS')();
   assert.equal(await result, '');
   assert.equal(plugin.dialog, null);
+});
+
+test('执行同步位于文件列表和筛选前，本地移除可逐项跳过或恢复到云端', async () => {
+  const plugin = { settings: { deleteBatchLimit: 1 } };
+  const rows = [{ path: 'a.md', action: 'trashLocal' }, { path: 'b.md', action: 'up' }];
+  const result = preview({}, rows, '', plugin, { hits: 0, reads: 0 });
+  const { contentEl, execute, batchToggle, list, search } = plugin.dialog;
+  const children = contentEl.children;
+  const idx = children.findIndex(v => v.fields?.includes(execute));
+  assert.ok(idx >= 0 && idx < children.indexOf(search) && idx < children.indexOf(list));
+  assert.match(execute.text, /跳过移除/);
+  batchToggle.change(true);
+  assert.match(execute.text, /废纸篓 1 项/);
+  const choice = list.children[0].fields[0];
+  choice.change('skip');
+  assert.equal(batchToggle.value, false);
+  assert.equal(execute.text, '执行同步');
+  choice.change('up');
+  assert.equal(rows[0].choice, 'up');
+  plugin.dialog.close();
+  assert.equal(await result, null);
 });

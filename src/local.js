@@ -99,6 +99,15 @@ export class LocalVault {
     try { return await task(); }
     finally { this.writing.delete(path); }
   }
+  async trash(path, size, stamp, hash, active) {
+    const file = this.file(path, size);
+    if (!stamp || await this.stamp(path, size) !== stamp ||
+        (await this.digests(path, size)).hash !== hash ||
+        await this.stamp(path, size) !== stamp || this.file(path, size) !== file) throw changed();
+    active();
+    // false selects the vault's recoverable .trash on desktop and mobile.
+    await this.withWrite(path, () => this.vault.trash(file, false));
+  }
   async move(source, path, size, stamp, active) {
     const file = this.file(source, size);
     await this.ensureParent(path);

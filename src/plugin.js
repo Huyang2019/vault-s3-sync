@@ -226,12 +226,14 @@ export default class VaultS3Sync extends Plugin {
       }
       active();
       this.app.saveLocalStorage(readyKey, startedAt);
-      const pending = (n.pendingDelete ? ' · 待确认删除 ' + n.pendingDelete : '') +
+      const pending = (n.pendingTrash ? ' · 待确认移入废纸篓 ' + n.pendingTrash : '') +
+        (n.pendingDelete ? ' · 待确认删除 ' + n.pendingDelete : '') +
         (n.pendingMove ? ' · 待确认云端移动 ' + n.pendingMove : '');
       if (!manual && pending && !this.summary.endsWith(pending)) {
         new Notice('云笺' + pending + '。请打开同步预览。');
       }
       this.summary = '云笺 · ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) +
+        (n.trashLocal ? ' · 移入废纸篓 ' + n.trashLocal : '') +
         (n.merge ? ' · 合并 ' + n.merge : '') +
         (n.moveLocal ? ' · 本地移动 ' + n.moveLocal : '') +
         ' ↑' + n.up + ' ↓' + n.down + (n.move ? ' · 云端移动 ' + n.move : '') + (n.deleteRemote ? ' · 删除云端 ' + n.deleteRemote : '') + (n.conflict ? ' · 冲突 ' + n.conflict : '') +

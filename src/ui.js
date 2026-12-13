@@ -2,7 +2,7 @@ import { mergedText } from './merge.js';
 import { Notice, Modal, PluginSettingTab, Setting } from 'obsidian';
 import { fold, isDeleteBatch, needsVersionChoice, wantsRemoteDelete } from './sync.js';
 
-const labels = { merge: '合并', move: '云端移动', moveLocal: '本地移动', up: '上传', down: '下载', deleteRemote: '删除云端', conflict: '两端冲突', review: '待核对', missing: '单侧移除', skip: '跳过', excluded: '按规则排除' };
+const labels = { trashLocal: '移入废纸篓', merge: '合并', move: '云端移动', moveLocal: '本地移动', up: '上传', down: '下载', deleteRemote: '删除云端', conflict: '两端冲突', review: '待核对', missing: '单侧移除', skip: '跳过', excluded: '按规则排除' };
 const options = { up: '采用本地', down: '采用云端' };
 const category = row => row.action === 'moveLocal' ? 'move' : row.action;
 
@@ -23,12 +23,24 @@ class Preview extends Modal {
   }
   onOpen() {
     this.setTitle('同步预览');
+    this.summary = this.contentEl.createEl('p');
+    this.filterNotice = this.contentEl.createDiv({ attr: { 'aria-live': 'polite' } });
+    this.deleteReview = new Setting(this.contentEl).setName('确认批量移除').addToggle(toggle => {
+      this.batchToggle = toggle.setValue(false).onChange(approved => {
+        this.batchApproved = approved;
+        this.updateDeleteReview();
+      });
+    });
+    const controls = new Setting(this.contentEl).addButton(b => b.setButtonText('取消').onClick(() => this.close()))
+      .addButton(b => {
+        this.execute = b.setCta().onClick(() => { this.approved = true; this.close(); });
+      });
+    controls.controlEl.style.flexWrap = 'wrap';
     this.contentEl.createEl('p', { text: this.target });
     this.contentEl.createEl('p', { text: '复用本地校验结果 ' + this.stats.hits + ' 个，本次读取 ' + this.stats.reads + ' 个文件。' });
     if (this.stats.verifiedByOssCrc64) this.contentEl.createEl('p', {
       text: `OSS CRC-64 核对一致，${this.stats.verifiedByOssCrc64} 个文件已记入同步记录。`
     });
-    this.summary = this.contentEl.createEl('p');
     const actions = new Map();
     for (const row of this.items) actions.set(category(row), (actions.get(category(row)) || 0) + 1);
     if (this.items.length) this.addFilters(actions);
@@ -48,24 +60,12 @@ class Preview extends Modal {
     }
     if (actions.has('missing')) this.contentEl.createEl('p', { text: '「单侧移除」默认保留现状。你可以逐项恢复。' });
     this.list = this.contentEl.createDiv({ cls: 'vault-s3-plan' });
-    this.filterNotice = this.contentEl.createDiv({ attr: { 'aria-live': 'polite' } });
-    this.deleteReview = new Setting(this.contentEl).setName('确认批量移除云端旧路径').addToggle(toggle => {
-      this.batchToggle = toggle.setValue(false).onChange(approved => {
-        this.batchApproved = approved;
-        this.updateDeleteReview();
-      });
-    });
-    const footer = new Setting(this.contentEl).addButton(b => b.setButtonText('取消').onClick(() => this.close()))
-      .addButton(b => {
-        this.execute = b.setCta().onClick(() => { this.approved = true; this.close(); });
-      });
-    footer.controlEl.style.flexWrap = 'wrap';
     this.filterRows();
   }
   addFilters(actions) {
     const bar = this.contentEl.createDiv();
     Object.assign(bar.style, { display: 'flex', flexWrap: 'wrap', gap: 'var(--size-2-2)' });
-    for (const key of ['', 'merge', 'conflict', 'review', 'deleteRemote', 'missing', 'move', 'up', 'down', 'skip', 'excluded']) {
+    for (const key of ['', 'merge', 'conflict', 'review', 'deleteRemote', 'trashLocal', 'missing', 'move', 'up', 'down', 'skip', 'excluded']) {
       const count = key ? actions.get(key) : this.items.length;
       if (!count) continue;
       const name = key === 'move' ? '移动' : labels[key] || '全部';
@@ -114,20 +114,23 @@ class Preview extends Modal {
       counts.set(action, (counts.get(action) || 0) + 1);
     }
     const moves = counts.get('move') || 0;
-    const affected = selected + moves;
+    const trash = counts.get('trashLocal') || 0;
+    const affected = selected + moves + trash;
     const pending = this.deleteBatch && affected > 0 && !this.batchApproved;
-    const hidden = affected - this.filtered.filter(row => wantsRemoteDelete(row) || (row.choice || row.action) === 'move').length;
+    const hidden = affected - this.filtered.filter(row => wantsRemoteDelete(row) || ['move', 'trashLocal'].includes(row.choice || row.action)).length;
     this.filterNotice.setText(this.filtered.length === this.items.length ? '' :
-      '筛选仅用于查看，同步将按完整清单执行。' + (hidden ? `筛选外另有 ${hidden} 项已选删除或云端移动。` : ''));
-    const summary = [...counts].map(([key, n]) => (pending && key === 'move' ? '待确认' : '') + labels[key] + ' ' + n);
+      '筛选仅用于查看，同步将按完整清单执行。' + (hidden ? `筛选外另有 ${hidden} 项已选移除或云端移动。` : ''));
+    const summary = [...counts].map(([key, n]) => (pending && (key === 'move' || key === 'trashLocal') ? '待确认' : '') + labels[key] + ' ' + n);
     if (pending && selected) summary.push(`待确认删除 ${selected} · 本次删除 0`);
     else if (selected) summary.push(`删除云端 ${selected}`);
     this.summary.setText(summary.join(' · ') || '两端文件内容一致。');
     this.deleteReview.settingEl.style.display = this.deleteBatch && affected ? '' : 'none';
-    this.deleteReview.setDesc(`已选 ${affected} 项。删除 ${selected} 项，云端移动 ${moves} 项（将移除旧路径）。` +
+    this.deleteReview.setDesc(`已选 ${affected} 项。${trash ? '本地移入废纸篓 ' + trash + ' 项，' : ''}删除 ${selected} 项，云端移动 ${moves} 项（将移除旧路径）。` +
       (pending ? '开启后才会执行这些操作。' : ''));
     let label = counts.has('merge') || counts.has('up') || counts.has('down') || counts.has('moveLocal') ? '执行同步' : '确认完成';
-    if (pending) label = moves ? '跳过云端移除并同步其他项' : '仅同步其他文件（不删除）';
+    if (pending && trash) label = '跳过移除并同步其他项';
+    else if (pending) label = moves ? '跳过云端移除并同步其他项' : '仅同步其他文件（不删除）';
+    else if (trash) label = selected || moves ? '同步并移除 ' + affected + ' 项' : '同步并移入废纸篓 ' + trash + ' 项';
     else if (moves) label = `同步并移除 ${affected} 个云端旧路径`;
     else if (selected) label = `同步并删除云端 ${selected} 项`;
     this.execute.setButtonText(label);
@@ -157,8 +160,9 @@ class Preview extends Modal {
           .setValue(row.choice || '').onChange(value => { row.choice = value; this.updateDeleteReview(); }));
       }
       const moving = category(row) === 'move';
-      if (moving || canChooseVersion || row.action === 'missing' || row.action === 'deleteRemote') setting.addDropdown(d => {
-        if (moving || row.action === 'deleteRemote') d.addOption('', labels[row.action]).addOption('skip', '跳过本次');
+      const removal = row.action === 'deleteRemote' || row.action === 'trashLocal';
+      if (moving || canChooseVersion || row.action === 'missing' || removal) setting.addDropdown(d => {
+        if (moving || removal) d.addOption('', labels[row.action]).addOption('skip', '跳过本次');
         else d.addOption('', '跳过');
         if (choosingVersion) {
           for (const [k, label] of Object.entries(options)) if (!row.blocked?.[k]) d.addOption(k, label);
@@ -168,7 +172,7 @@ class Preview extends Modal {
         }
         d.setValue(row.choice || '').onChange(v => {
           row.choice = v;
-          if (row.action === 'deleteRemote' || row.action === 'move') {
+          if (removal || row.action === 'move') {
             this.batchApproved = false;
             this.batchToggle.setValue(false);
           }
@@ -205,6 +209,9 @@ export class SyncSettings extends PluginSettingTab {
     el.empty();
     const draft = { ...plugin.settings };
     const secrets = plugin.secrets();
+    new Setting(el).setName('手动同步').setDesc('保存当前设置，预览同步目标和文件变更。')
+      .addButton(b => b.setCta().setButtonText('保存并预览').onClick(() => save(b, true)));
+    const previewFeedback = el.createDiv({ attr: { 'aria-live': 'polite' } });
     const text = (key, name, hint, placeholder, secret = false) => {
       const source = secret ? secrets : draft;
       let input;
@@ -277,18 +284,19 @@ export class SyncSettings extends PluginSettingTab {
     new Setting(el).setName('云端删除策略').setDesc('所有自动同步均遵循此策略。手动同步会先显示预览。')
       .addDropdown(d => d.addOption('manual', '仅手动确认').addOption('scheduled', '允许自动删除')
         .setValue(draft.deleteMode).onChange(v => { draft.deleteMode = v; }));
-    positiveInteger('deleteBatchLimit', '批量删除确认阈值', '删除和云端移动总数达到此值时，须在预览中确认，其他文件仍可同步。');
+    positiveInteger('deleteBatchLimit', '批量删除确认阈值', '本地移入废纸篓、云端删除和云端移动总数达到此值时，须在预览中确认，其他文件仍可同步。');
     const feedback = el.createDiv({ attr: { 'aria-live': 'polite' } });
     const save = async (button, withPreview) => {
+      const message = withPreview ? previewFeedback : feedback;
       button.setDisabled(true);
-      feedback.setText('正在保存设置…');
+      message.setText('正在保存设置…');
       try {
         await plugin.configure({ ...draft }, { ...secrets });
         if (withPreview) {
           this.app.setting?.close();
           plugin.run(true);
-        } else feedback.setText('已保存。');
-      } catch (err) { feedback.setText(err.message); }
+        } else message.setText('已保存。');
+      } catch (err) { message.setText(err.message); }
       finally { button.setDisabled(false); }
     };
     new Setting(el).setDesc('连接测试使用当前输入，在远端 .vault-s3-sync/ 下上传和清理测试对象。权限不足或桶开启版本控制时，可能保留测试对象或测试版本。')
@@ -306,8 +314,6 @@ export class SyncSettings extends PluginSettingTab {
         } catch (err) { feedback.setText('连接失败 · ' + err.message); }
         finally { b.setDisabled(false); }
       })).addButton(b => b.setButtonText('保存设置').onClick(() => save(b, false)));
-    new Setting(el).setName('手动同步').setDesc('保存当前设置，预览同步目标和文件变更。')
-      .addButton(b => b.setCta().setButtonText('保存并预览').onClick(() => save(b, true)));
     if (plugin.summary) el.createEl('p', { text: plugin.summary });
   }
 }

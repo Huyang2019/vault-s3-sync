@@ -145,3 +145,88 @@ test('创建和更新只在插件写入期间标记目标，异常后不屏蔽�
   assert.deepEqual(touched, ['新增.md', source, '附件.pdf']);
   assert.equal(local.writing.size, 0);
 });
+
+async function deletedOnComputer() {
+  const env = await fixture();
+  const { local, remote, file, files } = env;
+  const trashed = [];
+  local.vault.trash = async (target, system) => {
+    assert.equal(target, file);
+    assert.equal(system, false);
+    assert.ok(local.writing.has(source));
+    trashed.push(target);
+    files.delete(source);
+  };
+  remote.list = async () => new Map();
+  remote.oss = true;
+  remote.ossVersions = async p => {
+    assert.equal(p, source);
+    return [{ deleted: true, id: 'marker' }, { etag, size }];
+  };
+  return { ...env, trashed, plan: () => sync.planSync(local, remote, env.base) };
+}
+
+test('电脑删除并同步到 OSS，手机下次自动同步只移入库内废纸篓，不再上传', async () => {
+  const { local, remote, base, plan, trashed, file } = await deletedOnComputer();
+  const rows = await plan();
+  assert.equal(rows[0].action, 'trashLocal');
+  const changes = new Map();
+  const counts = await sync.applyPlan(rows, local, remote, base, dirty => {
+    for (const [key, value] of dirty) changes.set(key, value);
+  }, undefined, { manual: false });
+  assert.equal(counts.trashLocal, 1);
+  assert.deepEqual(trashed, [file]);
+  assert.equal(base.has(source), false);
+  assert.deepEqual([...changes], [[source, null]]);
+  assert.deepEqual(await plan(), []);
+});
+
+test('手机有改动、OSS 缺少删除标记或版本查询失败，均保留副本', async () => {
+  for (const change of [
+    env => env.base.get(source).hash = 'edited',
+    env => env.remote.ossVersions = async () => [],
+    env => env.remote.ossVersions = async () => [{ deleted: false, id: 'v2' }],
+    env => env.remote.ossVersions = async () => { throw Error('403'); }
+  ]) {
+    const env = await deletedOnComputer();
+    change(env);
+    const rows = await env.plan();
+    assert.equal(rows[0].action, 'missing');
+    await sync.applyPlan(rows, env.local, env.remote, env.base, () => {});
+    assert.equal(env.trashed.length, 0);
+    assert.ok(env.base.has(source));
+  }
+});
+
+test('预览后手机同大小修改、云端恢复或重新删除，均中止移入废纸篓', async () => {
+  for (const change of [
+    env => env.local.vault.readBinary = async () => new ArrayBuffer(size),
+    env => env.remote.ossVersions = async () => [{ deleted: false, id: 'v2' }],
+    env => env.remote.ossVersions = async () => [{ deleted: true, id: 'new' }]
+  ]) {
+    const env = await deletedOnComputer();
+    const rows = await env.plan();
+    change(env);
+    await assert.rejects(sync.applyPlan(rows, env.local, env.remote, env.base, () => {}), /重新预览/);
+    assert.equal(env.trashed.length, 0);
+    assert.ok(env.base.has(source));
+  }
+});
+
+test('批量接收删除即使开启自动云端删除也需手动确认，可跳过', async () => {
+  const { local, remote, base, plan, trashed } = await deletedOnComputer();
+  const run = async opts => sync.applyPlan(await plan(), local, remote, base, () => {}, undefined, opts);
+  assert.equal((await run({ manual: false, deleteMode: 'scheduled', deleteBatchLimit: 1 })).pendingTrash, 1);
+  assert.equal((await run({ manual: false })).pendingTrash, 1);
+  const rows = await plan();
+  rows[0].choice = 'skip';
+  await sync.applyPlan(rows, local, remote, base, () => {});
+  assert.equal(trashed.length, 0);
+  assert.equal((await run({ manual: true, deleteBatchLimit: 1, batchApproved: true })).trashLocal, 1);
+});
+
+test('改名匹配先于删除标记，手机跟随移动，不移入废纸篓', async () => {
+  const { remote, plan } = await deletedOnComputer();
+  remote.list = async () => new Map([[path, { etag, size }]]);
+  assert.deepEqual((await plan()).map(row => row.action).sort(), ['moveLocal', 'moveLocalSource']);
+});

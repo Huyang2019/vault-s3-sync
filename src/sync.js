@@ -23,7 +23,7 @@ export function wantsRemoteDelete(row) {
 
 export function isDeleteBatch(rows, limit) {
   // A preview choice must never lower the original batch's protection.
-  return rows.filter(row => row.action === 'deleteRemote' || row.action === 'move').length >= limit;
+  return rows.filter(row => row.action === 'deleteRemote' || row.action === 'move' || row.action === 'trashLocal').length >= limit;
 }
 
 export function compileExclusions({ excludedFolders = '', excludedExtensions = '' } = {}) {
@@ -314,6 +314,26 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
   protectRenames(rows, files, baseline, local, settings.lastSync);
   if (remote.copy) groupMoves(rows, baseline, local);
   groupLocalMoves(rows, baseline, local, remote);
+  // A missing listing alone is never proof of deletion. Resolve moves first.
+  if (remote.oss && remote.ossVersions && local.trash) {
+    for (const row of rows) {
+      if (row.action !== 'missing' || row.entry || !row.stamp || !row.hash) continue;
+      const base = baseline.get(row.path);
+      if (row.hash !== base?.hash || base.pendingDelete || base.renamedTo !== undefined) continue;
+      active();
+      if (progress) await progress.wait();
+      active();
+      try {
+        const [marker] = await remote.ossVersions(row.path);
+        if (!marker?.deleted || !marker.id || marker.id === 'null') continue;
+        row.action = 'trashLocal';
+        row.marker = marker.id;
+        row.reason = 'OSS 已删除，本地未改动，将移入库内 .trash';
+      } catch (error) {
+        row.reason = '未能核实云端删除，保留本地 · ' + error.message;
+      }
+    }
+  }
   return rows;
 }
 
@@ -326,7 +346,7 @@ function transferBytes(row, action) {
 
 export async function applyPlan(rows, local, remote, baseline, checkpoint, active = () => {},
     { manual = true, deleteMode = 'manual', deleteBatchLimit = DEFAULT_DELETE_BATCH_LIMIT, batchApproved = false, progress, archive, uploadLimitMiB = DEFAULT_LIMIT_MIB } = {}) {
-  const counts = { merge: 0, move: 0, moveLocal: 0, up: 0, down: 0, deleteRemote: 0, pendingDelete: 0, pendingMove: 0, conflict: 0, review: 0, missing: 0, skip: 0, excluded: 0 };
+  const counts = { trashLocal: 0, pendingTrash: 0, merge: 0, move: 0, moveLocal: 0, up: 0, down: 0, deleteRemote: 0, pendingDelete: 0, pendingMove: 0, conflict: 0, review: 0, missing: 0, skip: 0, excluded: 0 };
   const deletions = rows.filter(wantsRemoteDelete);
   const batch = isDeleteBatch(rows, deleteBatchLimit);
   const unconfirmed = new Set(deletions.map(row => row.renamedTo).filter(Boolean));
@@ -336,6 +356,9 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
   function actionFor(row) {
     if (row.holdDelete && !manual) return 'pendingDelete';
     const action = row.choice || row.action;
+    if (action === 'trashLocal' && (manual ? batch && !batchApproved : batch || baseline.get(row.path)?.pendingTrash)) {
+      return 'pendingTrash';
+    }
     if (action === 'move' || action === 'deleteRemote') {
       const base = baseline.get(action === 'move' ? row.source : row.path);
       const pending = manual ? batch && !batchApproved :
@@ -347,7 +370,7 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
   if (progress) {
     for (const row of rows) {
       const action = actionFor(row);
-      if (['merge', 'up', 'down', 'move', 'moveLocal', 'deleteRemote'].includes(action)) {
+      if (['merge', 'up', 'down', 'move', 'moveLocal', 'deleteRemote', 'trashLocal'].includes(action)) {
         state.total++;
         state.totalBytes += transferBytes(row, action);
       }
@@ -362,7 +385,7 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
     const old = baseline.get(path);
     if (!value) baseline.delete(path);
     else if (old?.hash === value.hash && old.etag === value.etag && old.pendingDelete === value.pendingDelete &&
-      old.renamedTo === value.renamedTo) return;
+      old.pendingTrash === value.pendingTrash && old.renamedTo === value.renamedTo) return;
     else baseline.set(path, value);
     dirty.set(path, value);
   }
@@ -375,6 +398,7 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
         if (source && batch) record(row.source, { ...source, pendingDelete: true, renamedTo: path });
         continue;
       }
+      if (action === 'trashLocal' && batch) record(path, { ...baseline.get(path), pendingTrash: true });
       if (action !== 'deleteRemote' || (!batch && renamedTo === undefined)) continue;
       const base = baseline.get(path);
       if (!base) continue;
@@ -398,7 +422,7 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
         continue;
       }
       if (action === 'forget') { record(path, null); continue; }
-      if (['conflict', 'review', 'missing', 'skip', 'pendingMove', 'pendingDelete'].includes(action)) { counts[action]++; continue; }
+      if (['conflict', 'review', 'missing', 'skip', 'pendingMove', 'pendingDelete', 'pendingTrash'].includes(action)) { counts[action]++; continue; }
       if (action === 'deleteRemote' && unconfirmed.has(row.renamedTo) && !(manual && row.holdDelete)) {
         counts.pendingDelete++;
         if (progress) state.total--;
@@ -415,6 +439,14 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
             entry: { ...entry, id: row.plan.version }, plan: row.plan }, local, remote, archive, active, uploadLimitMiB * MIB);
           record(path, value);
           unconfirmed.delete(path);
+        } else if (action === 'trashLocal') {
+          const [marker] = await remote.ossVersions(path);
+          if (!row.marker || !marker?.deleted || marker.id !== row.marker || baseline.get(path)?.hash !== hash) {
+            throw Error('云端删除状态已变化，已保留本地文件，请重新预览。');
+          }
+          active();
+          await local.trash(path, localSize, row.stamp, hash, active);
+          record(path, null);
         } else if (action === 'moveLocal') {
           const value = await applyLocalMove(row, local, remote, active);
           record(path, value);
