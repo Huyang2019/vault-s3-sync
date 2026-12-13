@@ -7,6 +7,7 @@ export class SyncProgress {
     this.render = render;
     this.info = { stage: 'list', done: 0 };
     this.lastPaint = -Infinity;
+    this.lastYield = performance.now();
   }
   get state() {
     return this.cancelled ? 'stopping' : this.wake ? 'paused' : this.requested ? 'pausing' : 'running';
@@ -41,12 +42,15 @@ export class SyncProgress {
     const changed = info.stage !== this.info.stage;
     this.info = info;
     const now = performance.now();
-    const yieldUI = now - this.lastPaint >= 100;
-    if (changed || yieldUI || info.stage !== 'scan') {
-      if (yieldUI) this.lastPaint = now;
+    const repaint = now - this.lastPaint >= 100;
+    if (changed || repaint || info.stage !== 'scan') {
+      if (repaint) this.lastPaint = now;
       this.render(info, this.state);
-      // A warm scan may otherwise stay on the microtask queue for the entire vault.
-      if (info.done && yieldUI) await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    // Keep input responsive even between progress paints during a full scan.
+    if (info.stage === 'scan' ? now - this.lastYield >= 12 : info.done && repaint) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      this.lastYield = performance.now();
     }
     if (this.requested || this.cancelled) await this.wait(flush);
   }

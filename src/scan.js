@@ -1,0 +1,88 @@
+// Session-only. A missed vault event must not suppress checks indefinitely.
+const refreshAfter = 10 * 60 * 1000;
+
+export class ScanSession {
+  constructor() {
+    this.reset();
+  }
+
+  reset() {
+    this.known = new Map();
+    this.complete = false;
+    this.started = 0;
+    this.revision = (this.revision || 0) + 1;
+  }
+
+  changed(path, oldPath, folder) {
+    this.known.delete(path);
+    if (oldPath) this.known.delete(oldPath);
+    if (folder) {
+      for (const name of this.known.keys()) {
+        if (name.startsWith(path + '/') || (oldPath && name.startsWith(oldPath + '/'))) this.known.delete(name);
+      }
+    }
+    this.complete = false;
+    this.revision++;
+  }
+
+  begin(scope, settings, configDir) {
+    const key = JSON.stringify([scope, configDir, settings.downloadLimitMiB, settings.uploadLimitMiB,
+      settings.excludedFolders, settings.excludedExtensions]);
+    const now = Date.now();
+    if (this.key !== key || now < this.started || now - this.started >= refreshAfter) {
+      this.reset();
+      this.key = key;
+      this.started = now;
+    }
+    return this.revision;
+  }
+
+  // Only reuse a settled pair. Pending removals, conflicts and one-sided
+  // changes must always go through the ordinary planner.
+  match(path, entry, base) {
+    const known = this.known.get(path);
+    if (!known || !entry || entry.etag !== known.row.entry.etag || entry.size !== known.row.entry.size) return;
+    const file = known.file;
+    if (file && (file.ref.path !== path || file.ref.stat.size !== file.size ||
+        file.ref.stat.mtime !== file.mtime || file.ref.stat.ctime !== file.ctime)) return;
+    if (known.row.action === 'skip' || (base?.etag === entry.etag && base.hash === known.row.hash &&
+        !base.pendingDelete && !base.pendingTrash && base.renamedTo === undefined)) return known;
+  }
+
+  // No local events and exactly the same remote listing. No vault enumeration,
+  // path sorting, digest queries or per-file progress callbacks are needed.
+  unchanged(cloud, baseline) {
+    if (!this.complete || cloud.size !== this.known.size || baseline.size > cloud.size) return;
+    const skipped = [];
+    for (const [path, entry] of cloud) {
+      const known = this.match(path, entry, baseline.get(path));
+      if (!known) return;
+      if (known.row.action === 'skip') skipped.push({ ...known.row });
+    }
+    return skipped;
+  }
+
+  reuse(path, file, entry, base) {
+    const known = this.match(path, entry, base);
+    if (!known) return;
+    if (!file && !known.file) return known.row;
+    if (file && known.file && file.ref === known.file.ref) return known.row;
+  }
+
+  finish(revision, rows, files, pathCount) {
+    // Events arriving during an await have already invalidated the old entry.
+    if (revision !== this.revision) return;
+    const known = new Map();
+    for (const row of rows) {
+      const file = files.get(row.path);
+      if (row.action === 'same' && row.stamp && file?.ref && Number.isFinite(file.mtime) &&
+          file.mtime > 0 && Number.isFinite(file.ctime) && row.localSize === row.entry.size) {
+        known.set(row.path, { file, row: { ...row, verifiedByOssCrc64: false } });
+      } else if (row.action === 'skip' && !file && row.blocked?.down) {
+        known.set(row.path, { row: { ...row } });
+      }
+    }
+    this.known = known;
+    this.complete = known.size === pathCount && rows.length === pathCount;
+  }
+}

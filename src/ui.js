@@ -38,7 +38,8 @@ class Preview extends Modal {
       });
     controls.controlEl.style.flexWrap = 'wrap';
     this.contentEl.createEl('p', { text: this.target });
-    this.contentEl.createEl('p', { text: '复用本地校验结果 ' + this.stats.hits + ' 个，本次读取 ' + this.stats.reads + ' 个文件。' });
+    const unchanged = this.stats.unchanged ? '跳过未变化文件 ' + this.stats.unchanged + ' 个，' : '';
+    this.contentEl.createEl('p', { text: unchanged + '复用本地校验结果 ' + this.stats.hits + ' 个，本次读取 ' + this.stats.reads + ' 个文件。' });
     if (this.stats.verifiedByOssCrc64) this.contentEl.createEl('p', {
       text: `OSS CRC-64 核对一致，${this.stats.verifiedByOssCrc64} 个文件已记入同步记录。`
     });
@@ -206,17 +207,19 @@ class Preview extends Modal {
   }
 }
 
+function showLimits(app, plugin) {
+  plugin.openLimits = true;
+  app.setting.open();
+  app.setting.openTabById(plugin.manifest.id);
+}
+
 export function preview(app, rows, target, plugin, stats) {
   return new Promise(resolve => {
     plugin.dialog = new Preview(app, rows, target, stats, plugin.settings.deleteBatchLimit,
       (value, openLimits) => {
         plugin.dialog = null;
         resolve(value);
-        if (openLimits) {
-          plugin.openLimits = true;
-          app.setting.open();
-          app.setting.openTabById(plugin.manifest.id);
-        }
+        if (openLimits) showLimits(app, plugin);
       });
     plugin.dialog.open();
   });
@@ -580,6 +583,47 @@ class HistoryBrowser extends Modal {
   viewNote(file) {
     this.close();
     this.plugin.history(file);
+  }
+}
+
+export class CloudFilesPage extends Modal {
+  constructor(plugin, files) {
+    super(plugin.app);
+    this.plugin = plugin;
+    this.files = files;
+  }
+  onOpen() {
+    this.setTitle('仅在云端 · 未同步');
+    const root = this.contentEl;
+    if (!this.files.length) {
+      root.createEl('p', { text: '暂无超出下载上限的云端文件。预览同步后会刷新清单。' });
+      return;
+    }
+    const limit = this.plugin.settings.downloadLimitMiB;
+    root.createEl('p', { text: '文件超过本机 ' + limit + ' MiB 下载上限。这里只显示上次比对的结果，未下载文件内容。' });
+    const search = this.files.length > 1 && new Setting(root).setName('搜索路径');
+    const results = root.createDiv();
+    const show = value => {
+      results.empty();
+      const query = fold(value.trim());
+      const matches = this.files.filter(file => fold(file.path).includes(query));
+      if (!matches.length) results.createEl('p', { text: '没有匹配的文件。' });
+      pagedList(results, matches, (list, file) => {
+        const row = new Setting(list).setName(file.path).setDesc((file.size / MIB).toFixed(2) + ' MiB · 未同步');
+        row.settingEl.style.overflowWrap = 'anywhere';
+      });
+    };
+    if (search) search.addText(t => t.setPlaceholder('文件名或目录').onChange(show));
+    show('');
+    new Setting(root).setDesc('如需下载，请调高上限后重新预览同步。')
+      .addButton(b => b.setButtonText('调整传输上限').onClick(() => {
+        this.close();
+        showLimits(this.plugin.app, this.plugin);
+      }));
+  }
+  onClose() {
+    if (this.plugin.browserPage === this) this.plugin.browserPage = null;
+    this.contentEl.empty();
   }
 }
 

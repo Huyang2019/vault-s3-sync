@@ -22,7 +22,9 @@ export class LocalVault {
     this.writing = new Set();
   }
   files() {
-    return new Map(this.vault.getFiles().map(f => [f.path, { size: f.stat.size, mtime: f.stat.mtime }]));
+    return new Map(this.vault.getFiles().map(f => [f.path, {
+      ref: f, size: f.stat.size, mtime: f.stat.mtime, ctime: f.stat.ctime
+    }]));
   }
   folders() {
     return this.vault.getAllFolders().map(f => f.path);

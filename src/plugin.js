@@ -6,9 +6,11 @@ import { MIB, DEFAULT_LIMIT_MIB, DEFAULT_DELETE_BATCH_LIMIT, validLimitMiB, vali
 import { LocalVault } from './local.js';
 import { openIndex, forgetMatchingBaselines } from './state.js';
 import { DigestCache } from './digests.js';
+import { ScanSession } from './scan.js';
 import { readActivity, saveActivity, startActivity } from './activity.js';
 import { eligibleNote, restoreDeletedNote } from './recycle.js';
-import { SyncSettings, recyclePage, preview, historyPage, ActivityPage, NotePicker } from './ui.js';
+import { SyncSettings, recyclePage, preview, historyPage, ActivityPage, NotePicker, CloudFilesPage } from './ui.js';
+import { CloudPlaceholders } from './placeholders.js';
 import { SyncScheduler } from './scheduler.js';
 import { ProgressPanel, SyncCancelled } from './progress.js';
 
@@ -29,9 +31,23 @@ export default class VaultS3Sync extends Plugin {
     this.vaultId = this.app.loadLocalStorage(NS + 'device-vault') || crypto.randomUUID();
     this.app.saveLocalStorage(NS + 'device-vault', this.vaultId);
     this.local = new LocalVault(this.app.vault);
+    this.scan = new ScanSession();
+    if (this.local.mobile) {
+      const open = files => {
+        this.browserPage = new CloudFilesPage(this, files);
+        this.browserPage.open();
+      };
+      this.placeholders = new CloudPlaceholders(this, open);
+      this.addCommand({ id: 'cloud-only-files', name: '查看未同步的大文件', callback: () => open(this.placeholders.files) });
+      this.registerEvent(this.app.workspace.on('layout-change', () => this.placeholders.schedule()));
+    }
     this.scheduler = new SyncScheduler(() => this.run(false));
     const changed = (file, oldPath) => {
+      this.scan.changed(file.path, oldPath, file instanceof TFolder);
       this.local.invalidate(file);
+      if (this.placeholders?.files.length && (file instanceof TFolder || this.placeholders.paths.has(file.path))) {
+        this.placeholders.schedule(true);
+      }
       if (this.local.writing.has(file.path)) return;
       if (oldPath) this.local.renamed(file, oldPath);
       if (!this.settings.idleSeconds || (!oldPath && file instanceof TFolder)) return;
@@ -55,6 +71,10 @@ export default class VaultS3Sync extends Plugin {
     }
     this.addRibbonIcon('cloud-upload', '云笺 · 预览同步', () => this.run(true));
     this.addCommand({ id: 'preview-sync', name: '预览并同步', callback: () => this.run(true) });
+    this.addCommand({ id: 'full-preview-sync', name: '完整检查并预览同步', callback: () => {
+      this.scan.reset();
+      return this.run(true);
+    } });
     this.addCommand({ id: 'sync-history', name: '同步历史记录', callback: () => this.showActivity() });
     this.addCommand({ id: 'cloud-recycle-bin', name: '云端回收站', callback: () => this.recycleBin() });
     this.addCommand({ id: 'restore-note', name: '历史版本恢复', callback: () => this.pickHistory() });
@@ -76,12 +96,14 @@ export default class VaultS3Sync extends Plugin {
       if (this.stopped) return;
       // During vault indexing Obsidian also emits create for pre-existing files.
       this.registerEvent(this.app.vault.on('create', file => changed(file)));
+      this.placeholders?.restore();
       this.scheduler.configure(this.settings);
       this.scheduler.opened();
     });
   }
   onunload() {
     this.stopped = true;
+    this.placeholders?.close();
     this.browserPage?.close();
     this.dialog?.close();
     this.scheduler?.stop();
@@ -102,6 +124,7 @@ export default class VaultS3Sync extends Plugin {
     const next = { ...this.settings, [key]: value };
     this.app.saveLocalStorage(NS + 'settings', next);
     this.settings = next;
+    if (key === 'pathStyle') this.placeholders?.restore();
     if (['autoOpen', 'autoFocus', 'idleSeconds', 'minutes'].includes(key)) this.scheduler.configure(next);
   }
   async configure(draft, secrets) {
@@ -126,6 +149,7 @@ export default class VaultS3Sync extends Plugin {
       this.app.saveLocalStorage(NS + 'settings', draft);
       this.settings = { ...draft };
       this.excluded = excluded;
+      this.placeholders?.restore();
       this.scheduler.configure(this.settings);
     } finally {
       this.busy = false;
@@ -260,16 +284,18 @@ export default class VaultS3Sync extends Plugin {
       this.progress = new ProgressPanel(Notice, this.status, manual);
       this.status?.setText('云笺 · 正在比较');
       index = await openIndex(this.vaultId, remote.scope);
-      const [baseline, storedDigests] = await Promise.all([index.load(), index.loadDigests()]);
-      const cache = new DigestCache(storedDigests);
+      const baseline = await index.load();
+      const cache = new DigestCache();
       const local = this.local;
       const progress = this.progress.job;
       let rows;
       try {
         rows = await planSync(local, remote, baseline, active, cache,
-          { ...this.settings, manual, progress, lastSync: Number.isFinite(lastSync) ? lastSync : 0 });
+          { ...this.settings, manual, progress, scan: this.scan, loadDigests: index.loadDigests,
+            lastSync: Number.isFinite(lastSync) ? lastSync : 0 });
       } finally { await index.saveDigests(cache.changes); }
       active();
+      this.placeholders?.update(rows, remote.scope);
       const checkpoint = changes => index.save(changes);
       const verified = rows.filter(row => row.action === 'same' && row.verifiedByOssCrc64);
       if (verified.length) await applyPlan(verified, local, remote, baseline, checkpoint, active);
@@ -281,7 +307,7 @@ export default class VaultS3Sync extends Plugin {
         this.progress = null;
         this.status?.setText('云笺 · 等待确认');
         approval = await preview(this.app, rows, remote.root + '/' + remote.prefix, this,
-          { hits: cache.hits, reads: cache.reads, verifiedByOssCrc64: verified.length });
+          { hits: cache.hits, reads: cache.reads, unchanged: cache.unchanged, verifiedByOssCrc64: verified.length });
         if (!approval) {
           this.scheduler.configure(this.settings);
           return;

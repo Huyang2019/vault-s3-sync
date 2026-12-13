@@ -4,7 +4,7 @@ import { setImmediate as settle } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { sha256 } from '../src/s3.js';
+import { destination, sha256 } from '../src/s3.js';
 import { SyncProgress, SyncCancelled } from '../src/progress.js';
 
 // Run the plugin, scheduler and vault adapter together, without touching disk or S3.
@@ -14,9 +14,11 @@ const { outputFiles } = await build({
   external: ['obsidian', './s3.js', './state.js', './ui.js', './progress.js']
 });
 
-async function harness(settings, ready = true) {
+async function harness(settings, ready = true, mobile = false) {
   const events = new Map(), timers = new Map(), calls = [], document = { hidden: false };
   const window = { setTimeout(fn, ms) { timers.set(fn, ms); return fn; }, clearTimeout: fn => timers.delete(fn) };
+  window.requestAnimationFrame = fn => window.setTimeout(fn, 16);
+  window.cancelAnimationFrame = window.clearTimeout;
   const on = (name, fn) => { events.set(name, fn); return () => events.delete(name); };
   const emit = (name, ...args) => events.get(name)(...args);
   const fire = async ms => {
@@ -28,7 +30,8 @@ async function harness(settings, ready = true) {
     registerEvent(off) { this.cleanup.push(off); }
     registerDomEvent(target, name, fn) { this.registerEvent(on(name, fn)); }
     unload() { this.onunload(); this.cleanup.forEach(off => off()); }
-    addRibbonIcon() {} addCommand() {} addSettingTab() {}
+    commands = new Map();
+    addRibbonIcon() {} addCommand(command) { this.commands.set(command.id, command.callback); } addSettingTab() {}
   }
   class TFile {}
   const file = new TFile(), data = new Uint8Array([1, 2]).buffer;
@@ -41,14 +44,14 @@ async function harness(settings, ready = true) {
   };
   const store = new Map([['vault-s3-sync-settings', { bucket: 'notes', ...settings }], ['vault-s3-sync-ready-test', ready]]);
   const app = {
-    vault, workspace: { on, onLayoutReady(fn) { app.ready = fn; } }, secretStorage: { getSecret: () => 'test' },
+    vault, workspace: { on, getLeavesOfType: () => [], onLayoutReady(fn) { app.ready = fn; } }, secretStorage: { getSecret: () => 'test' },
     loadLocalStorage: k => store.get(k), saveLocalStorage: (k, v) => store.set(k, v)
   };
   const deps = {
-    obsidian: { Plugin, normalizePath: path => path, TFile, TFolder: class {}, Platform: {}, Notice: class {} },
-    './s3.js': { sha256, S3: class { scope = 'test'; list() { calls.push('list'); return new Map(); } } },
-    './state.js': { openIndex: () => ({ load: () => new Map(), loadDigests: () => new Map(), saveDigests() {}, save() {}, close() {} }) },
-    './ui.js': { SyncSettings: class {}, preview: () => new Promise(resolve => { app.confirm = resolve; }) },
+    obsidian: { Plugin, normalizePath: path => path, TFile, TFolder: class {}, Platform: { isMobile: mobile }, Notice: class {} },
+    './s3.js': { destination, sha256, S3: class { scope = 'test'; list() { calls.push('list'); return new Map(); } } },
+    './state.js': { openIndex: () => ({ load: () => new Map(app.baseline), loadDigests: () => new Map(), saveDigests() {}, save() {}, close() {} }) },
+    './ui.js': { SyncSettings: class {}, preview: () => app.cancelPreview ? null : new Promise(resolve => { app.confirm = resolve; }) },
     './progress.js': { SyncCancelled, ProgressPanel: class { job = new SyncProgress(() => {}); hide() {} } }
   };
   const module = {};
@@ -196,4 +199,81 @@ test('连续空检查合并，记录保存失败不改变同步结果', async ()
   await plugin.run(false);
   assert.equal(plugin.busy, false);
   assert.match(plugin.summary, /↑0 ↓0/);
+});
+
+test('仅手机缓存云端超限占位，取消预览不传输，切换目标、改名和本地补齐时更新', async () => {
+  const key = 'vault-s3-sync-cloud-only-v1', size = 10 * 1024 * 1024;
+  const options = { downloadLimitMiB: 5, uploadLimitMiB: 5, excludedExtensions: 'zip' };
+  const { plugin, app, emit, file, fire } = await harness(options, true, true);
+  app.ready();
+  const scope = destination(plugin.settings).scope;
+  app.saveLocalStorage('vault-s3-sync-ready-' + scope, 1);
+  const cloud = new Map(['视频/原片.mov', '存档.zip', '.隐藏/视频.mov', '坏?.mov', '已下载.mov'].map(
+    name => [name, { size, etag: 'private-tag' }]));
+  cloud.set('小文件.md', { size: 1, etag: 'small' });
+  Object.assign(file, { path: '已下载.mov', stat: { size } });
+  app.vault.getFiles = () => [file];
+  plugin.client = () => ({ scope, list: () => cloud });
+  const preview = plugin.run(true);
+  await settle();
+  app.confirm(null);
+  await preview;
+  const paths = () => Array.from(plugin.placeholders.files, f => f.path);
+  assert.deepEqual(paths(), ['视频/原片.mov']);
+  const saved = app.loadLocalStorage(key);
+  assert.deepEqual(JSON.parse(JSON.stringify(saved)), { scope, files: [{ path: '视频/原片.mov', size }] });
+  assert.equal(app.loadLocalStorage('vault-s3-sync-activity-v1'), undefined);
+  const offline = await harness(options, true, true);
+  offline.app.saveLocalStorage(key, saved);
+  offline.app.ready();
+  assert.equal(offline.plugin.placeholders.files[0].path, '视频/原片.mov');
+  offline.plugin.saveOption('pathStyle', false);
+  assert.equal(offline.plugin.placeholders.files.length, 0);
+  offline.plugin.unload();
+  assert.equal(offline.timers.size, 0);
+  cloud.clear();
+  cloud.set('新名.mov', { size, etag: 'new' });
+  app.vault.getFiles = () => [];
+  await plugin.run(false);
+  assert.deepEqual(paths(), ['新名.mov']);
+  plugin.client = () => ({ scope, list() { throw Error('offline'); } });
+  await plugin.run(false);
+  assert.deepEqual(paths(), ['新名.mov']);
+  file.path = '新名.mov';
+  emit('create', file);
+  await fire(16);
+  assert.deepEqual(paths(), []);
+  cloud.clear();
+  plugin.client = () => ({ scope, list: () => cloud });
+  await plugin.run(false);
+  assert.equal(app.loadLocalStorage(key).files.length, 0);
+  plugin.unload();
+  const desktop = await harness(options);
+  desktop.app.ready();
+  desktop.plugin.client = () => ({ scope, list: () => new Map([['a.mov', { size, etag: 'a' }]]) });
+  await desktop.plugin.run(false);
+  assert.equal(desktop.app.loadLocalStorage(key), undefined);
+  desktop.plugin.unload();
+});
+
+test('增量检查监听编辑，完整检查命令可立即绕过本轮缓存', async () => {
+  const { plugin, app, file, data, emit } = await harness({});
+  app.ready();
+  const path = '本机.md', etag = '"same"';
+  Object.assign(file, { path, stat: { size: 2, mtime: 100, ctime: 50 } });
+  app.baseline = [[path, { hash: await sha256(data), etag }]];
+  let checks = 0;
+  app.vault.getFiles = () => { checks++; return [file]; };
+  plugin.client = () => ({ scope: 'test', list: () => new Map([[path, { size: 2, etag }]]) });
+  await plugin.run(false);
+  assert.match(plugin.summary, /↑0 ↓0/);
+  await plugin.run(false);
+  assert.equal(checks, 1);
+  emit('modify', file);
+  await plugin.run(false);
+  assert.equal(checks, 2);
+  app.cancelPreview = true;
+  await plugin.commands.get('full-preview-sync')();
+  assert.equal(checks, 3);
+  plugin.unload();
 });

@@ -472,3 +472,23 @@ test('已配置时常用操作置顶，四组默认折叠并展示已保存状�
   assert.equal(first.children[0].text, '存储连接与密钥');
   assert.equal(first.open, true);
 });
+
+test('云端占位详情按路径搜索，显示大小与限制，点击调整只打开设置', () => {
+  const opened = [];
+  const plugin = { settings: { downloadLimitMiB: 5 }, manifest: { id: 'sync' },
+    app: { setting: { open: () => opened.push('open'), openTabById: id => opened.push(id) } } };
+  const page = new module.exports.CloudFilesPage(plugin, [
+    { path: '素材/视频.mov', size: 10 * sync.MIB }, { path: '另一个.mp4', size: 20 * sync.MIB }
+  ]);
+  page.open();
+  const [info, search, list] = page.contentEl.children;
+  assert.match(info.text, /5 MiB/);
+  search.fields[0].change('MOV');
+  const rows = list.children[0].children;
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].name, '素材/视频.mov');
+  assert.match(rows[0].desc, /10.00 MiB · 未同步/);
+  findControl(page.contentEl, '调整传输上限')();
+  assert.deepEqual(opened, ['open', 'sync']);
+  assert.equal(plugin.openLimits, true);
+});

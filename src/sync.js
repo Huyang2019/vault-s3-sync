@@ -194,15 +194,35 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
     active();
     if (progress) await progress.step({ stage: 'list', done });
   });
+  active();
+  const scan = settings.scan;
+  const revision = scan?.begin(remote.scope, settings, local.configDir);
+  cache.unchanged = 0;
+  const unchanged = scan?.unchanged(cloud, baseline);
+  if (unchanged && !(settings.manual && local.mobile && local.emptyFolders?.().length)) {
+    cache.unchanged = cloud.size;
+    return unchanged;
+  }
+  if (settings.loadDigests) cache.entries = await settings.loadDigests();
+  active();
   const files = local.files();
   cache.prune(files);
-  const paths = [...new Set([...files.keys(), ...cloud.keys(), ...baseline.keys()])].sort();
+  const paths = [...new Set([...files.keys(), ...cloud.keys(), ...baseline.keys()])];
   const collision = collisionIndex(paths.filter(p => files.has(p) || cloud.has(p)), local.folders());
   const rows = [];
+  // Retain settled rows for duplicate detection and rename/delete protection.
+  const candidates = scan?.known.size ? paths.filter(path => {
+    const row = scan.reuse(path, files.get(path), cloud.get(path), baseline.get(path));
+    if (!row || collision(path)) return true;
+    rows.push({ ...row });
+    cache.unchanged++;
+    return false;
+  }) : paths;
+  candidates.sort();
   const moveSizes = new Set([...cloud].filter(([p, e]) => e.size <= downloadLimit && !files.has(p) && baseline.get(p)?.etag === e.etag && !excluded(p) && !pathIssue(p, local.configDir)).map(([, e]) => e.size));
-  for (const [done, path] of paths.entries()) {
+  for (const [done, path] of candidates.entries()) {
     active();
-    if (progress) await progress.step({ stage: 'scan', done, total: paths.length, path, hits: cache.hits, reads: cache.reads });
+    if (progress) await progress.step({ stage: 'scan', done, total: candidates.length, path, hits: cache.hits, reads: cache.reads });
     const file = files.get(path);
     const entry = cloud.get(path);
     const base = baseline.get(path);
@@ -352,6 +372,7 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
       }
     }
   }
+  scan?.finish(revision, rows, files, paths.length);
   return rows;
 }
 
