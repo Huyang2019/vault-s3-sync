@@ -1,11 +1,14 @@
 import { Notice, Platform, Plugin, requestUrl, TFolder } from 'obsidian';
+import { isHistoryPath, isCanvas } from './history.js';
 import { noteText, commitNote } from './merge.js';
 import { S3, sha256 } from './s3.js';
 import { MIB, DEFAULT_LIMIT_MIB, DEFAULT_DELETE_BATCH_LIMIT, validLimitMiB, validDeleteBatchLimit, compileExclusions, pathIssue, planSync, applyPlan } from './sync.js';
 import { LocalVault } from './local.js';
 import { openIndex, forgetMatchingBaselines } from './state.js';
 import { DigestCache } from './digests.js';
-import { SyncSettings, preview, historyPage } from './ui.js';
+import { readActivity, saveActivity, startActivity } from './activity.js';
+import { eligibleNote, restoreDeletedNote } from './recycle.js';
+import { SyncSettings, recyclePage, preview, historyPage, ActivityPage, NotePicker } from './ui.js';
 import { SyncScheduler } from './scheduler.js';
 import { ProgressPanel, SyncCancelled } from './progress.js';
 
@@ -52,9 +55,12 @@ export default class VaultS3Sync extends Plugin {
     }
     this.addRibbonIcon('cloud-upload', '云笺 · 预览同步', () => this.run(true));
     this.addCommand({ id: 'preview-sync', name: '预览并同步', callback: () => this.run(true) });
+    this.addCommand({ id: 'sync-history', name: '同步历史记录', callback: () => this.showActivity() });
+    this.addCommand({ id: 'cloud-recycle-bin', name: '云端回收站', callback: () => this.recycleBin() });
+    this.addCommand({ id: 'restore-note', name: '历史版本恢复', callback: () => this.pickHistory() });
     this.addCommand({ id: 'note-history', name: '历史版本与合并', callback: () => this.history(this.app.workspace.getActiveFile()) });
     this.registerEvent(this.app.workspace.on('file-menu', (menu, file) => {
-      if (file?.extension === 'md') menu.addItem(item => item.setTitle('云笺 · 历史版本与合并')
+      if (file?.extension && isHistoryPath(file.path)) menu.addItem(item => item.setTitle(isCanvas(file.path) ? '云笺 · 历史版本恢复' : '云笺 · 历史版本与合并')
         .setIcon('history').onClick(() => this.history(file)));
     }));
     this.addCommand({ id: 'pause-resume-sync', name: '暂停或继续同步', checkCallback: checking => {
@@ -76,6 +82,7 @@ export default class VaultS3Sync extends Plugin {
   }
   onunload() {
     this.stopped = true;
+    this.browserPage?.close();
     this.dialog?.close();
     this.scheduler?.stop();
     this.progress?.job.cancel();
@@ -125,11 +132,61 @@ export default class VaultS3Sync extends Plugin {
       this.scheduler.setBusy(false);
     }
   }
+  showActivity() {
+    this.browserPage = new ActivityPage(this, readActivity(this.app));
+    this.browserPage.open();
+  }
+  pickHistory() {
+    this.browserPage = new NotePicker(this);
+    this.browserPage.open();
+  }
+  logActivity(activity, status, reason) {
+    try { saveActivity(this.app, activity, status, reason); }
+    catch { if (!this.stopped) new Notice('云笺 · 本机无法保存同步历史，请检查可用空间。'); }
+  }
+  async recycleBin() {
+    if (this.stopped) return;
+    if (this.busy) return new Notice('请先完成当前同步。');
+    this.busy = true;
+    this.scheduler.setBusy(true);
+    let index, activity, path;
+    const active = () => { if (this.stopped) throw Error('插件已停用。'); };
+    try {
+      const remote = this.client();
+      if (!remote.oss) throw Error('云端回收站需要使用阿里云 OSS。');
+      const selection = await recyclePage(this, {
+        list: async progress => (await remote.deletedNotes(progress))
+          .filter(note => eligibleNote(note.path, this.local, this.excluded)),
+        read: async (note, version) => {
+          if (version.size > this.settings.downloadLimitMiB * MIB) throw Error('该版本超过下载上限。');
+          const bytes = await remote.readVersion(note.path, version);
+          return { bytes, text: noteText(bytes) };
+        }
+      });
+      if (!selection) return;
+      path = selection.note.path;
+      active();
+      activity = startActivity('restore');
+      index = await openIndex(this.vaultId, remote.scope);
+      await restoreDeletedNote(selection, this.local, remote, index, this.settings, this.excluded, active);
+      activity.record('restore', { path });
+      this.logActivity(activity, 'ok');
+      new Notice('已恢复到本地和 OSS · ' + path);
+    } catch (error) {
+      if (activity) this.logActivity(activity, 'failed', path + ' — ' + error.message);
+      if (!this.stopped) new Notice('云端回收站 · ' + error.message, 10000);
+    } finally {
+      index?.close();
+      this.busy = false;
+      this.scheduler.setBusy(false);
+    }
+  }
   async history(file) {
     if (this.stopped) return;
     if (this.busy) return new Notice('请先完成当前同步。');
-    if (file?.extension !== 'md') return new Notice('请先打开一篇 Markdown 笔记。');
+    if (!file?.extension || !isHistoryPath(file.path)) return new Notice('请先打开 Markdown 笔记或 Canvas 白板。');
     const path = file.path;
+    let restore;
     if (pathIssue(path, this.local.configDir) || this.excluded(path) || this.local.normal(path) !== path) {
       return new Notice('这篇笔记不在同步范围内。');
     }
@@ -167,10 +224,14 @@ export default class VaultS3Sync extends Plugin {
       const text = await historyPage(this, ctx);
       if (text === null) return;
       active();
+      restore = startActivity('restore');
       const value = await commitNote({ path, text, hash, size, entry }, this.local, remote, index.archive, active, limit);
+      restore.record('restore', { path });
       await index.save(new Map([[path, value]]));
+      this.logActivity(restore, 'ok');
       new Notice('已更新本地和 OSS，原稿可在历史中查看。');
     } catch (error) {
+      if (restore) this.logActivity(restore, 'failed', path + ' — ' + error.message);
       if (!this.stopped) new Notice('云笺历史 · ' + error.message, 10000);
     } finally {
       index?.close();
@@ -188,13 +249,14 @@ export default class VaultS3Sync extends Plugin {
     this.busy = true;
     this.scheduler.setBusy(true);
     let index;
+    const activity = startActivity(manual ? 'manual' : 'auto');
     const active = () => { if (this.stopped) throw Error('插件已停用。'); };
     try {
       const remote = this.client();
       const readyKey = NS + 'ready-' + remote.scope;
       const lastSync = this.app.loadLocalStorage(readyKey);
       if (!manual && !lastSync) return;
-      const startedAt = Date.now();
+      const startedAt = activity.run.start;
       this.progress = new ProgressPanel(Notice, this.status, manual);
       this.status?.setText('云笺 · 正在比较');
       index = await openIndex(this.vaultId, remote.scope);
@@ -230,7 +292,7 @@ export default class VaultS3Sync extends Plugin {
       active();
       this.status?.setText('云笺 · 正在同步');
       const n = await applyPlan(rows, local, remote, baseline, checkpoint, active,
-        { ...this.settings, manual, archive: index.archive, batchApproved: approval?.batchApproved, progress: this.progress.job });
+        { ...this.settings, manual, onFile: activity.record, archive: index.archive, batchApproved: approval?.batchApproved, progress: this.progress.job });
       for (const path of local.renames.keys()) {
         if (!baseline.has(path) || this.app.vault.getAbstractFileByPath(path)) local.renames.delete(path);
       }
@@ -253,10 +315,16 @@ export default class VaultS3Sync extends Plugin {
         (n.skip ? ' · 跳过 ' + n.skip : '') + (n.excluded ? ' · 按规则排除 ' + n.excluded : '') +
         (verified.length ? ' · OSS 校验一致 ' + verified.length : '') + pending;
       this.app.saveLocalStorage(NS + 'summary', this.summary);
+      activity.run.skipped = n.skip + n.excluded;
+      activity.run.pending = n.conflict + n.review + n.missing + n.pendingDelete + n.pendingTrash + n.pendingMove;
+      this.logActivity(activity, 'ok');
       if (manual) new Notice(this.summary);
     } catch (err) {
+      const cancelled = err instanceof SyncCancelled || this.stopped;
+      const scanPath = this.progress?.job.info?.stage === 'scan' && this.progress.job.info.path;
+      this.logActivity(activity, cancelled ? 'cancelled' : 'failed',
+        cancelled ? '' : (scanPath ? scanPath + ' — ' : '') + err.message);
       if (!this.stopped) {
-        const cancelled = err instanceof SyncCancelled;
         if (cancelled) this.scheduler.configure(this.settings);
         const message = cancelled ? '云笺 · 已结束本轮，已完成的进度已保存。' : '云笺同步暂停 · ' + err.message;
         if (manual || this.summary !== message) new Notice(message, 10000);

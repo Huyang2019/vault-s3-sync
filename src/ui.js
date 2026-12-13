@@ -1,6 +1,7 @@
+import { isHistoryPath, isCanvas, canvasSummary } from './history.js';
 import { mergedText } from './merge.js';
 import { Notice, Modal, PluginSettingTab, Setting } from 'obsidian';
-import { fold, isDeleteBatch, needsVersionChoice, wantsRemoteDelete } from './sync.js';
+import { MIB, fold, pathIssue, isDeleteBatch, needsVersionChoice, wantsRemoteDelete } from './sync.js';
 
 const labels = { verify: '只核对内容', trashLocal: '移入废纸篓', merge: '合并', move: '云端移动', moveLocal: '本地移动', up: '上传', down: '下载', deleteRemote: '删除云端', conflict: '两端冲突', review: '待核对', missing: '单侧移除', skip: '跳过', excluded: '按规则排除' };
 const options = { up: '采用本地', down: '采用云端' };
@@ -212,6 +213,7 @@ export function preview(app, rows, target, plugin, stats) {
         plugin.dialog = null;
         resolve(value);
         if (openLimits) {
+          plugin.openLimits = true;
           app.setting.open();
           app.setting.openTabById(plugin.manifest.id);
         }
@@ -235,6 +237,7 @@ export class SyncSettings extends PluginSettingTab {
           plugin.saveOption(key, next);
           draft[key] = next;
           saved = value;
+          refresh();
         } catch (error) {
           control.setValue(saved);
           new Notice('未能自动保存 · ' + error.message);
@@ -244,10 +247,92 @@ export class SyncSettings extends PluginSettingTab {
     new Setting(el).setName('手动同步').setDesc('保存当前设置，预览同步目标和文件变更。')
       .addButton(b => b.setCta().setButtonText('保存并预览').onClick(() => save(b, true)));
     const previewFeedback = el.createDiv({ attr: { 'aria-live': 'polite' } });
+    const history = new Setting(el).setName('历史记录')
+      .addButton(b => b.setButtonText('同步历史记录').onClick(() => plugin.showActivity()))
+      .addButton(b => b.setButtonText('历史版本恢复').onClick(() => plugin.pickHistory()))
+      .addButton(b => b.setButtonText('云端回收站').onClick(() => plugin.recycleBin()));
+    history.controlEl.style.flexWrap = 'wrap';
+    if (plugin.summary) history.setDesc(plugin.summary);
+
+    const limitsRequested = Boolean(plugin.openLimits);
+    plugin.openLimits = false;
+    const setup = !draft.bucket || !secrets.accessKeyId || !secrets.secretAccessKey;
+    const summaries = [];
+    const section = (name, describe, open = false) => {
+      const group = el.createEl('details');
+      group.open = open;
+      group.style.borderTop = '1px solid var(--background-modifier-border)';
+      const heading = group.createEl('summary', { text: name });
+      Object.assign(heading.style, { cursor: 'pointer', padding: '12px 0', fontWeight: 'var(--font-medium)' });
+      const status = heading.createEl('span');
+      Object.assign(status.style, { display: 'block', margin: '4px 0 0 1.2em', color: 'var(--text-muted)',
+        fontSize: 'var(--font-ui-small)', fontWeight: 'normal', overflowWrap: 'anywhere' });
+      summaries.push(() => status.setText(describe(plugin.settings)));
+      return group;
+    };
+    const refresh = () => summaries.forEach(update => update());
+    const connection = () => section('存储连接与密钥', s =>
+      s.bucket ? s.bucket + ' · 测试连接' : '填写存储桶、服务地址和密钥', setup && !limitsRequested);
+    const first = setup && !limitsRequested ? connection() : null;
+    const automatic = section('自动同步', s => [
+      s.autoOpen && '打开库', s.autoFocus && '回到前台', s.idleSeconds && '停止编辑 ' + s.idleSeconds + ' 秒后',
+      s.minutes && '每 ' + s.minutes + ' 分钟'
+    ].filter(Boolean).join(' · ') || '已关闭');
+    const limits = section('传输与排除', s =>
+      '上传 ' + s.uploadLimitMiB + ' MiB · 下载 ' + s.downloadLimitMiB + ' MiB · ' +
+      (s.excludedFolders || s.excludedExtensions ? '已设置排除规则' : '无排除规则'), limitsRequested);
+    const deletion = section('删除保护', s =>
+      (s.deleteMode === 'scheduled' ? '允许自动删除云端文件' : '云端删除仅手动确认') +
+      ' · ' + s.deleteBatchLimit + ' 项起确认批量移除');
+    const storage = first || connection();
+    refresh();
+
+    new Setting(automatic).setName('打开笔记库时同步').setDesc('自动同步仅在此目标首次手动同步成功后生效。')
+      .addToggle(t => autoSave(t, 'autoOpen', Boolean(draft.autoOpen)));
+    new Setting(automatic).setName('切回前台时同步').setDesc('返回 Obsidian 时自动同步。')
+      .addToggle(t => autoSave(t, 'autoFocus', Boolean(draft.autoFocus)));
+    new Setting(automatic).setName('停止编辑后同步').setDesc('文件变更后开始计时。继续编辑会重新计时。')
+      .addDropdown(d => {
+        d.addOption('0', '关闭');
+        for (const seconds of [10, 30, 60, 120]) d.addOption(String(seconds), seconds + ' 秒后');
+        autoSave(d, 'idleSeconds', String(draft.idleSeconds || 0), Number);
+      });
+    new Setting(automatic).setName('定时同步').setDesc('库打开期间运行。此目标首次手动同步完成后生效。')
+      .addDropdown(d => {
+        for (const [v, label] of [['0', '关闭'], ['5', '每 5 分钟'], ['15', '每 15 分钟'], ['30', '每 30 分钟'], ['60', '每小时']]) d.addOption(v, label);
+        autoSave(d, 'minutes', String(draft.minutes), Number);
+      });
+    const positiveInteger = (parent, key, name, hint) => {
+      new Setting(parent).setName(name).setDesc(hint)
+        .addText(t => {
+          t.inputEl.type = 'number';
+          t.inputEl.min = '1';
+          t.inputEl.step = '1';
+          t.setValue(String(draft[key])).onChange(v => { draft[key] = Number(v); });
+        });
+    };
+    for (const [key, action] of [['uploadLimitMiB', '上传'], ['downloadLimitMiB', '下载']]) {
+      positiveInteger(limits, key, '单文件' + action + '上限（MiB）', '超出上限的文件会跳过' + action + '。');
+    }
+    const rules = (key, name, hint, placeholder) => {
+      new Setting(limits).setName(name).setDesc(hint).addTextArea(t => {
+        t.inputEl.rows = 3;
+        t.inputEl.spellcheck = false;
+        t.setPlaceholder(placeholder).setValue(draft[key]).onChange(value => { draft[key] = value; });
+      });
+    };
+    rules('excludedFolders', '排除目录', '每行填写一个相对笔记库根目录的路径，包含其子目录。规则仅在本设备生效。', '视频/\n素材/原片/');
+    rules('excludedExtensions', '排除文件类型', '按扩展名排除上传和下载，使用换行或逗号分隔，带点或不带点均可。', '.mp4\n.zip');
+    new Setting(deletion).setName('云端删除策略').setDesc('所有自动同步均遵循此策略。手动同步会先显示预览。')
+      .addDropdown(d => {
+        d.addOption('manual', '仅手动确认').addOption('scheduled', '允许自动删除');
+        autoSave(d, 'deleteMode', draft.deleteMode);
+      });
+    positiveInteger(deletion, 'deleteBatchLimit', '批量删除确认阈值', '本地移入废纸篓、云端删除和云端移动总数达到此值时，须在预览中确认，其他文件仍可同步。');
     const text = (key, name, hint, placeholder, secret = false) => {
       const source = secret ? secrets : draft;
       let input;
-      const setting = new Setting(el).setName(name).setDesc(hint).addText(t => {
+      const setting = new Setting(storage).setName(name).setDesc(hint).addText(t => {
         input = t.inputEl;
         if (secret) {
           input.type = 'password';
@@ -272,53 +357,29 @@ export class SyncSettings extends PluginSettingTab {
     text('region', 'Region', '填写存储桶所在区域。Cloudflare R2 可填 auto。', 'us-east-1');
     text('bucket', 'Bucket', '填写已创建的存储桶名称。', 'my-notes');
     text('prefix', '远端目录', '同一库的所有设备填写相同目录。使用整个存储桶时填 /。', 'obsidian/生活');
-    new Setting(el).setName('路径式访问').setDesc('开启时使用 endpoint/bucket，关闭时使用 bucket.endpoint。')
+    new Setting(storage).setName('路径式访问').setDesc('开启时使用 endpoint/bucket，关闭时使用 bucket.endpoint。')
       .addToggle(t => autoSave(t, 'pathStyle', draft.pathStyle));
     text('accessKeyId', 'Access Key ID', '使用具备此目录列出、读取和写入权限的密钥。', 'Access Key ID', true);
     text('secretAccessKey', 'Secret Access Key', '凭据保存在本机 Obsidian 密钥存储中。', 'Secret Access Key', true);
     text('sessionToken', 'Session Token', '使用临时凭据时填写。', '可选', true);
-    const positiveInteger = (key, name, hint) => {
-      new Setting(el).setName(name).setDesc(hint)
-        .addText(t => {
-          t.inputEl.type = 'number';
-          t.inputEl.min = '1';
-          t.inputEl.step = '1';
-          t.setValue(String(draft[key])).onChange(v => { draft[key] = Number(v); });
-        });
-    };
-    for (const [key, action] of [['uploadLimitMiB', '上传'], ['downloadLimitMiB', '下载']]) {
-      positiveInteger(key, '单文件' + action + '上限（MiB）', '超出上限的文件会跳过' + action + '。');
-    }
-    const rules = (key, name, hint, placeholder) => {
-      new Setting(el).setName(name).setDesc(hint).addTextArea(t => {
-        t.inputEl.rows = 3;
-        t.inputEl.spellcheck = false;
-        t.setPlaceholder(placeholder).setValue(draft[key]).onChange(value => { draft[key] = value; });
-      });
-    };
-    rules('excludedFolders', '排除目录', '每行填写一个相对笔记库根目录的路径，包含其子目录。规则仅在本设备生效。', '视频/\n素材/原片/');
-    rules('excludedExtensions', '排除文件类型', '按扩展名排除上传和下载，使用换行或逗号分隔，带点或不带点均可。', '.mp4\n.zip');
-    new Setting(el).setName('打开笔记库时同步').setDesc('自动同步仅在此目标首次手动同步成功后生效。')
-      .addToggle(t => autoSave(t, 'autoOpen', Boolean(draft.autoOpen)));
-    new Setting(el).setName('切回前台时同步').setDesc('返回 Obsidian 时自动同步。')
-      .addToggle(t => autoSave(t, 'autoFocus', Boolean(draft.autoFocus)));
-    new Setting(el).setName('停止编辑后同步').setDesc('文件变更后开始计时。继续编辑会重新计时。')
-      .addDropdown(d => {
-        d.addOption('0', '关闭');
-        for (const seconds of [10, 30, 60, 120]) d.addOption(String(seconds), seconds + ' 秒后');
-        autoSave(d, 'idleSeconds', String(draft.idleSeconds || 0), Number);
-      });
-    new Setting(el).setName('定时同步').setDesc('库打开期间运行。此目标首次手动同步完成后生效。')
-      .addDropdown(d => {
-        for (const [v, label] of [['0', '关闭'], ['5', '每 5 分钟'], ['15', '每 15 分钟'], ['30', '每 30 分钟'], ['60', '每小时']]) d.addOption(v, label);
-        autoSave(d, 'minutes', String(draft.minutes), Number);
-      });
-    new Setting(el).setName('云端删除策略').setDesc('所有自动同步均遵循此策略。手动同步会先显示预览。')
-      .addDropdown(d => {
-        d.addOption('manual', '仅手动确认').addOption('scheduled', '允许自动删除');
-        autoSave(d, 'deleteMode', draft.deleteMode);
-      });
-    positiveInteger('deleteBatchLimit', '批量删除确认阈值', '本地移入废纸篓、云端删除和云端移动总数达到此值时，须在预览中确认，其他文件仍可同步。');
+    const diagnosis = storage.createDiv({ attr: { 'aria-live': 'polite' } });
+    new Setting(storage).setDesc('连接测试使用当前输入，在远端 .vault-s3-sync/ 下上传和清理测试对象。权限不足或桶开启版本控制时，可能保留测试对象或测试版本。')
+      .addButton(b => b.setButtonText('测试连接').onClick(async () => {
+        b.setDisabled(true);
+        diagnosis.setText('正在检查远端连接和权限…');
+        try {
+          const items = await plugin.client(draft, secrets).diagnose();
+          const icon = { ok: '✅', failed: '❌', skipped: '—' };
+          diagnosis.empty();
+          const list = diagnosis.createEl('ul');
+          for (const { name, status, detail } of items) {
+            list.createEl('li', { text: `${icon[status]} ${name} · ${status === 'skipped' ? '未检测 · ' : ''}${detail}` });
+          }
+        } catch (err) { diagnosis.setText('连接失败 · ' + err.message); }
+        finally { b.setDisabled(false); }
+      }));
+    new Setting(el).setDesc('开关和下拉框自动保存。修改文字、数字或密钥后，请保存设置。')
+      .addButton(b => b.setButtonText('保存设置').onClick(() => save(b, false)));
     const feedback = el.createDiv({ attr: { 'aria-live': 'polite' } });
     const save = async (button, withPreview) => {
       const message = withPreview ? previewFeedback : feedback;
@@ -326,6 +387,7 @@ export class SyncSettings extends PluginSettingTab {
       message.setText('正在保存设置…');
       try {
         await plugin.configure({ ...draft }, { ...secrets });
+        refresh();
         if (withPreview) {
           this.app.setting?.close();
           plugin.run(true);
@@ -333,22 +395,7 @@ export class SyncSettings extends PluginSettingTab {
       } catch (err) { message.setText(err.message); }
       finally { button.setDisabled(false); }
     };
-    new Setting(el).setDesc('连接测试使用当前输入，在远端 .vault-s3-sync/ 下上传和清理测试对象。权限不足或桶开启版本控制时，可能保留测试对象或测试版本。')
-      .addButton(b => b.setButtonText('测试连接').onClick(async () => {
-        b.setDisabled(true);
-        feedback.setText('正在检查远端连接和权限…');
-        try {
-          const items = await plugin.client(draft, secrets).diagnose();
-          const icon = { ok: '✅', failed: '❌', skipped: '—' };
-          feedback.empty();
-          const list = feedback.createEl('ul');
-          for (const { name, status, detail } of items) {
-            list.createEl('li', { text: `${icon[status]} ${name} · ${status === 'skipped' ? '未检测 · ' : ''}${detail}` });
-          }
-        } catch (err) { feedback.setText('连接失败 · ' + err.message); }
-        finally { b.setDisabled(false); }
-      })).addButton(b => b.setButtonText('保存设置').onClick(() => save(b, false)));
-    if (plugin.summary) el.createEl('p', { text: plugin.summary });
+    if (limitsRequested) limits.scrollIntoView?.({ block: 'start' });
   }
 }
 
@@ -357,6 +404,21 @@ function plainText(parent, text) {
   const el = parent.createEl('pre', { text });
   Object.assign(el.style, { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: '42vh', overflow: 'auto', userSelect: 'text' });
   return el;
+}
+
+function versionPreview(parent, path, text) {
+  if (isCanvas(path)) {
+    try {
+      plainText(parent, canvasSummary(text));
+      const details = parent.createEl('details');
+      details.createEl('summary', { text: '查看白板原始数据' });
+      plainText(details, text);
+      return;
+    } catch {
+      parent.createEl('p', { text: '无法解析白板，以下为原始内容。' });
+    }
+  }
+  plainText(parent, text || '（空文件）');
 }
 
 function button(parent, label, click, primary = false) {
@@ -421,7 +483,7 @@ class HistoryPage extends Modal {
     this.finishHistory = finish;
   }
   onOpen() {
-    this.setTitle('历史版本与合并 · ' + this.context.path);
+    this.setTitle((isCanvas(this.context.path) ? '历史版本恢复 · ' : '历史版本与合并 · ') + this.context.path);
     this.showHistory();
   }
   onClose() {
@@ -470,7 +532,7 @@ class HistoryPage extends Modal {
     root.empty();
     button(root, '返回历史', () => this.showHistory());
     if (plan) showChoices(root, plan);
-    else plainText(root, text);
+    else versionPreview(root, this.context.path, text);
     if (stale) { root.createEl('p', { text: '当前笔记已有后续改动，不能直接覆盖。' }); return; }
     const confirm = button(root, plan ? '应用合并结果' : '恢复此版本', () => {
       confirm.disabled = true;
@@ -487,6 +549,229 @@ export function historyPage(plugin, context) {
     plugin.dialog = new HistoryPage(plugin.app, context, value => {
       plugin.dialog = null;
       resolve(value);
+    });
+    plugin.dialog.open();
+  });
+}
+
+function pagedList(root, items, render) {
+  const list = root.createDiv();
+  let page = 0;
+  const size = 30;
+  const show = () => {
+    list.empty();
+    for (const item of items.slice(page * size, (page + 1) * size)) render(list, item);
+    if (items.length > size) new Setting(list).setName((page + 1) + ' / ' + Math.ceil(items.length / size))
+      .addButton(b => b.setButtonText('上一页').setDisabled(page === 0).onClick(() => { page--; show(); }))
+      .addButton(b => b.setButtonText('下一页').setDisabled((page + 1) * size >= items.length).onClick(() => { page++; show(); }));
+  };
+  show();
+}
+
+class HistoryBrowser extends Modal {
+  constructor(plugin) {
+    super(plugin.app);
+    this.plugin = plugin;
+  }
+  onClose() {
+    if (this.plugin.browserPage === this) this.plugin.browserPage = null;
+    this.contentEl.empty();
+  }
+  viewNote(file) {
+    this.close();
+    this.plugin.history(file);
+  }
+}
+
+export class NotePicker extends HistoryBrowser {
+  onOpen() {
+    this.setTitle('历史版本恢复');
+    const { app, local, excluded } = this.plugin;
+    const current = app.workspace.getActiveFile();
+    const files = app.vault.getFiles().filter(file => isHistoryPath(file.path) &&
+      !pathIssue(file.path, local.configDir) && !excluded(file.path) && local.normal(file.path) === file.path);
+    files.sort((a, b) => Number(b === current) - Number(a === current) || b.stat.mtime - a.stat.mtime);
+    const search = new Setting(this.contentEl).setName('查找笔记或白板');
+    const results = this.contentEl.createDiv();
+    const show = value => {
+      results.empty();
+      const query = fold(value.trim());
+      const matches = files.filter(file => fold(file.path).includes(query));
+      if (!matches.length) results.createEl('p', { text: '没有匹配的笔记或白板。' });
+      pagedList(results, matches, (list, file) => {
+        const item = new Setting(list).setName(file.path);
+        if (file === current) item.setDesc('当前文件');
+        item.addButton(b => b.setButtonText('查看版本').onClick(() => this.viewNote(file)));
+      });
+    };
+    search.addText(t => t.setPlaceholder('文件名或路径').onChange(show));
+    show('');
+  }
+}
+
+const modes = { auto: '自动同步', manual: '手动同步', restore: '版本恢复' };
+const states = { ok: '已完成', failed: '失败', cancelled: '已中止' };
+const actionNames = { ...labels, restore: '恢复版本', folder: '空目录移入废纸篓', verify: '核对内容' };
+
+export class ActivityPage extends HistoryBrowser {
+  constructor(plugin, runs) {
+    super(plugin);
+    this.runs = runs;
+  }
+  onOpen() {
+    this.setTitle('同步历史记录');
+    const root = this.contentEl;
+    root.createEl('p', { text: '仅保存在本机，最多显示最近 30 次记录。' });
+    if (!this.runs.length) {
+      root.createEl('p', { text: '暂无记录。下次同步后可在这里查看。' });
+      return;
+    }
+    const search = new Setting(root).setName('搜索记录');
+    const results = root.createDiv();
+    let query = '', failures = false;
+    const show = () => {
+      results.empty();
+      for (const run of this.runs) {
+        if (failures && run.status !== 'failed') continue;
+        const files = run.files.filter(f => !query || fold(f.path).includes(query) || (f.source && fold(f.source).includes(query)));
+        if (!files.length && query && !fold(run.reason).includes(query)) continue;
+        const item = results.createEl('details');
+        item.open = !!query || run.status === 'failed' || run === this.runs[0];
+        item.createEl('summary', { text: date(run.end) + ' · ' + modes[run.kind] + ' · ' + states[run.status] + ' · ' + run.total + ' 项' });
+        const info = ['开始于 ' + date(run.start)];
+        if (run.skipped) info.push('跳过或排除 ' + run.skipped);
+        if (run.pending) info.push('待处理 ' + run.pending);
+        item.createEl('p', { text: info.join(' · ') });
+        if (run.reason) item.createEl('p', { text: run.reason }).style.color = 'var(--text-error)';
+        if (run.files.length < run.total) item.createEl('p', { text: '较早的文件明细已超出本机保留上限。' });
+        item.ontoggle = () => {
+          if (!item.open) return;
+          item.ontoggle = null;
+          pagedList(item, files.reverse(), (list, f) => {
+            const row = new Setting(list).setName(f.path).setDesc(actionNames[f.action] + ' · ' + date(f.time) +
+              (f.source ? ' · 原位置 ' + f.source : ''));
+            if (isHistoryPath(f.path)) {
+              const file = this.plugin.app.vault.getAbstractFileByPath(f.path);
+              if (file?.extension) row.addButton(b => b.setButtonText('查看版本').onClick(() => this.viewNote(file)));
+            }
+          });
+        };
+      }
+      if (!results.children.length) results.createEl('p', { text: '没有匹配的记录。' });
+    };
+    search.controlEl.style.flexWrap = 'wrap';
+    search.addText(t => t.setPlaceholder('路径或失败原因').onChange(value => { query = fold(value.trim()); show(); }))
+      .addDropdown(d => d.addOption('all', '全部').addOption('failed', '仅失败')
+        .onChange(value => { failures = value === 'failed'; show(); }));
+    show();
+  }
+}
+
+class RecyclePage extends Modal {
+  constructor(plugin, context, finish) {
+    super(plugin.app);
+    this.plugin = plugin;
+    this.context = context;
+    this.finishBin = finish;
+    this.query = '';
+  }
+  onOpen() {
+    this.setTitle('云端回收站');
+    this.loadList();
+  }
+  onClose() {
+    this.binClosed = true;
+    this.contentEl.empty();
+    this.finishBin(this.selection);
+  }
+  async loadList() {
+    const root = this.contentEl;
+    root.empty();
+    const status = root.createEl('p');
+    try {
+      this.notes = await this.context.list(page => {
+        if (this.binClosed) throw Error('已关闭');
+        status.setText('正在读取 OSS 版本清单 · 第 ' + page + ' 页');
+      });
+      if (!this.binClosed) this.showList();
+    } catch (error) {
+      if (this.binClosed) return;
+      status.setText(error.message);
+      button(root, '重试', () => this.loadList());
+    }
+  }
+  showList() {
+    const root = this.contentEl;
+    root.empty();
+    const bar = new Setting(root).setName('已删除笔记和白板 · ' + this.notes.length);
+    bar.controlEl.style.flexWrap = 'wrap';
+    const results = root.createDiv();
+    const show = () => {
+      results.empty();
+      const query = fold(this.query.trim());
+      const notes = this.notes.filter(note => fold(note.path).includes(query));
+      if (!notes.length) results.createEl('p', { text: query ? '没有匹配的笔记或白板。' : '当前同步目录没有已删除的笔记或白板。' });
+      pagedList(results, notes, (list, note) => {
+        const item = new Setting(list).setName(note.path);
+        item.settingEl.style.overflowWrap = 'anywhere';
+        const description = '删除于 ' + date(note.deletedAt) + ' · ';
+        if (!note.versions.length) item.setDesc(description + '没有可恢复的历史版本');
+        else item.setDesc(description + note.versions.length + ' 个版本')
+          .addButton(b => b.setButtonText('预览').onClick(() => this.previewNote(note)));
+      });
+    };
+    bar.addText(t => t.setPlaceholder('搜索文件名或原路径').setValue(this.query)
+      .onChange(value => { this.query = value; show(); }))
+      .addButton(b => b.setButtonText('刷新').onClick(() => this.loadList()));
+    show();
+  }
+  previewNote(note) {
+    const root = this.contentEl;
+    root.empty();
+    button(root, '返回回收站', () => this.showList());
+    root.createEl('h3', { text: note.path }).style.overflowWrap = 'anywhere';
+    const versions = new Setting(root).setName('选择恢复版本');
+    const panel = root.createDiv();
+    let request = 0;
+    const load = async index => {
+      const current = ++request;
+      panel.empty();
+      const status = panel.createEl('p', { text: '正在读取笔记…' });
+      try {
+        const { bytes, text } = await this.context.read(note, note.versions[index]);
+        if (this.binClosed || current !== request) return;
+        status.setText('恢复会在 OSS 创建新版本，同时在本地原路径新建笔记。');
+        versionPreview(panel, note.path, text);
+        if (this.plugin.app.vault.getAbstractFileByPath(note.path)) {
+          panel.createEl('p', { text: '本地原路径已被占用，已阻止覆盖。' });
+        } else if (bytes.byteLength > this.plugin.settings.uploadLimitMiB * MIB) {
+          panel.createEl('p', { text: '该版本超过上传上限，仅可预览。' });
+        } else {
+          button(panel, '恢复到原位置', () => {
+            if (this.binClosed || current !== request) return;
+            this.selection = { note, bytes };
+            this.close();
+          }, true);
+        }
+      } catch (error) {
+        if (this.binClosed || current !== request) return;
+        status.setText(error.message);
+        button(panel, '重试', () => load(index));
+      }
+    };
+    versions.addDropdown(d => {
+      note.versions.forEach((v, i) => d.addOption(String(i), date(v.modified) + ' · ' + v.size + ' 字节'));
+      d.setValue('0').onChange(value => load(Number(value)));
+    });
+    load(0);
+  }
+}
+
+export function recyclePage(plugin, context) {
+  return new Promise(resolve => {
+    plugin.dialog = new RecyclePage(plugin, context, selection => {
+      plugin.dialog = null;
+      resolve(selection);
     });
     plugin.dialog.open();
   });

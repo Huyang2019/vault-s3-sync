@@ -286,3 +286,42 @@ test('历史恢复遇到同内容新版本也停止', async () => {
   await assert.rejects(api.client.put(path, data('restore'), previous), /已变更/);
   assert.equal(api.history.length, 2);
 });
+
+test('回收站跨页读取最新删除标记、空笔记与多个旧版本，过滤已恢复笔记和附件', async () => {
+  const key = settings.prefix + '/' + path;
+  const marker = (name, latest) => '<DeleteMarker><Key>' + name + '</Key><VersionId>d+1</VersionId><IsLatest>' +
+    latest + '</IsLatest><LastModified>2026-12-12T00:00:00Z</LastModified></DeleteMarker>';
+  const version = (name, id) => '<Version><Key>' + name + '</Key><VersionId>' + id +
+    '</VersionId><IsLatest>false</IsLatest><Size>0</Size><ETag>"x"</ETag></Version>';
+  let page = 0;
+  const client = new S3(settings, keys, req => {
+    const query = new URL(req.url).searchParams;
+    assert.equal(req.method, 'GET');
+    assert.equal(query.get('prefix'), settings.prefix + '/');
+    assert.ok(query.has('versions'));
+    if (page++) {
+      assert.equal(query.get('key-marker'), key);
+      assert.equal(query.get('version-id-marker'), 'd+1');
+    }
+    const body = page === 1 ? marker(key, true) + '<NextKeyMarker>' + key + '</NextKeyMarker><NextVersionIdMarker>d+1</NextVersionIdMarker>' :
+      version(key, 'v2') + version(key, 'v1') + marker(key + '.jpg', true) + marker(key + '-restored.md', false) + marker(key + '-expired.md', true);
+    return { status: 200, text: '<ListVersionsResult><Prefix>生活/</Prefix><IsTruncated>' + (page === 1) +
+      '</IsTruncated>' + body + '</ListVersionsResult>' };
+  });
+  const notes = await client.deletedNotes();
+  assert.equal(notes.length, 2);
+  assert.equal(notes[0].path, path);
+  assert.equal(notes[0].marker.id, 'd+1');
+  assert.deepEqual(notes[0].versions.map(v => v.id), ['v2', 'v1']);
+  assert.equal(notes[1].versions.length, 0);
+});
+
+test('回收站拒绝重复分页、越界目录和无权限请求', async () => {
+  const page = '<ListVersionsResult><Prefix>生活/</Prefix><IsTruncated>true</IsTruncated><NextKeyMarker>生活/a</NextKeyMarker></ListVersionsResult>';
+  const client = new S3(settings, keys, () => ({ status: 200, text: page }));
+  await assert.rejects(client.deletedNotes(), /分页标记/);
+  client.request = () => ({ status: 200, text: page.replace('生活/', '其他/') });
+  await assert.rejects(client.deletedNotes(), /目录不符/);
+  client.request = () => ({ status: 403 });
+  await assert.rejects(client.deletedNotes(), /ListObjectVersions/);
+});

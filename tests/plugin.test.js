@@ -45,9 +45,9 @@ async function harness(settings, ready = true) {
     loadLocalStorage: k => store.get(k), saveLocalStorage: (k, v) => store.set(k, v)
   };
   const deps = {
-    obsidian: { Plugin, TFile, TFolder: class {}, Platform: {}, Notice: class {} },
+    obsidian: { Plugin, normalizePath: path => path, TFile, TFolder: class {}, Platform: {}, Notice: class {} },
     './s3.js': { sha256, S3: class { scope = 'test'; list() { calls.push('list'); return new Map(); } } },
-    './state.js': { openIndex: () => ({ load: () => new Map(), loadDigests: () => new Map(), saveDigests() {}, close() {} }) },
+    './state.js': { openIndex: () => ({ load: () => new Map(), loadDigests: () => new Map(), saveDigests() {}, save() {}, close() {} }) },
     './ui.js': { SyncSettings: class {}, preview: () => new Promise(resolve => { app.confirm = resolve; }) },
     './progress.js': { SyncCancelled, ProgressPanel: class { job = new SyncProgress(() => {}); hide() {} } }
   };
@@ -149,4 +149,51 @@ test('开关和下拉框独立持久化，未配置存储桶也可保存，定�
   assert.throws(() => plugin.saveOption('autoFocus', false), /存储失败/);
   assert.equal(plugin.settings.autoFocus, true);
   plugin.unload();
+});
+
+test('部分同步失败按实际结果记录文件、时间和错误，不把取消预览算作同步', async () => {
+  const { plugin, app, data } = await harness({});
+  app.ready();
+  const history = () => app.loadLocalStorage('vault-s3-sync-activity-v1');
+  const preview = plugin.run(true);
+  await settle();
+  app.confirm(null);
+  await preview;
+  assert.equal(history(), undefined);
+  plugin.client = () => ({
+    scope: 'test',
+    list: async () => new Map(['a.md', 'b.md'].map(path => [path, { size: 2, etag: 'tag' }])),
+    get: async path => {
+      if (path === 'b.md') throw Error('403 拒绝访问 https://example.test/?token=private');
+      return data;
+    }
+  });
+  plugin.local.write = async () => {};
+  await plugin.run(false);
+  const [run] = history();
+  assert.equal(run.status, 'failed');
+  assert.equal(run.kind, 'auto');
+  assert.equal(run.total, 1, run.reason);
+  assert.equal(run.files[0].action, 'down');
+  assert.equal(run.files[0].path, 'a.md');
+  assert.ok(run.start <= run.files[0].time && run.files[0].time <= run.end);
+  assert.match(run.reason, /b.md.*403/);
+  assert.doesNotMatch(run.reason, /private/);
+  assert.equal(plugin.busy, false);
+});
+
+test('连续空检查合并，记录保存失败不改变同步结果', async () => {
+  const { plugin, app } = await harness({});
+  app.ready();
+  await plugin.run(false);
+  await plugin.run(false);
+  assert.equal(app.loadLocalStorage('vault-s3-sync-activity-v1').length, 1);
+  const save = app.saveLocalStorage;
+  app.saveLocalStorage = (key, value) => {
+    if (key.endsWith('activity-v1')) throw Error('quota');
+    save(key, value);
+  };
+  await plugin.run(false);
+  assert.equal(plugin.busy, false);
+  assert.match(plugin.summary, /↑0 ↓0/);
 });

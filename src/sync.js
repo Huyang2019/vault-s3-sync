@@ -363,7 +363,7 @@ function transferBytes(row, action) {
 }
 
 export async function applyPlan(rows, local, remote, baseline, checkpoint, active = () => {},
-    { manual = true, deleteMode = 'manual', deleteBatchLimit = DEFAULT_DELETE_BATCH_LIMIT, batchApproved = false, progress, archive, excludedFolders, uploadLimitMiB = DEFAULT_LIMIT_MIB } = {}) {
+    { manual = true, deleteMode = 'manual', deleteBatchLimit = DEFAULT_DELETE_BATCH_LIMIT, batchApproved = false, progress, archive, onFile, excludedFolders, uploadLimitMiB = DEFAULT_LIMIT_MIB } = {}) {
   const emptyDirs = new Set();
   const parent = path => path.substring(0, path.lastIndexOf('/'));
   const counts = { verify: 0, folders: 0, trashLocal: 0, pendingTrash: 0, merge: 0, move: 0, moveLocal: 0, up: 0, down: 0, deleteRemote: 0, pendingDelete: 0, pendingMove: 0, conflict: 0, review: 0, missing: 0, skip: 0, excluded: 0 };
@@ -530,6 +530,7 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
           emptyDirs.add(parent(path));
         } else throw Error('未知同步操作。');
         counts[action]++;
+        onFile?.(action, row);
         if (progress) {
           state.done++;
           state.bytes += transferBytes(row, action);
@@ -539,7 +540,7 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
   } finally { await flush(); }
   if (emptyDirs.size && local.trashEmptyFolders) {
     if (progress) await progress.wait();
-    counts.folders = await local.trashEmptyFolders(emptyDirs, compileExclusions({ excludedFolders }), active);
+    counts.folders = await local.trashEmptyFolders(emptyDirs, compileExclusions({ excludedFolders }), active, onFile);
   }
   if (progress && state.total) progress.complete({ ...state });
   return counts;

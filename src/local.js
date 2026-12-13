@@ -113,7 +113,7 @@ export class LocalVault {
     if (!this.mobile) return [];
     return this.vault.getAllFolders().filter(folder => folder.children.length === 0).map(folder => folder.path);
   }
-  async trashEmptyFolders(paths, excluded, active) {
+  async trashEmptyFolders(paths, excluded, active, onFile) {
     if (!this.mobile) return 0;
     const dirs = new Set();
     for (const path of paths) {
@@ -131,6 +131,7 @@ export class LocalVault {
           folder.path !== dir || this.vault.getAbstractFileByPath(dir) !== folder) continue;
       active();
       await this.withWrite(dir, () => this.vault.trash(folder, false));
+      onFile?.('folder', { path: dir });
       count++;
     }
     return count;

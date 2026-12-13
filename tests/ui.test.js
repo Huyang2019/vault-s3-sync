@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
 import { transform } from 'esbuild';
+import * as history from '../src/history.js';
 import * as merge from '../src/merge.js';
 import * as sync from '../src/sync.js';
 
@@ -69,7 +70,7 @@ for (const kind of ['Text', 'TextArea', 'Dropdown', 'Toggle', 'Button', 'ExtraBu
 }
 const { code } = await transform(await readFile(new URL('../src/ui.js', import.meta.url)), { format: 'cjs' });
 const module = {};
-const deps = { './merge.js': merge, obsidian: { Modal, PluginSettingTab, Setting, Notice: class {} }, './sync.js': sync };
+const deps = { './history.js': history, './merge.js': merge, obsidian: { Modal, PluginSettingTab, Setting, Notice: class {} }, './sync.js': sync };
 runInNewContext(code, { module, structuredClone, require: id => deps[id] });
 const { preview, SyncSettings } = module.exports;
 
@@ -216,7 +217,7 @@ test('开库、前台和编辑后同步默认关闭，设置后按布尔值和�
   };
   const tab = new SyncSettings({}, plugin);
   tab.display();
-  const controls = tab.containerEl.children;
+  const controls = tab.containerEl.children.flatMap(child => child.tag === 'details' ? child.children : [child]);
   const field = name => controls.find(c => c.name === name).fields[0];
   const open = field('打开笔记库时同步'), focus = field('切回前台时同步'), idle = field('停止编辑后同步');
   assert.deepEqual([open.value, focus.value, idle.value], [false, false, '0']);
@@ -251,7 +252,7 @@ test('保存并预览使用当前目标和密钥，保存失败时留在原页�
   };
   const tab = new SyncSettings({ setting: { close: () => events.push('close') } }, plugin);
   tab.display();
-  const controls = tab.containerEl.children;
+  const controls = tab.containerEl.children.flatMap(child => child.tag === 'details' ? child.children : [child]);
   const change = (name, value) => controls.find(c => c.name === name).fields[0].change(value);
   assert.equal(controls[0].name, '手动同步');
   const button = controls[0].fields[0];
@@ -350,4 +351,124 @@ test('手机待核对始终有选项，双向超限可打开设置，空目录�
   large.fields[0].click();
   assert.equal(await result, null);
   assert.deepEqual(events, ['open', 'test']);
+});
+
+test('设置页可搜索笔记查看历史，排除目录不出现在候选中', () => {
+  const current = { path: '日记/今日.md', stat: { mtime: 1 } };
+  const files = [current, { path: '旧/昨日.md', stat: { mtime: 2 } }, { path: '隐藏/a.md' }];
+  const plugin = {
+    app: { workspace: { getActiveFile: () => current }, vault: { getFiles: () => files } },
+    local: { normal: p => p }, excluded: p => p.startsWith('隐藏/'),
+    history(file) { this.selected = file; }
+  };
+  const picker = new module.exports.NotePicker(plugin);
+  picker.open();
+  const root = picker.contentEl;
+  assert.equal(root.children[1].children[0].children.length, 2);
+  root.children[0].fields[0].change('昨日');
+  findControl(root, '查看版本')();
+  assert.equal(plugin.selected, files[1]);
+});
+
+test('同步历史按失败原因和移动前路径查找，并可跳转笔记版本', () => {
+  const note = { path: '新.md', extension: 'md' };
+  const plugin = { app: { vault: { getAbstractFileByPath: () => note } }, history(file) { this.selected = file; } };
+  const runs = [
+    { start: 1, end: 2, kind: 'auto', status: 'failed', reason: '403 拒绝访问', files: [], total: 0 },
+    { start: 3, end: 4, kind: 'manual', status: 'ok', reason: '', files: [{ path: '新.md', source: '旧.md', time: 4, action: 'moveLocal' }], total: 1 }
+  ];
+  const page = new module.exports.ActivityPage(plugin, runs);
+  page.open();
+  const [, search, list] = page.contentEl.children;
+  assert.equal(list.children.length, 2);
+  search.fields[1].change('failed');
+  assert.equal(list.children.length, 1);
+  search.fields[0].change('拒绝');
+  assert.match(list.children[0].children[0].text, /失败/);
+  search.fields[1].change('all');
+  search.fields[0].change('旧.md');
+  assert.equal(list.children.length, 1);
+  list.children[0].ontoggle();
+  findControl(list, '查看版本')();
+  assert.equal(plugin.selected, note);
+});
+
+test('回收站按路径搜索，预览可切换旧稿，只有点击恢复才提交所选版本', async () => {
+  const plugin = { app: { vault: { getAbstractFileByPath: () => null } }, settings: { uploadLimitMiB: 5 } };
+  const note = { path: '归档/a.md', deletedAt: 1, versions: [{ id: 'v2', size: 1 }, { id: 'v1', size: 0 }] };
+  const read = [];
+  const result = module.exports.recyclePage(plugin, {
+    list: async () => [note, { path: 'b.md', versions: [] }],
+    read: async (item, version) => { read.push(version.id); return { text: version.id, bytes: new ArrayBuffer(version.size) }; }
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  const root = plugin.dialog.contentEl;
+  root.children[0].fields[0].change('归档');
+  assert.equal(root.children[1].children[0].children.length, 1);
+  assert.deepEqual(read, []);
+  findControl(root, '预览')();
+  root.children[2].fields[0].change('1');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(read, ['v2', 'v1']);
+  findControl(root, '恢复到原位置')();
+  const restored = await result;
+  assert.equal(restored.note.path, note.path);
+  assert.equal(restored.bytes.byteLength, 0);
+  assert.equal(plugin.dialog, null);
+});
+
+test('历史恢复可按完整文件名搜索白板，预览节点和连线后原样提交 JSON', async () => {
+  const file = { path: '晋西是你.canvas', extension: 'canvas', stat: { mtime: 1 } };
+  const plugin = {
+    app: { workspace: { getActiveFile: () => null }, vault: { getFiles: () => [file, { path: '晋西是你.png' }] } },
+    local: { normal: p => p }, excluded: () => false, history(item) { this.selected = item; }
+  };
+  const picker = new module.exports.NotePicker(plugin);
+  picker.open();
+  picker.contentEl.children[0].fields[0].change(file.path);
+  findControl(picker.contentEl, '查看版本')();
+  assert.equal(plugin.selected, file);
+  const text = JSON.stringify({ nodes: [{ id: 'x', text: '甲' }, { id: 'y', file: '乙.md' }],
+    edges: [{ fromNode: 'x', toNode: 'y' }], custom: '保留扩展字段' }, null, 2) + '\n';
+  const result = module.exports.historyPage(plugin, {
+    path: file.path, snapshots: [{ text, time: 1 }], versions: []
+  });
+  const root = plugin.dialog.contentEl;
+  findControl(root, '查看')();
+  assert.match(root.children.find(el => el.tag === 'pre').text, /2 个节点 · 1 条连线[\s\S]*1 → 2/);
+  findControl(root, '恢复此版本')();
+  findControl(root, '确认更新本地和 OSS')();
+  assert.equal(await result, text);
+});
+
+test('已配置时常用操作置顶，四组默认折叠并展示已保存状态，切换后实时更新', () => {
+  const plugin = {
+    settings: { bucket: 'notes', uploadLimitMiB: 128, downloadLimitMiB: 5, minutes: 0, deleteBatchLimit: 10 },
+    secrets: () => ({ accessKeyId: 'id', secretAccessKey: 'secret' }),
+    saveOption(key, value) { this.settings[key] = value; }
+  };
+  const tab = new SyncSettings({}, plugin);
+  tab.display();
+  const children = tab.containerEl.children;
+  const groups = children.filter(c => c.tag === 'details');
+  assert.equal(children[0].name, '手动同步');
+  assert.equal(children[2].name, '历史记录');
+  assert.deepEqual(groups.map(g => g.children[0].text), ['自动同步', '传输与排除', '删除保护', '存储连接与密钥']);
+  assert.ok(groups.every(g => !g.open));
+  assert.match(groups[1].children[0].children[0].text, /下载 5 MiB/);
+  assert.ok(groups[2].children.some(c => c.name === '批量删除确认阈值'));
+  assert.ok(findControl(groups[3], '测试连接'));
+  assert.ok(findControl(tab.containerEl, '云端回收站'));
+  assert.equal(groups[0].children[0].children[0].text, '已关闭');
+  groups[0].children.find(c => c.name === '定时同步').fields[0].change('15');
+  assert.equal(groups[0].children[0].children[0].text, '每 15 分钟');
+  plugin.openLimits = true;
+  tab.display();
+  assert.deepEqual(tab.containerEl.children.filter(c => c.open).map(c => c.children[0].text), ['传输与排除']);
+  assert.equal(plugin.openLimits, false);
+  plugin.secrets = () => ({});
+  tab.display();
+  const first = tab.containerEl.children.find(c => c.tag === 'details');
+  assert.equal(first.children[0].text, '存储连接与密钥');
+  assert.equal(first.open, true);
 });

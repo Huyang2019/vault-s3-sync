@@ -1,3 +1,4 @@
+import { isHistoryPath } from './history.js';
 import { AwsV4Signer } from 'aws4fetch';
 import SparkMD5 from 'spark-md5';
 import { parseCrc64 } from './crc64.js';
@@ -327,6 +328,50 @@ export class S3 {
     if (root.localName !== 'VersioningConfiguration' || field(root, 'Status') !== 'Enabled') {
       throw Error('请在阿里云 OSS 为此桶开启版本控制，再重新同步。');
     }
+  }
+
+  async deletedNotes(beforePage = () => {}) {
+    if (!this.oss) throw Error('云端回收站需要使用阿里云 OSS。');
+    const notes = new Map(), seen = new Set();
+    const query = { versions: '', 'max-keys': '1000' };
+    if (this.prefix) query.prefix = this.prefix;
+    for (;;) {
+      beforePage(seen.size + 1);
+      const res = await this.send('GET', null, { query });
+      if (res.status === 403) throw Error('查看回收站需要 OSS 权限 oss:ListObjectVersions。');
+      expected(res, [200]);
+      const root = xml(res.text);
+      const truncated = field(root, 'IsTruncated');
+      if (root.localName !== 'ListVersionsResult' || field(root, 'Prefix') !== this.prefix ||
+          !['true', 'false'].includes(truncated)) throw Error('OSS 返回的版本列表与当前同步目录不符。');
+      // A key can span pages. Only its current delete marker puts it in the bin.
+      for (const node of root.getElementsByTagName('DeleteMarker')) {
+        if (field(node, 'IsLatest') !== 'true') continue;
+        const key = field(node, 'Key'), id = field(node, 'VersionId');
+        if (!key.startsWith(this.prefix) || !id) throw Error('OSS 删除标记不完整或超出同步目录。');
+        if (!isHistoryPath(key)) continue;
+        notes.set(key, { path: key.slice(this.prefix.length), marker: { id, deleted: true },
+          deletedAt: Date.parse(field(node, 'LastModified')), versions: [] });
+      }
+      for (const node of root.getElementsByTagName('Version')) {
+        const key = field(node, 'Key'), note = notes.get(key);
+        if (!note) continue;
+        if (field(node, 'IsLatest') === 'true') { notes.delete(key); continue; }
+        const id = field(node, 'VersionId'), etag = field(node, 'ETag'), raw = field(node, 'Size');
+        const size = Number(raw);
+        if (!id || !etag || !raw || !Number.isSafeInteger(size) || size < 0) throw Error('OSS 历史版本信息不完整。');
+        note.versions.push({ id, etag, size, modified: Date.parse(field(node, 'LastModified')) });
+      }
+      if (truncated === 'false') break;
+      const key = field(root, 'NextKeyMarker'), version = field(root, 'NextVersionIdMarker');
+      const token = JSON.stringify([key, version]);
+      if (!key || !key.startsWith(this.prefix) || seen.has(token)) throw Error('OSS 回收站分页标记异常。');
+      seen.add(token);
+      query['key-marker'] = key;
+      if (version) query['version-id-marker'] = version;
+      else delete query['version-id-marker'];
+    }
+    return [...notes.values()].sort((a, b) => b.deletedAt - a.deletedAt);
   }
 
   async ossVersions(path) {
