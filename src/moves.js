@@ -10,33 +10,76 @@ function indexUnique(index, key, row) {
   if (key) index.set(key, index.has(key) ? null : row);
 }
 
+function localSource(row, baseline, local) {
+  if (row.entry || !row.localSize || !row.hash || !row.md5) return false;
+  const base = baseline.get(row.path);
+  if (!base) return local.mobile && row.action === 'up';
+  return row.action === 'missing' && base.hash === row.hash && !base.pendingDelete && base.renamedTo === undefined;
+}
+
+function cloudTarget(row, baseline) {
+  return (row.action === 'down' || (row.action === 'skip' && row.blocked?.down)) &&
+    row.entry && row.localSize === undefined && !baseline.has(row.path);
+}
+
+// For opaque or multipart ETags, compare OSS metadata without downloading the object.
+export async function prepareMoveChecksums(rows, baseline, local, remote, cache, active, progress) {
+  if (!remote.oss || !remote.getOssCrc64 || !local.move || !remote.assertVersion || !remote.assertMissing) return;
+  const sources = rows.filter(row => localSource(row, baseline, local));
+  const sizes = new Set(sources.map(row => row.localSize));
+  const candidates = new Set();
+  for (const row of rows) {
+    if (!cloudTarget(row, baseline) || !sizes.has(row.entry.size) ||
+        /^[a-f0-9]{32}$/.test(digestTag(row.entry.etag))) continue;
+    if (progress) await progress.wait();
+    active();
+    const crc = await remote.getOssCrc64(row.path, row.entry);
+    if (crc != null) {
+      row.moveCrc = crc;
+      candidates.add(row.entry.size);
+    }
+  }
+  for (const row of sources) {
+    if (!candidates.has(row.localSize)) continue;
+    active();
+    const digest = await cache.get(local, row.path, row.localSize, { crc64: true });
+    if (digest.hash !== row.hash || digest.stamp !== row.stamp) throw Error('本地文件已变化，请重新预览。');
+    row.moveCrc = digest.crc64;
+  }
+}
+
 export function groupLocalMoves(rows, baseline, local, remote) {
-  if (!local.move || !remote.assertVersion || !remote.assertMissing ||
-      !rows.some(row => row.action === 'missing' && !row.entry)) return;
+  if (!local.move || !remote.assertVersion || !remote.assertMissing) return;
+  if (!rows.some(row => localSource(row, baseline, local))) return;
   const sources = new Map(), targets = new Map();
+  const crcKey = row => row.moveCrc == null ? null : 'crc:' + (row.entry?.size ?? row.localSize) + '/' + row.moveCrc;
+  const renamed = new Set(Array.from(local.renames?.values() || [], file => file.path));
   for (const row of rows) {
     const previous = digestTag(baseline.get(row.path)?.etag);
     indexUnique(sources, row.md5, row);
     if (previous !== row.md5) indexUnique(sources, previous, row);
     indexUnique(targets, digestTag(row.entry?.etag), row);
+    indexUnique(row.entry ? targets : sources, crcKey(row), row);
   }
   for (const source of rows) {
-    if (source.action !== 'missing' || source.entry || !source.localSize || !source.hash ||
-        sources.get(source.md5) !== source) continue;
+    if (!localSource(source, baseline, local) || renamed.has(source.path) || sources.get(source.md5) !== source) continue;
     const base = baseline.get(source.path);
-    if (base?.hash !== source.hash || base.pendingDelete || base.renamedTo !== undefined) continue;
-
-    // The new ETag must match the local MD5 or the exact previous multipart tag.
-    const previous = digestTag(base.etag);
-    const multipart = previous?.includes('-') && targets.has(previous);
-    if (multipart && (targets.has(source.md5) || sources.get(previous) !== source)) continue;
-    const dest = targets.get(multipart ? previous : source.md5);
-    if (!dest || dest.action !== 'down' || dest.localSize !== undefined || baseline.has(dest.path) ||
-        dest.entry.size !== source.localSize || (multipart && dest.entry.etag !== base.etag)) continue;
+    const previous = digestTag(base?.etag);
+    const keys = [source.md5, crcKey(source)];
+    if (previous?.includes('-')) keys.push(previous);
+    const matches = new Set();
+    for (const key of keys) {
+      if (!key || !targets.has(key)) continue;
+      matches.add(sources.get(key) === source ? targets.get(key) : null);
+    }
+    if (matches.size !== 1) continue;
+    const [dest] = matches;
+    if (!dest || !cloudTarget(dest, baseline) || dest.entry.size !== source.localSize ||
+        (dest.moveCrc != null && dest.moveCrc !== source.moveCrc)) continue;
     source.action = 'moveLocalSource';
     Object.assign(dest, {
       action: 'moveLocal', source: source.path, hash: source.hash, localSize: source.localSize,
-      stamp: source.stamp, reason: '云端已改名或移动，原位置 · ' + source.path
+      stamp: source.stamp, reason: '内容一致，移至云端对应位置 · ' + source.path
     });
   }
 }

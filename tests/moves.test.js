@@ -230,3 +230,84 @@ test('改名匹配先于删除标记，手机跟随移动，不移入废纸篓',
   remote.list = async () => new Map([[path, { etag, size }]]);
   assert.deepEqual((await plan()).map(row => row.action).sort(), ['moveLocal', 'moveLocalSource']);
 });
+
+test('无旧路径记录时按 MD5 或 OSS CRC-64 直接移动，原文件不上传也不下载', async () => {
+  for (const opaque of [false, true]) {
+    const { local, remote, base, files, file } = await fixture();
+    base.clear();
+    local.mobile = true;
+    if (opaque) {
+      const entry = { size, etag: '"opaque-2"' };
+      remote.oss = true;
+      remote.list = async () => new Map([[path, entry]]);
+      remote.getOssCrc64 = async () => (await digests.digestBytes(data, size, { crc64: true })).crc64;
+      remote.assertVersion = async (p, e) => { assert.equal(p, path); assert.equal(e, entry); };
+    }
+    const rows = await sync.planSync(local, remote, base);
+    assert.equal(rows.find(r => r.path === path).action, 'moveLocal');
+    const n = await sync.applyPlan(rows, local, remote, base, () => {});
+    assert.equal(n.moveLocal, 1);
+    assert.equal(n.up + n.down + n.trashLocal, 0);
+    assert.equal(files.get(path), file);
+    assert.equal(base.get(path).hash, hash);
+  }
+});
+
+test('同名同大小但校验不符、目标重复或本地刚改名，不猜测位置', async () => {
+  for (const mode of ['different', 'duplicate', 'renamed']) {
+    const { local, remote, base } = await fixture();
+    base.clear();
+    local.mobile = true;
+    if (mode === 'renamed') local.renames.set('旧.md', { path: source });
+    else {
+      remote.oss = true;
+      remote.list = async () => new Map([path, ...(mode === 'duplicate' ? ['另一个.md'] : [])]
+        .map(p => [p, { size, etag: '"opaque"' }]));
+      remote.getOssCrc64 = async () => mode === 'different' ? '123' : (await digests.digestBytes(data, size, { crc64: true })).crc64;
+    }
+    const rows = await sync.planSync(local, remote, base);
+    assert.ok(rows.every(r => !r.action.startsWith('moveLocal')));
+  }
+});
+
+test('手机移动后自下而上清理空目录，保留根目录、隐藏文件、排除项和新增内容', async () => {
+  obsidian.Platform.isMobile = true;
+  try {
+    const { local, remote, files, file, base } = await fixture();
+    const old = '旧/内/原稿.md';
+    files.delete(source);
+    file.path = old;
+    files.set(old, file);
+    base.clear();
+    const trashed = [];
+    for (const dir of ['旧', '旧/内', '.trash', '排除', '隐藏', '新增', '遗留', '跳过']) {
+      const children = dir === '旧/内' ? [file] : dir === '旧' ? [files.get('旧/内')] : [];
+      files.set(dir, Object.assign(new TFolder(), { path: dir, children }));
+    }
+    local.vault.getAllFolders = () => [...files.values()].filter(f => f instanceof TFolder);
+    local.vault.adapter.list = async dir => ({ files: dir === '隐藏' ? ['隐藏/.file'] : [], folders: [] });
+    const rename = local.vault.rename;
+    local.vault.rename = async (f, dest) => {
+      await rename(f, dest);
+      files.get('旧/内').children = [];
+    };
+    local.vault.trash = async (folder, system) => {
+      assert.ok(folder instanceof TFolder);
+      assert.equal(system, false);
+      trashed.push(folder.path);
+      files.delete(folder.path);
+      if (folder.path === '旧/内') files.get('旧').children = [];
+    };
+    remote.assertMissing = p => assert.equal(p, old);
+    const settings = { manual: true, excludedFolders: '排除' };
+    const rows = await sync.planSync(local, remote, base, undefined, undefined, settings);
+    assert.ok(!rows.some(r => r.path === '排除' || r.path === '.trash'));
+    rows.find(r => r.path === '跳过').choice = 'skip';
+    files.get('新增').children.push(new TFile());
+    const n = await sync.applyPlan(rows, local, remote, base, () => {}, undefined, settings);
+    assert.equal(n.folders, 3);
+    assert.deepEqual(trashed.sort(), ['旧/内', '旧', '遗留'].sort());
+    assert.equal(files.get(path), file);
+    assert.equal(base.size, 1);
+  } finally { obsidian.Platform.isMobile = false; }
+});

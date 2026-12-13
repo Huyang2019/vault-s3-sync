@@ -195,7 +195,7 @@ export default class VaultS3Sync extends Plugin {
       let rows;
       try {
         rows = await planSync(local, remote, baseline, active, cache,
-          { ...this.settings, progress, lastSync: Number.isFinite(lastSync) ? lastSync : 0 });
+          { ...this.settings, manual, progress, lastSync: Number.isFinite(lastSync) ? lastSync : 0 });
       } finally { await index.saveDigests(cache.changes); }
       active();
       const checkpoint = changes => index.save(changes);
@@ -233,6 +233,8 @@ export default class VaultS3Sync extends Plugin {
         new Notice('云笺' + pending + '。请打开同步预览。');
       }
       this.summary = '云笺 · ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) +
+        (n.verify ? ' · 已核对 ' + n.verify : '') +
+        (n.folders ? ' · 清理空目录 ' + n.folders : '') +
         (n.trashLocal ? ' · 移入废纸篓 ' + n.trashLocal : '') +
         (n.merge ? ' · 合并 ' + n.merge : '') +
         (n.moveLocal ? ' · 本地移动 ' + n.moveLocal : '') +

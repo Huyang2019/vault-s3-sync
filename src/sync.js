@@ -1,7 +1,7 @@
 import { sha256 } from './s3.js';
 import { prepareMerge, mergedText, commitNote } from './merge.js';
 import { DigestCache } from './digests.js';
-import { groupLocalMoves, applyLocalMove } from './moves.js';
+import { prepareMoveChecksums, groupLocalMoves, applyLocalMove } from './moves.js';
 
 export const BACKUPS = '云笺冲突副本';
 export const MIB = 1024 * 1024;
@@ -313,6 +313,7 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
   }
   protectRenames(rows, files, baseline, local, settings.lastSync);
   if (remote.copy) groupMoves(rows, baseline, local);
+  await prepareMoveChecksums(rows, baseline, local, remote, cache, active, progress);
   groupLocalMoves(rows, baseline, local, remote);
   // A missing listing alone is never proof of deletion. Resolve moves first.
   if (remote.oss && remote.ossVersions && local.trash) {
@@ -334,19 +335,32 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
       }
     }
   }
+  if (settings.manual && local.mobile && local.emptyFolders) {
+    const occupied = new Set(paths);
+    for (const path of cloud.keys()) {
+      for (let i = path.indexOf('/'); i >= 0; i = path.indexOf('/', i + 1)) occupied.add(path.slice(0, i));
+    }
+    for (const path of local.emptyFolders()) {
+      if (!occupied.has(path) && !pathIssue(path, local.configDir) && !excluded(path + '/') && !collision(path)) {
+        rows.push({ path, action: 'trashLocal', folder: true, reason: '已有空文件夹，移入库内 .trash，并清理空的上级目录' });
+      }
+    }
+  }
   return rows;
 }
 
 function transferBytes(row, action) {
   if (action === 'merge') return new TextEncoder().encode(mergedText(row.plan)).byteLength;
-  if (action === 'down') return row.entry.size;
+  if (action === 'down' || action === 'verify') return row.entry.size;
   if (action === 'up') return row.localSize + (needsVersionChoice(row.action) ? row.entry.size : 0);
   return 0;
 }
 
 export async function applyPlan(rows, local, remote, baseline, checkpoint, active = () => {},
-    { manual = true, deleteMode = 'manual', deleteBatchLimit = DEFAULT_DELETE_BATCH_LIMIT, batchApproved = false, progress, archive, uploadLimitMiB = DEFAULT_LIMIT_MIB } = {}) {
-  const counts = { trashLocal: 0, pendingTrash: 0, merge: 0, move: 0, moveLocal: 0, up: 0, down: 0, deleteRemote: 0, pendingDelete: 0, pendingMove: 0, conflict: 0, review: 0, missing: 0, skip: 0, excluded: 0 };
+    { manual = true, deleteMode = 'manual', deleteBatchLimit = DEFAULT_DELETE_BATCH_LIMIT, batchApproved = false, progress, archive, excludedFolders, uploadLimitMiB = DEFAULT_LIMIT_MIB } = {}) {
+  const emptyDirs = new Set();
+  const parent = path => path.substring(0, path.lastIndexOf('/'));
+  const counts = { verify: 0, folders: 0, trashLocal: 0, pendingTrash: 0, merge: 0, move: 0, moveLocal: 0, up: 0, down: 0, deleteRemote: 0, pendingDelete: 0, pendingMove: 0, conflict: 0, review: 0, missing: 0, skip: 0, excluded: 0 };
   const deletions = rows.filter(wantsRemoteDelete);
   const batch = isDeleteBatch(rows, deleteBatchLimit);
   const unconfirmed = new Set(deletions.map(row => row.renamedTo).filter(Boolean));
@@ -370,7 +384,7 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
   if (progress) {
     for (const row of rows) {
       const action = actionFor(row);
-      if (['merge', 'up', 'down', 'move', 'moveLocal', 'deleteRemote', 'trashLocal'].includes(action)) {
+      if (['verify', 'merge', 'up', 'down', 'move', 'moveLocal', 'deleteRemote', 'trashLocal'].includes(action)) {
         state.total++;
         state.totalBytes += transferBytes(row, action);
       }
@@ -398,7 +412,7 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
         if (source && batch) record(row.source, { ...source, pendingDelete: true, renamedTo: path });
         continue;
       }
-      if (action === 'trashLocal' && batch) record(path, { ...baseline.get(path), pendingTrash: true });
+      if (action === 'trashLocal' && !row.folder && batch) record(path, { ...baseline.get(path), pendingTrash: true });
       if (action !== 'deleteRemote' || (!batch && renamedTo === undefined)) continue;
       const base = baseline.get(path);
       if (!base) continue;
@@ -434,21 +448,35 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
       }
       try {
         if (row.blocked?.[action]) throw Error(row.blocked[action]);
-        if (action === 'merge') {
+        if (action === 'verify') {
+          if (row.action !== 'review' || !hash || row.blocked?.down) throw Error('无法下载核对，请检查传输上限。');
+          const cloudHash = await sha256(await remote.get(path, entry));
+          active();
+          if (await sha256(await local.read(path, localSize)) !== hash) throw Error('本地文件已变更，请重新预览。');
+          if (cloudHash === hash) record(path, { hash, etag: entry.etag });
+          else counts.conflict++;
+        } else if (action === 'merge') {
           const value = await commitNote({ path, text: mergedText(row.plan), hash, size: localSize,
             entry: { ...entry, id: row.plan.version }, plan: row.plan }, local, remote, archive, active, uploadLimitMiB * MIB);
           record(path, value);
           unconfirmed.delete(path);
         } else if (action === 'trashLocal') {
+          if (row.folder) {
+            emptyDirs.add(path);
+            if (progress) state.done++;
+            continue;
+          }
           const [marker] = await remote.ossVersions(path);
           if (!row.marker || !marker?.deleted || marker.id !== row.marker || baseline.get(path)?.hash !== hash) {
             throw Error('云端删除状态已变化，已保留本地文件，请重新预览。');
           }
           active();
           await local.trash(path, localSize, row.stamp, hash, active);
+          emptyDirs.add(parent(path));
           record(path, null);
         } else if (action === 'moveLocal') {
           const value = await applyLocalMove(row, local, remote, active);
+          emptyDirs.add(parent(row.source));
           record(path, value);
           record(row.source, null);
         } else if (action === 'move') {
@@ -469,6 +497,7 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
             record(row.source, { ...baseline.get(row.source), renamedTo: path });
           });
           record(row.source, null);
+          emptyDirs.add(parent(row.source));
           unconfirmed.delete(path);
         } else if (action === 'up') {
           if (!checked) { await remote.verifyWrites(); checked = true; }
@@ -491,6 +520,7 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
             active();
           });
           record(path, null);
+          emptyDirs.add(parent(path));
         } else throw Error('未知同步操作。');
         counts[action]++;
         if (progress) {
@@ -500,6 +530,10 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
       } catch (error) { throw Error(path + ' — ' + error.message); }
     }
   } finally { await flush(); }
+  if (emptyDirs.size && local.trashEmptyFolders) {
+    if (progress) await progress.wait();
+    counts.folders = await local.trashEmptyFolders(emptyDirs, compileExclusions({ excludedFolders }), active);
+  }
   if (progress && state.total) progress.complete({ ...state });
   return counts;
 }

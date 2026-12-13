@@ -56,7 +56,7 @@ export class SyncProgress {
   }
 }
 
-const verbs = { trashLocal: '移入废纸篓', merge: '合并', up: '上传', down: '下载', move: '云端移动', moveLocal: '本地移动', deleteRemote: '删除云端' };
+const verbs = { verify: '核对内容', trashLocal: '移入废纸篓', merge: '合并', up: '上传', down: '下载', move: '云端移动', moveLocal: '本地移动', deleteRemote: '删除云端' };
 function size(n) {
   if (n < 1024) return n + ' B';
   if (n < 1048576) return (n / 1024).toFixed(1) + ' KiB';

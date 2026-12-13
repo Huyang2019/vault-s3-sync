@@ -2,7 +2,7 @@ import { mergedText } from './merge.js';
 import { Notice, Modal, PluginSettingTab, Setting } from 'obsidian';
 import { fold, isDeleteBatch, needsVersionChoice, wantsRemoteDelete } from './sync.js';
 
-const labels = { trashLocal: '移入废纸篓', merge: '合并', move: '云端移动', moveLocal: '本地移动', up: '上传', down: '下载', deleteRemote: '删除云端', conflict: '两端冲突', review: '待核对', missing: '单侧移除', skip: '跳过', excluded: '按规则排除' };
+const labels = { verify: '只核对内容', trashLocal: '移入废纸篓', merge: '合并', move: '云端移动', moveLocal: '本地移动', up: '上传', down: '下载', deleteRemote: '删除云端', conflict: '两端冲突', review: '待核对', missing: '单侧移除', skip: '跳过', excluded: '按规则排除' };
 const options = { up: '采用本地', down: '采用云端' };
 const category = row => row.action === 'moveLocal' ? 'move' : row.action;
 
@@ -127,7 +127,7 @@ class Preview extends Modal {
     this.deleteReview.settingEl.style.display = this.deleteBatch && affected ? '' : 'none';
     this.deleteReview.setDesc(`已选 ${affected} 项。${trash ? '本地移入废纸篓 ' + trash + ' 项，' : ''}删除 ${selected} 项，云端移动 ${moves} 项（将移除旧路径）。` +
       (pending ? '开启后才会执行这些操作。' : ''));
-    let label = counts.has('merge') || counts.has('up') || counts.has('down') || counts.has('moveLocal') ? '执行同步' : '确认完成';
+    let label = counts.has('verify') || counts.has('merge') || counts.has('up') || counts.has('down') || counts.has('moveLocal') ? '执行同步' : '确认完成';
     if (pending && trash) label = '跳过移除并同步其他项';
     else if (pending) label = moves ? '跳过云端移除并同步其他项' : '仅同步其他文件（不删除）';
     else if (trash) label = selected || moves ? '同步并移除 ' + affected + ' 项' : '同步并移入废纸篓 ' + trash + ' 项';
@@ -141,7 +141,6 @@ class Preview extends Modal {
     if (this.items.length && !this.filtered.length) this.list.createEl('p', { text: '无匹配文件。请调整分类或搜索词。' });
     for (const row of this.filtered.slice(this.page * size, (this.page + 1) * size)) {
       const choosingVersion = needsVersionChoice(row.action);
-      const canChooseVersion = choosingVersion && (!row.blocked?.up || !row.blocked?.down);
       const blockedOption = row.action === 'deleteRemote' ? row.blocked?.down : '';
       const origin = row.source && !row.reason?.includes(row.source) ? '原位置 ' + row.source : '';
       const description = [origin, row.reason || labels[row.action], blockedOption].filter(Boolean).join(' · ');
@@ -161,12 +160,24 @@ class Preview extends Modal {
       }
       const moving = category(row) === 'move';
       const removal = row.action === 'deleteRemote' || row.action === 'trashLocal';
-      if (moving || canChooseVersion || row.action === 'missing' || removal) setting.addDropdown(d => {
+      if (choosingVersion) {
+        Object.assign(setting.settingEl.style, { flexWrap: 'wrap', overflowWrap: 'anywhere' });
+        setting.controlEl.style.flexWrap = 'wrap';
+        if (row.blocked?.up || row.blocked?.down) {
+          setting.addButton(b => b.setButtonText('调整传输上限').onClick(() => {
+            this.openLimits = true;
+            this.close();
+          }));
+        }
+      }
+      if (moving || choosingVersion || row.action === 'missing' || removal) setting.addDropdown(d => {
         if (moving || removal) d.addOption('', labels[row.action]).addOption('skip', '跳过本次');
+        else if (choosingVersion) d.addOption('', '保留两端').addOption('skip', '跳过本次');
         else d.addOption('', '跳过');
         if (choosingVersion) {
+          if (row.action === 'review' && row.hash && !row.blocked?.down) d.addOption('verify', '只核对内容（下载比对）');
           for (const [k, label] of Object.entries(options)) if (!row.blocked?.[k]) d.addOption(k, label);
-        } else if (!moving) {
+        } else if (!moving && !row.folder) {
           if (!row.entry) d.addOption('up', '恢复到云端');
           else if (!row.blocked?.down) d.addOption('down', '恢复到本地');
         }
@@ -190,14 +201,21 @@ class Preview extends Modal {
   onClose() {
     this.child?.close();
     this.contentEl.empty();
-    this.resolve(this.approved ? { batchApproved: this.batchApproved } : null);
+    this.resolve(this.approved ? { batchApproved: this.batchApproved } : null, this.openLimits);
   }
 }
 
 export function preview(app, rows, target, plugin, stats) {
   return new Promise(resolve => {
     plugin.dialog = new Preview(app, rows, target, stats, plugin.settings.deleteBatchLimit,
-      value => { plugin.dialog = null; resolve(value); });
+      (value, openLimits) => {
+        plugin.dialog = null;
+        resolve(value);
+        if (openLimits) {
+          app.setting.open();
+          app.setting.openTabById(plugin.manifest.id);
+        }
+      });
     plugin.dialog.open();
   });
 }

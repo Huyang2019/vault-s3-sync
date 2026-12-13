@@ -1,5 +1,5 @@
 import { FileSystemAdapter, normalizePath, Platform, TFile, TFolder } from 'obsidian';
-import { BACKUPS } from './sync.js';
+import { BACKUPS, pathIssue } from './sync.js';
 import { sha256 } from './s3.js';
 import { digestBytes } from './digests.js';
 import { Crc64 } from './crc64.js';
@@ -10,6 +10,7 @@ const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 export class LocalVault {
   constructor(vault) {
     this.vault = vault;
+    this.mobile = Platform.isMobile;
     this.configDir = vault.configDir;
     this.normal = normalizePath;
     if (Platform.isDesktopApp && vault.adapter instanceof FileSystemAdapter) {
@@ -98,6 +99,32 @@ export class LocalVault {
     this.writing.add(path);
     try { return await task(); }
     finally { this.writing.delete(path); }
+  }
+  emptyFolders() {
+    if (!this.mobile) return [];
+    return this.vault.getAllFolders().filter(folder => folder.children.length === 0).map(folder => folder.path);
+  }
+  async trashEmptyFolders(paths, excluded, active) {
+    if (!this.mobile) return 0;
+    const dirs = new Set();
+    for (const path of paths) {
+      for (let dir = path; dir; dir = dir.substring(0, dir.lastIndexOf('/'))) dirs.add(dir);
+    }
+    let count = 0;
+    for (const dir of [...dirs].sort((a, b) => b.length - a.length)) {
+      active();
+      if (pathIssue(dir, this.configDir) || excluded(dir + '/') || this.normal(dir) !== dir) continue;
+      const folder = this.vault.getAbstractFileByPath(dir);
+      if (!(folder instanceof TFolder) || folder.path !== dir || folder.children.length) continue;
+      // The Obsidian index can omit hidden or unsupported files. Check storage too.
+      const listing = await this.vault.adapter.list(dir);
+      if (listing.files.length || listing.folders.length || folder.children.length ||
+          folder.path !== dir || this.vault.getAbstractFileByPath(dir) !== folder) continue;
+      active();
+      await this.withWrite(dir, () => this.vault.trash(folder, false));
+      count++;
+    }
+    return count;
   }
   async trash(path, size, stamp, hash, active) {
     const file = this.file(path, size);

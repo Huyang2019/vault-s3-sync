@@ -55,7 +55,7 @@ for (const kind of ['Text', 'TextArea', 'Dropdown', 'Toggle', 'Button', 'ExtraBu
     const field = {
       inputEl: {}, extraSettingsEl: { setAttribute() {} },
       setPlaceholder() { return this; }, setCta() { return this; }, setIcon() { return this; },
-      setTooltip() { return this; }, addOption() { return this; },
+      setTooltip() { return this; }, options: [], addOption(value, label) { this.options.push(value); return this; },
       setButtonText(text) { this.text = text; return this; },
       setValue(value) { this.value = value; return this; },
       setDisabled(value) { this.disabled = value; return this; },
@@ -316,4 +316,23 @@ test('执行同步位于文件列表和筛选前，本地移除可逐项跳过�
   assert.equal(rows[0].choice, 'up');
   plugin.dialog.close();
   assert.equal(await result, null);
+});
+
+test('手机待核对始终有选项，双向超限可打开设置，空目录不能误上传', async () => {
+  const plugin = { settings: { deleteBatchLimit: 10 }, manifest: { id: 'test' } };
+  const events = [];
+  const app = { setting: { open: () => events.push('open'), openTabById: id => events.push(id) } };
+  const rows = [
+    { action: 'review', path: 'large', blocked: { up: '上限', down: '上限' } },
+    { action: 'review', path: 'small', hash: 'hash' },
+    { action: 'trashLocal', path: 'empty', folder: true }
+  ];
+  const result = preview(app, rows, '', plugin, { hits: 0, reads: 0 });
+  const [large, small, empty] = plugin.dialog.list.children;
+  assert.deepEqual(large.fields.at(-1).options, ['', 'skip']);
+  assert.deepEqual(small.fields[0].options, ['', 'skip', 'verify', 'up', 'down']);
+  assert.deepEqual(empty.fields[0].options, ['', 'skip']);
+  large.fields[0].click();
+  assert.equal(await result, null);
+  assert.deepEqual(events, ['open', 'test']);
 });

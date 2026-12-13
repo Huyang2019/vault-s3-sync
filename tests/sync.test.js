@@ -809,3 +809,19 @@ test('比较可暂停和结束，未确认删除及跳过项不计入传输总�
   assert.deepEqual([n.pendingDelete, n.excluded, n.up], [1, 1, 1]);
   assert.deepEqual([transfer.info.done, transfer.info.total, transfer.info.bytes, transfer.info.totalBytes], [1, 1, 9, 9]);
 });
+
+test('只核对内容时一致才记入同步基线，不同也不覆盖任何副本', async () => {
+  for (const text of ['abc', 'xyz']) {
+    const local = device({ a: 'abc' }), remote = service(), base = new Map();
+    remote.data.set('a', { etag: '"opaque"', bytes: bytes(text) });
+    const rows = await planSync(local, remote, base);
+    assert.equal(rows[0].action, 'review');
+    rows[0].choice = 'verify';
+    const n = await apply(rows, local, remote, base);
+    assert.equal(n.verify, 1);
+    assert.equal(n.conflict, Number(text !== 'abc'));
+    assert.equal(base.has('a'), text === 'abc');
+    assert.deepEqual(local.content.get('a'), bytes('abc'));
+    assert.deepEqual(remote.data.get('a').bytes, bytes(text));
+  }
+});
