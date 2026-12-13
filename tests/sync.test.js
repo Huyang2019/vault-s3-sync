@@ -568,7 +568,7 @@ test('下载可处理超过上传上限的本地旧文件，超限的云端备�
     ['deleted-local', { hash: 'previous', etag: '"unchanged"' }]
   ]);
   const rows = await planSync(local, cloud, base, undefined, undefined, { uploadLimitMiB: 1, downloadLimitMiB: 2 });
-  assert.deepEqual(rows.map(row => row.action), ['down', 'conflict', 'deleteRemote']);
+  assert.deepEqual(rows.map(row => row.action), ['down', 'conflict', 'skip']);
   assert.match(rows[1].blocked.up, /备份云端文件/);
   assert.match(rows[2].blocked.down, /下载上限/);
   rows[1].choice = 'up';
@@ -824,4 +824,21 @@ test('只核对内容时一致才记入同步基线，不同也不覆盖任何�
     assert.deepEqual(local.content.get('a'), bytes('abc'));
     assert.deepEqual(remote.data.get('a').bytes, bytes(text));
   }
+});
+
+test('5 MiB 下载上限优先于旧删除记录，手动确认和自动删除均跳过超限视频', async () => {
+  const local = device(), cloud = service();
+  const files = new Map([['IMG_7283.mov', 47.05], ['IMG_7323.mov', 70.31]]);
+  const base = new Map([...files.keys()].map(path => [path, { hash: 'old', etag: 'same', pendingDelete: true }]));
+  cloud.list = async () => new Map([...files].map(([path, size]) => [path, { size: Math.round(size * MIB), etag: 'same' }]));
+  cloud.get = cloud.remove = cloud.copy = () => assert.fail('超限视频不得下载、删除或移动云端版本');
+  for (const manual of [true, false]) {
+    const settings = { manual, downloadLimitMiB: 5, deleteMode: 'scheduled', batchApproved: true };
+    const rows = await planSync(local, cloud, base, undefined, undefined, settings);
+    assert.deepEqual(rows.map(row => row.action), ['skip', 'skip']);
+    for (const row of rows) assert.match(row.reason, /超过 5 MiB 下载上限/);
+    const n = await applyPlan(rows, local, cloud, base, () => assert.fail('保留原同步记录'), undefined, settings);
+    assert.deepEqual([n.skip, n.pendingDelete, n.deleteRemote], [2, 0, 0]);
+  }
+  assert.equal(base.size, 2);
 });

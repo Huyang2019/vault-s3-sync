@@ -199,7 +199,7 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
   const paths = [...new Set([...files.keys(), ...cloud.keys(), ...baseline.keys()])].sort();
   const collision = collisionIndex(paths.filter(p => files.has(p) || cloud.has(p)), local.folders());
   const rows = [];
-  const moveSizes = new Set([...cloud].filter(([p, e]) => !files.has(p) && baseline.get(p)?.etag === e.etag && !excluded(p) && !pathIssue(p, local.configDir)).map(([, e]) => e.size));
+  const moveSizes = new Set([...cloud].filter(([p, e]) => e.size <= downloadLimit && !files.has(p) && baseline.get(p)?.etag === e.etag && !excluded(p) && !pathIssue(p, local.configDir)).map(([, e]) => e.size));
   for (const [done, path] of paths.entries()) {
     active();
     if (progress) await progress.step({ stage: 'scan', done, total: paths.length, path, hits: cache.hits, reads: cache.reads });
@@ -224,6 +224,12 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
     if (row.localSize > uploadLimit) blocked.up = `本地约 ${displayMiB(row.localSize)}，超过 ${uploadLimitMiB} MiB 上传上限`;
     if (entry?.size > downloadLimit) blocked.down = `云端约 ${displayMiB(entry.size)}，超过 ${downloadLimitMiB} MiB 下载上限`;
     if (blocked.up || blocked.down) row.blocked = blocked;
+    // An absent local copy outside the download limit is not a deletion request.
+    if (!file && blocked.down) {
+      row.action = 'skip';
+      row.reason = blocked.down;
+      continue;
+    }
     if (blocked.up && (!entry || (base?.etag === entry.etag && row.localSize !== entry.size))) {
       row.action = 'skip';
       row.reason = blocked.up;
@@ -368,6 +374,7 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
   let checked = false;
   const state = { stage: 'sync', done: 0, total: 0, bytes: 0, totalBytes: 0 };
   function actionFor(row) {
+    if (row.action === 'deleteRemote' && row.blocked?.down) return 'skip';
     if (row.holdDelete && !manual) return 'pendingDelete';
     const action = row.choice || row.action;
     if (action === 'trashLocal' && (manual ? batch && !batchApproved : batch || baseline.get(row.path)?.pendingTrash)) {
@@ -482,7 +489,7 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
         } else if (action === 'move') {
           const validateLocal = async () => {
             await local.assertMissing(row.source);
-            if (row.stamp ? await local.stamp(path, localSize) !== row.stamp :
+            if (row.stamp && !local.mobile ? await local.stamp(path, localSize) !== row.stamp :
               await sha256(await local.read(path, localSize)) !== hash) throw Error('本地文件已变更，请重新预览。');
             active();
           };

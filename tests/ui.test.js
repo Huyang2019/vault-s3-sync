@@ -69,7 +69,7 @@ for (const kind of ['Text', 'TextArea', 'Dropdown', 'Toggle', 'Button', 'ExtraBu
 }
 const { code } = await transform(await readFile(new URL('../src/ui.js', import.meta.url)), { format: 'cjs' });
 const module = {};
-const deps = { './merge.js': merge, obsidian: { Modal, PluginSettingTab, Setting }, './sync.js': sync };
+const deps = { './merge.js': merge, obsidian: { Modal, PluginSettingTab, Setting, Notice: class {} }, './sync.js': sync };
 runInNewContext(code, { module, structuredClone, require: id => deps[id] });
 const { preview, SyncSettings } = module.exports;
 
@@ -208,16 +208,31 @@ test('移动筛选合并两个方向，搜索新旧路径，云端移动参与�
 });
 
 test('开库、前台和编辑后同步默认关闭，设置后按布尔值和秒数保存', async () => {
-  const plugin = { settings: {}, secrets: () => ({}), async configure(settings) { this.saved = settings; } };
+  const plugin = {
+    settings: { endpoint: 'old', pathStyle: true, minutes: 0, deleteMode: 'manual' },
+    secrets: () => ({}),
+    saveOption(key, value) { this.settings[key] = value; },
+    async configure(settings) { this.saved = settings; }
+  };
   const tab = new SyncSettings({}, plugin);
   tab.display();
   const controls = tab.containerEl.children;
   const field = name => controls.find(c => c.name === name).fields[0];
   const open = field('打开笔记库时同步'), focus = field('切回前台时同步'), idle = field('停止编辑后同步');
   assert.deepEqual([open.value, focus.value, idle.value], [false, false, '0']);
+  field('Endpoint').change('unfinished');
+  field('路径式访问').change(false);
+  field('定时同步').change('15');
+  field('云端删除策略').change('scheduled');
   open.change(true);
   focus.change(true);
   idle.change('30');
+  assert.deepEqual(plugin.settings, {
+    endpoint: 'old', pathStyle: false, minutes: 15, deleteMode: 'scheduled', autoOpen: true, autoFocus: true, idleSeconds: 30
+  });
+  plugin.saveOption = () => { throw Error('busy'); };
+  idle.change('60');
+  assert.equal(idle.value, '30');
   await controls.flatMap(c => c.fields || []).find(f => f.text === '保存设置').click();
   assert.deepEqual([plugin.saved.autoOpen, plugin.saved.autoFocus, plugin.saved.idleSeconds], [true, true, 30]);
 });

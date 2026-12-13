@@ -42,7 +42,8 @@ export class LocalVault {
     if (await this.vault.adapter.exists(path) || this.vault.getAbstractFileByPath(path)) throw changed();
   }
   invalidate(file) {
-    this.revisions.delete(file);
+    // A real edit must invalidate even if the adapter rounds both timestamps.
+    if (!this.fs) this.revisions.set(file, null);
   }
   renamed(file, oldPath) {
     this.invalidate(file);
@@ -53,17 +54,25 @@ export class LocalVault {
       this.renames.set(oldPath, file);
     }
   }
-  async stamp(path, size) {
+  async stamp(path, size, cachedStamp) {
     const file = this.file(path);
     if (this.fs) {
       const stat = await this.fs.promises.stat(this.vault.adapter.getFullPath(path), { bigint: true });
       if (stat.size !== BigInt(size) || !stat.isFile()) throw changed();
       return [stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs, stat.size].join('/');
     }
-    // Mobile adapters expose coarser timestamps. Trust a file instance only within this session.
+    const { mtime, ctime } = file.stat;
     if (file.stat.size !== size) throw changed();
-    if (!this.revisions.has(file)) this.revisions.set(file, crypto.randomUUID());
-    return [this.revisions.get(file), file.stat.mtime, file.stat.ctime, size].join('/');
+    const metadata = '/' + mtime + '/' + ctime + '/' + size;
+    // Adopt the previous mobile UUID only on first sight of an unchanged file.
+    // Desktop stamps have five numeric components and must never match here.
+    if (!this.revisions.has(file) && Number.isFinite(mtime) && mtime > 0 && Number.isFinite(ctime) &&
+        typeof cachedStamp === 'string' && cachedStamp.endsWith(metadata)) {
+      const id = cachedStamp.slice(0, -metadata.length);
+      if (/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) this.revisions.set(file, id);
+    }
+    if (!this.revisions.get(file)) this.revisions.set(file, crypto.randomUUID());
+    return this.revisions.get(file) + metadata;
   }
   async digests(path, size, { crc64 = false } = {}) {
     if (!this.fs) return digestBytes(await this.read(path, size), size, { crc64 });

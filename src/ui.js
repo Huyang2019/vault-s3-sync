@@ -227,6 +227,20 @@ export class SyncSettings extends PluginSettingTab {
     el.empty();
     const draft = { ...plugin.settings };
     const secrets = plugin.secrets();
+    const autoSave = (control, key, initial, parse = value => value) => {
+      let saved = initial;
+      control.setValue(initial).onChange(value => {
+        const next = parse(value);
+        try {
+          plugin.saveOption(key, next);
+          draft[key] = next;
+          saved = value;
+        } catch (error) {
+          control.setValue(saved);
+          new Notice('未能自动保存 · ' + error.message);
+        }
+      });
+    };
     new Setting(el).setName('手动同步').setDesc('保存当前设置，预览同步目标和文件变更。')
       .addButton(b => b.setCta().setButtonText('保存并预览').onClick(() => save(b, true)));
     const previewFeedback = el.createDiv({ attr: { 'aria-live': 'polite' } });
@@ -259,7 +273,7 @@ export class SyncSettings extends PluginSettingTab {
     text('bucket', 'Bucket', '填写已创建的存储桶名称。', 'my-notes');
     text('prefix', '远端目录', '同一库的所有设备填写相同目录。使用整个存储桶时填 /。', 'obsidian/生活');
     new Setting(el).setName('路径式访问').setDesc('开启时使用 endpoint/bucket，关闭时使用 bucket.endpoint。')
-      .addToggle(t => t.setValue(draft.pathStyle).onChange(v => { draft.pathStyle = v; }));
+      .addToggle(t => autoSave(t, 'pathStyle', draft.pathStyle));
     text('accessKeyId', 'Access Key ID', '使用具备此目录列出、读取和写入权限的密钥。', 'Access Key ID', true);
     text('secretAccessKey', 'Secret Access Key', '凭据保存在本机 Obsidian 密钥存储中。', 'Secret Access Key', true);
     text('sessionToken', 'Session Token', '使用临时凭据时填写。', '可选', true);
@@ -285,23 +299,25 @@ export class SyncSettings extends PluginSettingTab {
     rules('excludedFolders', '排除目录', '每行填写一个相对笔记库根目录的路径，包含其子目录。规则仅在本设备生效。', '视频/\n素材/原片/');
     rules('excludedExtensions', '排除文件类型', '按扩展名排除上传和下载，使用换行或逗号分隔，带点或不带点均可。', '.mp4\n.zip');
     new Setting(el).setName('打开笔记库时同步').setDesc('自动同步仅在此目标首次手动同步成功后生效。')
-      .addToggle(t => t.setValue(Boolean(draft.autoOpen)).onChange(value => { draft.autoOpen = value; }));
+      .addToggle(t => autoSave(t, 'autoOpen', Boolean(draft.autoOpen)));
     new Setting(el).setName('切回前台时同步').setDesc('返回 Obsidian 时自动同步。')
-      .addToggle(t => t.setValue(Boolean(draft.autoFocus)).onChange(value => { draft.autoFocus = value; }));
+      .addToggle(t => autoSave(t, 'autoFocus', Boolean(draft.autoFocus)));
     new Setting(el).setName('停止编辑后同步').setDesc('文件变更后开始计时。继续编辑会重新计时。')
       .addDropdown(d => {
         d.addOption('0', '关闭');
         for (const seconds of [10, 30, 60, 120]) d.addOption(String(seconds), seconds + ' 秒后');
-        d.setValue(String(draft.idleSeconds || 0)).onChange(value => { draft.idleSeconds = Number(value); });
+        autoSave(d, 'idleSeconds', String(draft.idleSeconds || 0), Number);
       });
     new Setting(el).setName('定时同步').setDesc('库打开期间运行。此目标首次手动同步完成后生效。')
       .addDropdown(d => {
         for (const [v, label] of [['0', '关闭'], ['5', '每 5 分钟'], ['15', '每 15 分钟'], ['30', '每 30 分钟'], ['60', '每小时']]) d.addOption(v, label);
-        d.setValue(String(draft.minutes)).onChange(v => { draft.minutes = Number(v); });
+        autoSave(d, 'minutes', String(draft.minutes), Number);
       });
     new Setting(el).setName('云端删除策略').setDesc('所有自动同步均遵循此策略。手动同步会先显示预览。')
-      .addDropdown(d => d.addOption('manual', '仅手动确认').addOption('scheduled', '允许自动删除')
-        .setValue(draft.deleteMode).onChange(v => { draft.deleteMode = v; }));
+      .addDropdown(d => {
+        d.addOption('manual', '仅手动确认').addOption('scheduled', '允许自动删除');
+        autoSave(d, 'deleteMode', draft.deleteMode);
+      });
     positiveInteger('deleteBatchLimit', '批量删除确认阈值', '本地移入废纸篓、云端删除和云端移动总数达到此值时，须在预览中确认，其他文件仍可同步。');
     const feedback = el.createDiv({ attr: { 'aria-live': 'polite' } });
     const save = async (button, withPreview) => {

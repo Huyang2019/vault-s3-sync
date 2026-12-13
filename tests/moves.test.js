@@ -311,3 +311,52 @@ test('手机移动后自下而上清理空目录，保留根目录、隐藏文�
     assert.equal(base.size, 1);
   } finally { obsidian.Platform.isMobile = false; }
 });
+
+test('移动端重载插件后直接复用旧版摘要，重新打开库只读取新增及变化文件', async () => {
+  const paths = Array.from({ length: 2907 }, (_, i) => '笔记/' + i + '.md');
+  const stored = new Map(paths.map(p => [p, { hash, md5, size, stamp: crypto.randomUUID() + '/100/50/' + size }]));
+  let listings = 0;
+  const remote = { list() { listings++; return new Map(paths.map(p => [p, { size, etag }])); } };
+  const reopen = async changes => {
+    const files = new Map(paths.map(path => [path, Object.assign(new TFile(), { path, stat: { size, mtime: 100, ctime: 50 } })]));
+    changes?.(files);
+    const reads = [];
+    const local = new LocalVault({
+      getFiles: () => [...files.values()], getAllFolders: () => [],
+      getAbstractFileByPath: p => files.get(p),
+      readBinary: async file => { reads.push(file.path); return data; }
+    });
+    local.mobile = true;
+    const cache = new digests.DigestCache(structuredClone(stored));
+    await sync.planSync(local, remote, new Map(), undefined, cache);
+    return { reads, cache };
+  };
+  const warm = await reopen();
+  assert.equal(warm.cache.hits, 2907);
+  assert.equal(warm.cache.changes.size, 0);
+  assert.deepEqual(warm.reads, []);
+  const edited = await reopen(files => {
+    files.get(paths[0]).stat.mtime++;
+    files.get(paths[1]).stat.ctime++;
+    files.set('新增.md', Object.assign(new TFile(), { path: '新增.md', stat: { size, mtime: 100, ctime: 50 } }));
+  });
+  assert.deepEqual(edited.reads.sort(), [paths[0], paths[1], '新增.md'].sort());
+  assert.equal(edited.cache.hits, 2905);
+  assert.equal(listings, 2);
+});
+
+test('手机同时间同大小的编辑仍会使缓存失效，无效时间戳和桌面标识不能跨会话复用', async () => {
+  const { local, file } = await fixture();
+  const cache = new digests.DigestCache();
+  await cache.get(local, source, size);
+  local.invalidate(file);
+  local.vault.readBinary = async () => new ArrayBuffer(size);
+  assert.notEqual((await cache.get(local, source, size)).hash, hash);
+  assert.equal(cache.reads, 2);
+  for (const [mtime, stamp] of [[0, crypto.randomUUID() + '/0/1/' + size], [1, '1/2/1/1/' + size]]) {
+    file.stat.mtime = mtime;
+    const cold = new digests.DigestCache(new Map([[source, { hash, md5, size, stamp }]]));
+    await cold.get(new LocalVault(local.vault), source, size);
+    assert.equal(cold.reads, 1);
+  }
+});

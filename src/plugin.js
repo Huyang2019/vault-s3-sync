@@ -36,7 +36,7 @@ export default class VaultS3Sync extends Plugin {
       if (included(file.path) || included(oldPath)) this.scheduler.changed();
     };
     this.excluded = compileExclusions(this.settings);
-    for (const event of ['modify', 'create', 'delete']) {
+    for (const event of ['modify', 'delete']) {
       this.registerEvent(this.app.vault.on(event, file => changed(file)));
     }
     this.registerEvent(this.app.vault.on('rename', changed));
@@ -68,6 +68,8 @@ export default class VaultS3Sync extends Plugin {
     this.addSettingTab(new SyncSettings(this.app, this));
     this.app.workspace.onLayoutReady(() => {
       if (this.stopped) return;
+      // During vault indexing Obsidian also emits create for pre-existing files.
+      this.registerEvent(this.app.vault.on('create', file => changed(file)));
       this.scheduler.configure(this.settings);
       this.scheduler.opened();
     });
@@ -86,6 +88,14 @@ export default class VaultS3Sync extends Plugin {
   client(settings = this.settings, credentials = this.secrets()) {
     if (!settings.bucket || !credentials.accessKeyId || !credentials.secretAccessKey) throw Error('请在「云笺 S3 同步」设置中填写 Bucket 和密钥。');
     return new S3(settings, credentials, requestUrl);
+  }
+  saveOption(key, value) {
+    if (this.stopped) throw Error('插件已停用。');
+    if (this.busy) throw Error('云笺正在同步或保存设置，请稍后重试。');
+    const next = { ...this.settings, [key]: value };
+    this.app.saveLocalStorage(NS + 'settings', next);
+    this.settings = next;
+    if (['autoOpen', 'autoFocus', 'idleSeconds', 'minutes'].includes(key)) this.scheduler.configure(next);
   }
   async configure(draft, secrets) {
     if (this.busy) throw Error('请先完成或取消当前同步预览。');

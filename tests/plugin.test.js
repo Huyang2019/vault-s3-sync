@@ -115,3 +115,38 @@ test('下载新建、覆盖及本地移动不触发回传，忽略排除项，�
   assert.equal(local.renames.get('b.bin'), file);
   assert.deepEqual([...timers.values()], [10000]);
 });
+
+test('开库索引已有文件不清空移动端缓存，就绪后新建同路径文件会重新核对', async () => {
+  const { plugin, app, file, events, emit } = await harness({});
+  Object.assign(file, { path: '笔记.md', stat: { size: 2, mtime: 10, ctime: 5 } });
+  const old = crypto.randomUUID() + '/10/5/2';
+  events.get('create')?.(file);
+  app.ready();
+  assert.equal(await plugin.local.stamp(file.path, 2, old), old);
+  emit('create', file);
+  assert.notEqual(await plugin.local.stamp(file.path, 2, old), old);
+  plugin.unload();
+  assert.equal(events.size, 0);
+});
+
+test('开关和下拉框独立持久化，未配置存储桶也可保存，定时器立即生效', async () => {
+  const { plugin, app, timers } = await harness({ bucket: '' });
+  app.ready();
+  plugin.saveOption('autoFocus', true);
+  plugin.saveOption('idleSeconds', 30);
+  plugin.saveOption('pathStyle', false);
+  plugin.saveOption('deleteMode', 'scheduled');
+  const saved = app.loadLocalStorage('vault-s3-sync-settings');
+  assert.deepEqual([saved.autoFocus, saved.idleSeconds, saved.pathStyle, saved.deleteMode], [true, 30, false, 'scheduled']);
+  assert.equal(plugin.scheduler.settings.idleSeconds, 30);
+  plugin.scheduler.timers.setInterval = (fn, delay) => { timers.set(fn, delay); return fn; };
+  plugin.scheduler.timers.clearInterval = fn => timers.delete(fn);
+  plugin.saveOption('minutes', 15);
+  assert.deepEqual([...timers.values()], [900000]);
+  plugin.saveOption('minutes', 0);
+  assert.equal(timers.size, 0);
+  app.saveLocalStorage = () => { throw Error('存储失败'); };
+  assert.throws(() => plugin.saveOption('autoFocus', false), /存储失败/);
+  assert.equal(plugin.settings.autoFocus, true);
+  plugin.unload();
+});

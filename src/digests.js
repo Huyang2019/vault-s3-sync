@@ -23,7 +23,7 @@ export class DigestCache {
   async get(local, path, size, { cachedOnly = false, crc64 = false } = {}) {
     const old = this.entries.get(path);
     if (cachedOnly && old?.size !== size) return null;
-    const stamp = await local.stamp?.(path, size);
+    const stamp = await local.stamp?.(path, size, old?.stamp);
     if (stamp && old?.stamp === stamp && old.size === size &&
         /^[a-f0-9]{64}$/.test(old.hash) && /^[a-f0-9]{32}$/.test(old.md5) &&
         (!crc64 || (typeof old.crc64 === 'string' && parseCrc64(old.crc64) === old.crc64))) {
