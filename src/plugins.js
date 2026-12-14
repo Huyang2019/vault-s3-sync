@@ -30,13 +30,23 @@ function manifest(id, text) {
   return data;
 }
 
-// The picker reads only manifests locally and object names remotely.
-export async function pluginCatalog(local, remote, selected) {
+// v1 packages place the manifest last. A missing or unreadable name must
+// never hide a cloud package. Full validation still happens during preview.
+async function cloudInfo(remote, id, entry) {
+  const text = new TextDecoder().decode(await remote.pluginTail(objectKey(id), entry));
+  const start = text.lastIndexOf('"manifest.json":');
+  if (start < 0) return;
+  return manifest(id, JSON.parse('{' + text.slice(start))['manifest.json']);
+}
+
+export async function pluginCatalog(local, remote, selected, downloadLimitMiB) {
   const { adapter } = local.vault;
   const dir = root(local);
   const items = new Map(selected.filter(validId).map(id => [id, { id }]));
-  if (await adapter.exists(dir)) {
-    for (const folder of (await adapter.list(dir)).folders) {
+  const warnings = [];
+  try {
+    const folders = await adapter.exists(dir) ? (await adapter.list(dir)).folders : [];
+    for (const folder of folders) {
       const id = folder.slice(dir.length + 1);
       if (!validId(id) || folder !== dir + '/' + id) continue;
       try {
@@ -44,16 +54,32 @@ export async function pluginCatalog(local, remote, selected) {
         items.set(id, { id, name: data.name, version: data.version, desktop: data.isDesktopOnly === true });
       } catch { /* Ignore incomplete installations; keep previously selected IDs removable. */ }
     }
-  }
-  let warning = '';
+  } catch (error) { warnings.push('本机列表暂不可用 · ' + error.message); }
+  let cloudCount = 0;
   try {
     const entries = await remote.list(null, PLUGIN_PREFIX);
-    for (const key of entries.keys()) {
+    const pending = [];
+    for (const [key, entry] of entries) {
       const id = key.slice(PLUGIN_PREFIX.length, -5);
-      if (validId(id) && key === objectKey(id)) items.set(id, { id, ...items.get(id), cloud: true });
+      if (!validId(id) || key !== objectKey(id)) continue;
+      const item = { id, ...items.get(id), cloud: true };
+      items.set(id, item);
+      cloudCount++;
+      if (!item.version && entry.size > 0 && entry.size <= downloadLimitMiB * MIB) pending.push({ item, entry });
     }
-  } catch (error) { warning = '云端列表暂不可用 · ' + error.message; }
-  return { items: [...items.values()].sort((a, b) => (a.name || a.id).localeCompare(b.name || b.id)), warning };
+    for (let i = 0; i < pending.length; i += 4) {
+      await Promise.all(pending.slice(i, i + 4).map(async ({ item, entry }) => {
+        try {
+          const info = await cloudInfo(remote, item.id, entry);
+          if (info) Object.assign(item, { name: info.name, cloudVersion: info.version, desktop: info.isDesktopOnly === true });
+        } catch { /* Still show the ID if range requests or metadata are unavailable. */ }
+      }));
+    }
+    if (!cloudCount) warnings.push('未找到云端插件，请核对两台设备的 Bucket 和远端目录是否一致。');
+  } catch (error) { warnings.push('云端列表暂不可用 · ' + error.message); }
+  const missing = item => item.cloud && !item.version ? 1 : 0;
+  return { items: [...items.values()].sort((a, b) => missing(b) - missing(a) || (a.name || a.id).localeCompare(b.name || b.id)),
+    warning: warnings.join(' · '), cloudCount, prefix: remote.prefix || '/' };
 }
 
 async function pack(id, files) {

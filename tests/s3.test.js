@@ -279,3 +279,17 @@ test('插件列表只查询目标下的插件目录，并拒绝清单中混入�
   path = 'note.md';
   await assert.rejects(client.list(null, prefix), /远端目录以外/);
 });
+
+test('插件选择只取末尾 8 KiB 并校验版本和范围，完整包请求仍校验全长', async () => {
+  const item = { size: 49446, etag: tag };
+  const client = new S3({...settings, prefix:'/'}, credentials, async ({headers}) => {
+    assert.equal(headers['if-match'], tag);
+    assert.equal(headers.range, 'bytes=41254-49445');
+    return {status:206, headers:{etag:tag,'Content-Range':'bytes 41254-49445/49446'}, arrayBuffer:new ArrayBuffer(8192)};
+  });
+  const key = '.vault-s3-sync/plugins-v1/minimal-bills.json';
+  assert.equal((await client.pluginTail(key, item)).byteLength, 8192);
+  client.request = async () => ({ status:206, headers:{etag:tag,'content-range':'bytes 0-8191/49446'}, arrayBuffer:new ArrayBuffer(8192) });
+  await assert.rejects(client.pluginTail(key, item), /变化/);
+  await assert.rejects(client.get(key, item), /206/);
+});

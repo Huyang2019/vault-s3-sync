@@ -46,10 +46,19 @@ class Preview extends Modal {
       for (const row of this.stats.plugins) {
         const item = new Setting(this.contentEl).setName(row.name ? row.name + ' · ' + row.id : row.id).setDesc(row.reason);
         item.settingEl.style.flexWrap = 'wrap';
-        if (row.up || row.down) item.addDropdown(d => {
+        if (row.down && !row.localHash) {
+          item.addButton(b => {
+            const label = () => b.setButtonText(row.choice === 'down' ? '已选安装 · 取消' : '安装到本机');
+            label().onClick(() => {
+              row.choice = row.choice === 'down' ? 'skip' : 'down';
+              label();
+              this.updateDeleteReview();
+            });
+          });
+        } else if (row.up || row.down) item.addDropdown(d => {
           d.addOption('skip', '跳过本次');
           if (row.up) d.addOption('up', row.entry ? '用本机版覆盖云端' : '上传到云端');
-          if (row.down) d.addOption('down', row.localHash ? '用云端版更新本机' : '安装到本机');
+          if (row.down) d.addOption('down', '用云端版更新本机');
           d.setValue(row.choice).onChange(value => { row.choice = value; this.updateDeleteReview(); });
         });
       }
@@ -155,6 +164,7 @@ class Preview extends Modal {
     else if (moves) label = `同步并移除 ${affected} 个云端旧路径`;
     else if (selected) label = `同步并删除云端 ${selected} 项`;
     if (plugins.some(p => p.choice !== 'skip') && label === '确认完成') label = '执行同步';
+    if (this.stats.pluginsOnly && plugins.some(p => p.choice === 'down' && !p.localHash)) label = '确认安装并同步';
     this.execute.setButtonText(label);
   }
   showPage() {
@@ -266,7 +276,8 @@ export class PluginPicker extends Modal {
       .addButton(b => { this.preview = b.setCta().setButtonText('只预览所选插件').onClick(() => submit(true)); });
     actions.controlEl.style.flexWrap = 'wrap';
     const refresh = () => {
-      master.setDesc((enabled ? '已开启' : '已关闭') + ' · 本机已选 ' + ids.size + ' 个');
+      master.setDesc((enabled ? '已开启' : '已关闭') + ' · 本机已选 ' + ids.size + ' 个' +
+        ' · 云端 ' + this.catalog.cloudCount + ' 个 · 远端目录 ' + this.catalog.prefix);
       this.preview.setDisabled(!enabled || !ids.size);
     };
     const submit = preview => {
@@ -282,7 +293,7 @@ export class PluginPicker extends Modal {
     refresh();
     const { items, warning } = this.catalog;
     if (warning) root.createEl('p', { text: warning });
-    if (!items.length) return root.createEl('p', { text: '暂未找到其他第三方插件。' });
+    if (!items.length) return;
     const search = new Setting(root).setName('查找插件');
     const results = root.createDiv();
     const show = value => {
@@ -291,7 +302,8 @@ export class PluginPicker extends Modal {
       const matches = items.filter(item => fold(item.id + ' ' + (item.name || '')).includes(query));
       if (!matches.length) results.createEl('p', { text: '没有匹配的插件。' });
       pagedList(results, matches, (list, item) => {
-        const status = [item.name && item.id, item.version && '本机 ' + item.version, item.cloud && '云端已有',
+        const status = [item.cloud && !item.version && '本机未安装', item.name && item.id, item.version && '本机 ' + item.version,
+          item.cloud && (item.cloudVersion ? '云端 ' + item.cloudVersion : '云端已有'),
           item.desktop && '仅桌面端'].filter(Boolean).join(' · ') || '未找到，可取消选择';
         new Setting(list).setName(item.name || item.id).setDesc(status).addToggle(t => {
           t.setValue(ids.has(item.id)).onChange(checked => {

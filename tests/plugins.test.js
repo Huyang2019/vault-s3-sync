@@ -185,3 +185,42 @@ test('覆盖云端前备份原包，若备份失败或云端已变化则拒绝�
   await assert.rejects(s.apply(d, update), /云端已变化/);
   assert.deepEqual(JSON.parse(new TextDecoder().decode(s.objects.get(key))), program('4'));
 });
+
+test('手机可从旧版包尾读取未安装插件的名称，目录读取失败不影响云端发现', async () => {
+  const d = device(), s = service();
+  d.local.mobile = true;
+  d.set(program('1'), 'another');
+  d.adapter.list = () => { throw Error('不能列出本机目录'); };
+  const files = program('1.0.2', false);
+  files['main.js'] = '中文'.repeat(5000);
+  s.publish(files);
+  s.remote.pluginTail = async k => s.objects.get(k).slice(-8192);
+  const catalog = await pluginCatalog(d.local, s.remote, [], 3);
+  assert.equal(catalog.cloudCount, 1);
+  assert.equal(catalog.prefix, '/');
+  assert.match(catalog.warning, /本机列表/);
+  assert.deepEqual(catalog.items[0], { id, cloud: true, name: '示例', cloudVersion: '1.0.2', desktop: false });
+  assert.deepEqual(d.reads, []);
+  assert.equal(d.files.size, 3);
+  assert.deepEqual(s.calls, ['put']);
+});
+
+test('云端未安装排在本机插件前，超限、读取失败或 ID 不匹配时仍可按原 ID 查找', async () => {
+  const d = device(), s = service();
+  d.set(program('1'));
+  s.publish(program('1'));
+  for (const name of ['unreadable','mismatch','large']) {
+    s.entries.set(PLUGIN_PREFIX + name + '.json', { size: name === 'large' ? 6 * MIB : 200, etag: 'a' });
+  }
+  const reads = [];
+  s.remote.pluginTail = async path => {
+    reads.push(path);
+    if (path.includes('unreadable')) throw Error('Range not supported');
+    return s.objects.get(key);
+  };
+  const result = await pluginCatalog(d.local, s.remote, [], 3);
+  assert.deepEqual(result.items.map(item => item.id), ['large','mismatch','unreadable',id]);
+  assert.ok(result.items.slice(0,3).every(item => !item.name && item.cloud));
+  assert.equal(reads.length, 2);
+  assert.ok(!reads.some(path => path.includes('large')));
+});

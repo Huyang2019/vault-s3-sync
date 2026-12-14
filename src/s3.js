@@ -145,6 +145,22 @@ export class S3 {
     return bytes;
   }
 
+  // The v1 package ends with manifest.json. Read only its tail for the picker.
+  async pluginTail(path, item) {
+    const start = Math.max(0, item.size - 8192);
+    if (!start) return this.get(path, item);
+    const res = await this.send('GET', path, { headers: {
+      'if-match': item.etag, range: 'bytes=' + start + '-' + (item.size - 1)
+    } });
+    expected(res, [200, 206]);
+    const offset = res.status === 206 ? start : 0;
+    if (header(res, 'etag') !== item.etag || res.arrayBuffer.byteLength !== item.size - offset ||
+        (offset && header(res, 'content-range') !== `bytes ${start}-${item.size - 1}/${item.size}`)) {
+      throw Error('云端插件信息已变化');
+    }
+    return res.arrayBuffer.slice(start - offset);
+  }
+
   async getOssCrc64(path, item) {
     if (!this.oss) return null;
     const response = await this.send('HEAD', path, { headers: { 'if-match': item.etag } }).catch(() => null);

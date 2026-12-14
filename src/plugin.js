@@ -170,7 +170,7 @@ export default class VaultS3Sync extends Plugin {
     try {
       const remote = this.client();
       const selection = readSelection(this.app, remote.scope);
-      const catalog = await pluginCatalog(this.local, remote, selection.ids);
+      const catalog = await pluginCatalog(this.local, remote, selection.ids, this.settings.downloadLimitMiB);
       if (this.stopped) return;
       this.browserPage = new PluginPicker(this, selection, catalog, value => {
         if (this.busy || this.stopped) throw Error('请等待本轮同步结束。');

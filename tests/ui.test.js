@@ -497,7 +497,7 @@ test('插件选择可搜索并跨筛选保留开关，关闭总开关不丢失�
   const saved = [];
   const items = [{ id: 'one', name: '一号', version: '1' }, { id: 'two', cloud: true }];
   const plugin = { app: {} };
-  const picker = new module.exports.PluginPicker(plugin, { ids: [], enabled: false }, { items }, v => saved.push(v));
+  const picker = new module.exports.PluginPicker(plugin, { ids: [], enabled: false }, { items, prefix: '/', cloudCount: 1 }, v => saved.push(v));
   picker.open();
   const [master, , actions, search, results] = picker.contentEl.children;
   assert.equal(actions.fields[1].disabled, true);
@@ -526,12 +526,29 @@ test('插件预览安装须手动选择，和笔记的上传、删除选项独�
   const result = preview({}, [], 'test', plugin, { pluginsOnly: true, plugins: [row] });
   const dialog = plugin.dialog;
   assert.match(dialog.summary.text, /插件跳过 1/);
-  const control = dialog.contentEl.children.find(c => c.name === 'demo').fields[0];
-  assert.deepEqual(control.options, ['skip', 'down']);
-  control.change('down');
-  assert.equal(dialog.execute.text, '执行同步');
+  findControl(dialog.contentEl, '安装到本机')();
+  assert.equal(dialog.execute.text, '确认安装并同步');
   assert.match(dialog.summary.text, /插件下载 1/);
+  findControl(dialog.contentEl, '已选安装 · 取消')();
+  assert.equal(row.choice, 'skip');
+  findControl(dialog.contentEl, '安装到本机')();
   dialog.execute.click();
   assert.ok(await result);
   assert.equal(row.choice, 'down');
+});
+
+test('手机插件列表能按中文名和 ID 找到未安装的云端版本，并显示同步目录', () => {
+  const catalog = { prefix: '/', cloudCount: 1, items: [
+    { id: 'minimal-bills', name: '极简账单', cloud: true, cloudVersion: '1.0.2' }
+  ] };
+  const picker = new module.exports.PluginPicker({ app: {} }, { enabled: false, ids: [] }, catalog, () => {});
+  picker.open();
+  const [master, , , search, results] = picker.contentEl.children;
+  assert.match(master.desc, /云端 1 个.*远端目录 \//);
+  for (const query of ['极简账单', 'minimal-bills']) {
+    search.fields[0].change(query);
+    const row = results.children[0].children[0];
+    assert.equal(row.name, '极简账单');
+    assert.match(row.desc, /本机未安装.*minimal-bills.*云端 1.0.2/);
+  }
 });
