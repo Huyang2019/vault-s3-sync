@@ -266,3 +266,16 @@ test('云端复制使用源版本条件与目标创建条件，拒绝 HTTP 200 �
   client.request = async () => ({ status: 200, text: '<Error><Code>InternalError</Code></Error>' });
   await assert.rejects(client.copy('a +.jpg', { etag: tag }, '新.jpg'), /复制未获确认/);
 });
+
+test('插件列表只查询目标下的插件目录，并拒绝清单中混入其他对象', async () => {
+  const prefix = '.vault-s3-sync/plugins-v1/';
+  let path = prefix + 'example.json';
+  const client = new S3(settings, credentials, async ({ url }) => {
+    assert.equal(new URL(url).searchParams.get('prefix'), settings.prefix + '/' + prefix);
+    return { status: 200, text: '<ListBucketResult><Contents><Key>' + settings.prefix + '/' + path +
+      '</Key><Size>1</Size><ETag>test</ETag></Contents></ListBucketResult>' };
+  });
+  assert.deepEqual([...(await client.list(null, prefix)).keys()], [path]);
+  path = 'note.md';
+  await assert.rejects(client.list(null, prefix), /远端目录以外/);
+});

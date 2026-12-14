@@ -4,7 +4,8 @@ import { setImmediate as settle } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { destination, sha256 } from '../src/s3.js';
+import { destination, sha256, PLUGIN_PREFIX } from '../src/s3.js';
+import { saveSelection } from '../src/plugins.js';
 import { SyncProgress, SyncCancelled } from '../src/progress.js';
 
 // Run the plugin, scheduler and vault adapter together, without touching disk or S3.
@@ -49,13 +50,16 @@ async function harness(settings, ready = true, mobile = false) {
   };
   const deps = {
     obsidian: { Plugin, normalizePath: path => path, TFile, TFolder: class {}, Platform: { isMobile: mobile }, Notice: class {} },
-    './s3.js': { destination, sha256, S3: class { scope = 'test'; list() { calls.push('list'); return new Map(); } } },
+    './s3.js': { destination, sha256, PLUGIN_PREFIX, S3: class { scope = 'test'; list() { calls.push('list'); return new Map(); } } },
     './state.js': { openIndex: () => ({ load: () => new Map(app.baseline), loadDigests: () => new Map(), saveDigests() {}, save() {}, close() {} }) },
-    './ui.js': { SyncSettings: class {}, preview: () => app.cancelPreview ? null : new Promise(resolve => { app.confirm = resolve; }) },
+    './ui.js': { SyncSettings: class {}, preview: (...args) => {
+      if (app.preview) return app.preview(...args);
+      return app.cancelPreview ? null : new Promise(resolve => { app.confirm = resolve; });
+    } },
     './progress.js': { SyncCancelled, ProgressPanel: class { job = new SyncProgress(() => {}); hide() {} } }
   };
   const module = {};
-  runInNewContext(outputFiles[0].text, { module, require: id => deps[id], crypto, TextDecoder, window, document });
+  runInNewContext(outputFiles[0].text, { module, require: id => deps[id], crypto, TextEncoder, TextDecoder, window, document });
   const plugin = new module.exports.default();
   plugin.app = app;
   await plugin.onload();
@@ -214,10 +218,8 @@ test('仅手机缓存云端超限占位，取消预览不传输，切换目标�
   Object.assign(file, { path: '已下载.mov', stat: { size } });
   app.vault.getFiles = () => [file];
   plugin.client = () => ({ scope, list: () => cloud });
-  const preview = plugin.run(true);
-  await settle();
-  app.confirm(null);
-  await preview;
+  app.cancelPreview = true;
+  await plugin.run(true);
   const paths = () => Array.from(plugin.placeholders.files, f => f.path);
   assert.deepEqual(paths(), ['视频/原片.mov']);
   const saved = app.loadLocalStorage(key);
@@ -275,5 +277,48 @@ test('增量检查监听编辑，完整检查命令可立即绕过本轮缓存',
   app.cancelPreview = true;
   await plugin.commands.get('full-preview-sync')();
   assert.equal(checks, 3);
+  plugin.unload();
+});
+
+test('仅同步所选插件不触碰笔记或首次同步标记，自动同步不处理插件，手动预览可取消', async () => {
+  const { app, plugin } = await harness({}, false);
+  app.ready();
+  const id = 'demo', key = PLUGIN_PREFIX + id + '.json', uploaded = [];
+  let scans = 0, reads = 0, last;
+  app.vault.getFiles = () => { scans++; return []; };
+  plugin.local.configDir = '.custom';
+  const files = new Map([
+    ['.custom/plugins/demo/manifest.json', '{"id":"demo","version":"2","name":"示例"}'],
+    ['.custom/plugins/demo/main.js', '// main']
+  ]);
+  app.vault.adapter = {
+    exists: path => path === '.custom/plugins/demo',
+    stat: path => files.has(path) && { type: 'file', size: files.get(path).length },
+    read(path) { reads++; return files.get(path); }
+  };
+  plugin.client = () => ({
+    scope: 'test', list: () => new Map(), verifyWrites() {}, put(path) { uploaded.push(path); return 'ok'; }
+  });
+  app.preview = (_app, rows, _target, _plugin, stats) => { last = { rows, stats }; return null; };
+  await plugin.run(true);
+  assert.equal(last.stats.plugins.length, 0);
+  assert.equal(reads, 0);
+  saveSelection(app, 'test', { enabled: true, ids: [id] });
+  await plugin.run(true);
+  assert.equal(last.stats.plugins[0].choice, 'up');
+  assert.deepEqual(uploaded, []);
+  app.preview = () => ({});
+  const beforePlugins = scans;
+  await plugin.run(true, true);
+  assert.equal(scans, beforePlugins);
+  assert.deepEqual(uploaded, [key]);
+  assert.equal(app.loadLocalStorage('vault-s3-sync-ready-test'), false);
+  app.saveLocalStorage('vault-s3-sync-ready-test', 1);
+  const before = reads;
+  plugin.scan.reset();
+  await plugin.run(false);
+  assert.equal(scans, beforePlugins + 1);
+  assert.equal(reads, before);
+  assert.deepEqual(uploaded, [key]);
   plugin.unload();
 });

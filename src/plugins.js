@@ -1,0 +1,243 @@
+import { PLUGIN_PREFIX, sha256 } from './s3.js';
+import { MIB, pathIssue } from './sync.js';
+
+const names = ['main.js', 'styles.css', 'manifest.json'];
+const root = local => local.configDir + '/plugins';
+const objectKey = id => PLUGIN_PREFIX + id + '.json';
+const preferenceKey = scope => 'vault-s3-sync-plugins-v1-' + scope;
+const recordKey = (scope, id) => 'vault-s3-sync-package-v1-' + JSON.stringify([scope, id]);
+const limit = (settings, direction) => settings[direction + 'LimitMiB'] * MIB;
+
+function validId(id) {
+  return typeof id === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(id) &&
+    !pathIssue(id) && id.toLowerCase() !== 'yunjian-vault-sync';
+}
+
+function selection(value) {
+  const ids = [...new Set(Array.isArray(value?.ids) ? value.ids.filter(validId) : [])];
+  return { enabled: value?.enabled === true && ids.length > 0, ids };
+}
+
+export const readSelection = (app, scope) => selection(app.loadLocalStorage(preferenceKey(scope)));
+export function saveSelection(app, scope, value) {
+  app.saveLocalStorage(preferenceKey(scope), selection(value));
+}
+
+function manifest(id, text) {
+  const data = JSON.parse(text.replace(/^\uFEFF/, ''));
+  if (data?.id !== id || typeof data.name !== 'string' || !data.name.trim() ||
+      typeof data.version !== 'string' || !data.version.trim()) throw Error('插件清单与目录不匹配');
+  return data;
+}
+
+// The picker reads only manifests locally and object names remotely.
+export async function pluginCatalog(local, remote, selected) {
+  const { adapter } = local.vault;
+  const dir = root(local);
+  const items = new Map(selected.filter(validId).map(id => [id, { id }]));
+  if (await adapter.exists(dir)) {
+    for (const folder of (await adapter.list(dir)).folders) {
+      const id = folder.slice(dir.length + 1);
+      if (!validId(id) || folder !== dir + '/' + id) continue;
+      try {
+        const data = manifest(id, await adapter.read(folder + '/manifest.json'));
+        items.set(id, { id, name: data.name, version: data.version, desktop: data.isDesktopOnly === true });
+      } catch { /* Ignore incomplete installations; keep previously selected IDs removable. */ }
+    }
+  }
+  let warning = '';
+  try {
+    const entries = await remote.list(null, PLUGIN_PREFIX);
+    for (const key of entries.keys()) {
+      const id = key.slice(PLUGIN_PREFIX.length, -5);
+      if (validId(id) && key === objectKey(id)) items.set(id, { id, ...items.get(id), cloud: true });
+    }
+  } catch (error) { warning = '云端列表暂不可用 · ' + error.message; }
+  return { items: [...items.values()].sort((a, b) => (a.name || a.id).localeCompare(b.name || b.id)), warning };
+}
+
+async function pack(id, files) {
+  if (!validId(id) || typeof files?.['manifest.json'] !== 'string' || typeof files['main.js'] !== 'string' ||
+      !files['main.js'].trim() || Object.keys(files).some(k => !names.includes(k) || typeof files[k] !== 'string')) {
+    throw Error('插件包不完整或包含非插件文件');
+  }
+  const info = manifest(id, files['manifest.json']);
+  const ordered = Object.fromEntries(names.filter(k => Object.hasOwn(files, k)).map(k => [k, files[k]]));
+  const bytes = new TextEncoder().encode(JSON.stringify(ordered)).buffer;
+  return { files: ordered, bytes, hash: await sha256(bytes), info };
+}
+
+async function localPackage(local, id, max) {
+  const { adapter } = local.vault;
+  const dir = root(local) + '/' + id;
+  if (!await adapter.exists(dir)) return null;
+  // Do not read or replace files in a linked development checkout.
+  const checkLink = async path => {
+    if (local.fs && (await local.fs.promises.lstat(adapter.getFullPath(path))).isSymbolicLink()) {
+      throw Error('本机使用符号链接，保留原插件');
+    }
+  };
+  await checkLink(root(local));
+  await checkLink(dir);
+  const files = {};
+  let size = 0;
+  for (const name of names) {
+    const path = dir + '/' + name;
+    const stat = await adapter.stat(path);
+    if (!stat && name === 'styles.css') continue;
+    if (stat?.type !== 'file') throw Error('本机插件目录不完整 · ' + name);
+    await checkLink(path);
+    size += stat.size;
+    if (size > max) throw Error('本机插件包超过传输上限');
+    files[name] = await adapter.read(path);
+  }
+  return pack(id, files);
+}
+
+async function cloudPackage(remote, id, entry, max) {
+  if (entry.size > max) throw Error('云端插件包超过下载上限');
+  const bytes = await remote.get(objectKey(id), entry);
+  return pack(id, JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)));
+}
+
+export async function planPlugins(plugin, remote, entries, ids, active) {
+  const { app, local, settings } = plugin;
+  const rows = [];
+  const selected = [...new Set(ids.filter(validId))];
+  for (const [done, id] of selected.entries()) {
+    active();
+    await plugin.progress?.job.step({ stage: 'plugins', done, total: selected.length, path: id });
+    active();
+    const entry = entries.get(objectKey(id));
+    const row = { id, path: '插件/' + id, entry, choice: 'skip' };
+    try {
+      const base = app.loadLocalStorage(recordKey(remote.scope, id));
+      const here = await localPackage(local, id, limit(settings, 'upload'));
+      if (!here && !entry) throw Error('本机和云端均未找到此插件');
+      if (here && base?.hash === here.hash && base.etag === entry?.etag) continue;
+      const there = entry && await cloudPackage(remote, id, entry, limit(settings, 'download'));
+      if (here && here.hash === there?.hash) {
+        app.saveLocalStorage(recordKey(remote.scope, id), { hash: here.hash, etag: entry.etag });
+        continue;
+      }
+      const info = here?.info || there.info;
+      if (local.mobile && (here?.info.isDesktopOnly || there?.info.isDesktopOnly)) throw Error('仅支持桌面端');
+      row.name = info.name;
+      row.localHash = here?.hash;
+      row.cloudHash = there?.hash;
+      row.up = Boolean(here && here.bytes.byteLength <= limit(settings, 'upload'));
+      row.down = Boolean(there);
+      row.reason = '本机 ' + (here?.info.version || '未安装') + ' · 云端 ' + (there?.info.version || '无');
+      if (here && !row.up) row.reason += ' · 超过上传上限';
+      if (row.up && ((!entry && !base) || (entry && base?.etag === entry.etag))) row.choice = 'up';
+      else if (there && here && base?.hash === here.hash) row.reason += ' · 云端有更新';
+      else if (here && there) row.reason += ' · 内容不同，请选择版本';
+    } catch (error) { row.reason = '已跳过 · ' + error.message; }
+    rows.push(row);
+  }
+  return rows;
+}
+
+async function ensureDir(adapter, path) {
+  if (!await adapter.exists(path)) await adapter.mkdir(path);
+}
+
+async function backupDir(local, id) {
+  const { adapter } = local.vault;
+  const backups = local.configDir + '/yunjian-plugin-backups';
+  const dir = backups + '/' + id + '-' + crypto.randomUUID();
+  await ensureDir(adapter, backups);
+  await adapter.mkdir(dir);
+  return dir;
+}
+
+async function writeFiles(adapter, dir, files) {
+  for (const [name, text] of Object.entries(files)) {
+    const path = dir + '/' + name;
+    await adapter.write(path, text);
+    if (await adapter.read(path) !== text) throw Error('暂存插件校验失败');
+  }
+}
+
+// Stage and verify the package before replacing any file. Keep previous files
+// outside the active plugin directory. Never move data.json or the enable list.
+async function install(local, id, next, previous, active) {
+  const { adapter } = local.vault;
+  const dir = root(local) + '/' + id;
+  await ensureDir(adapter, root(local));
+  const backup = await backupDir(local, id);
+  const stage = previous ? backup + '/incoming' : backup;
+  if (previous) await adapter.mkdir(stage);
+  await writeFiles(adapter, stage, next.files);
+  active();
+  if (!previous) {
+    if (await adapter.exists(dir)) throw Error('本机插件目录已存在，请重新预览');
+    await adapter.rename(stage, dir);
+    return;
+  }
+  const undo = [];
+  const move = async (from, to) => {
+    await adapter.rename(from, to);
+    undo.push([to, from]);
+  };
+  try {
+    for (const name of names) {
+      const path = dir + '/' + name;
+      const before = previous.files[name];
+      if (before !== undefined ? await adapter.read(path) !== before : await adapter.exists(path)) {
+        throw Error('本机插件已变化，请重新预览');
+      }
+      if (before !== undefined) await move(path, backup + '/' + name);
+      if (next.files[name] !== undefined) await move(stage + '/' + name, path);
+    }
+  } catch (error) {
+    for (const [from, to] of undo.reverse()) await adapter.rename(from, to);
+    throw error;
+  }
+}
+
+export async function applyPlugins(plugin, remote, rows, active, record) {
+  const { app, local, settings } = plugin;
+  const allowed = readSelection(app, remote.scope);
+  let up = 0, down = 0;
+  const work = rows.filter(row => row.choice !== 'skip');
+  for (const [done, row] of work.entries()) {
+    const { id, entry, choice } = row;
+    if (!allowed.enabled || !allowed.ids.includes(id) || !['up', 'down'].includes(choice) || !row[choice]) {
+      throw Error('插件选择已变更，请重新预览');
+    }
+    await plugin.progress?.job.step({ stage: 'sync', done, total: work.length, path: row.path, action: choice });
+    active();
+    try {
+      const here = await localPackage(local, id, limit(settings, 'upload'));
+      if (here?.hash !== row.localHash) throw Error('本机插件已变化，请重新预览');
+      const key = objectKey(id);
+      let hash, etag;
+      if (choice === 'up') {
+        if (here.bytes.byteLength > limit(settings, 'upload')) throw Error('超过上传上限');
+        if (entry) {
+          const old = await cloudPackage(remote, id, entry, limit(settings, 'download'));
+          if (old.hash !== row.cloudHash) throw Error('云端插件已变化，请重新预览');
+          active();
+          await writeFiles(local.vault.adapter, await backupDir(local, id), old.files);
+        }
+        await remote.verifyWrites();
+        active();
+        etag = await remote.put(key, here.bytes, entry);
+        hash = here.hash;
+        up++;
+      } else {
+        const there = await cloudPackage(remote, id, entry, limit(settings, 'download'));
+        if (there.hash !== row.cloudHash || (local.mobile && there.info.isDesktopOnly)) throw Error('云端插件已变化或不兼容');
+        active();
+        await install(local, id, there, here, active);
+        hash = there.hash;
+        etag = entry.etag;
+        down++;
+      }
+      record(choice, row);
+      app.saveLocalStorage(recordKey(remote.scope, id), { hash, etag });
+    } catch (error) { throw Error('插件 ' + id + ' · ' + error.message); }
+  }
+  return { up, down };
+}

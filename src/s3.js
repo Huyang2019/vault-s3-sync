@@ -4,6 +4,7 @@ import SparkMD5 from 'spark-md5';
 import { parseCrc64 } from './crc64.js';
 
 const PROBE_DIR = '.vault-s3-sync/';
+export const PLUGIN_PREFIX = PROBE_DIR + 'plugins-v1/';
 const WRITE_PROBE = PROBE_DIR + 'probe-v1';
 const PROBE_MISMATCH = '"vault-s3-sync-invalid-etag"';
 
@@ -84,9 +85,9 @@ export class S3 {
     return this.request({ method, url: signed.url.href, headers: Object.fromEntries(signed.headers), body, throw: false });
   }
 
-  async page(token, max = '1000') {
+  async page(token, max = '1000', subdir = '') {
     const query = { 'list-type': '2', 'max-keys': max };
-    if (this.prefix) query.prefix = this.prefix;
+    if (this.prefix || subdir) query.prefix = this.prefix + subdir;
     if (token) query['continuation-token'] = token;
     const read = async params => {
       const response = await this.send('GET', null, { query: params });
@@ -108,7 +109,7 @@ export class S3 {
       const raw = field(entry, 'Key');
       // Form-encoded listings use "+" for space and "%2B" for a literal plus.
       const key = encoded ? decodeURIComponent(raw.replace(/\+/g, ' ')) : raw;
-      if (!key.startsWith(this.prefix)) throw Error('服务返回了远端目录以外的对象。');
+      if (!key.startsWith(this.prefix + subdir)) throw Error('服务返回了远端目录以外的对象。');
       if (key.endsWith('/')) continue;
       const etag = field(entry, 'ETag');
       const sizeText = field(entry, 'Size');
@@ -121,13 +122,13 @@ export class S3 {
     return { files, next };
   }
 
-  async list(beforePage) {
+  async list(beforePage, subdir = '') {
     const files = new Map();
     const seen = new Set();
     let token;
     do {
       if (beforePage) await beforePage(files.size);
-      const page = await this.page(token);
+      const page = await this.page(token, '1000', subdir);
       for (const [path, item] of page.files) files.set(path, item);
       token = page.next;
       if (token && seen.has(token)) throw Error('S3 返回了重复的分页标记。');

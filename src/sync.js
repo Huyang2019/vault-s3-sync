@@ -1,4 +1,4 @@
-import { sha256 } from './s3.js';
+import { PLUGIN_PREFIX, sha256 } from './s3.js';
 import { prepareMerge, mergedText, commitNote } from './merge.js';
 import { DigestCache } from './digests.js';
 import { prepareMoveChecksums, groupLocalMoves, applyLocalMove } from './moves.js';
@@ -194,6 +194,12 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
     active();
     if (progress) await progress.step({ stage: 'list', done });
   });
+  // Plugin packages never enter the note index, rename matching or deletion logic.
+  for (const [path, entry] of cloud) {
+    if (!path.startsWith(PLUGIN_PREFIX)) continue;
+    settings.pluginEntries?.set(path, entry);
+    cloud.delete(path);
+  }
   active();
   const scan = settings.scan;
   const revision = scan?.begin(remote.scope, settings, local.configDir);

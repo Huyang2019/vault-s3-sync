@@ -492,3 +492,46 @@ test('云端占位详情按路径搜索，显示大小与限制，点击调整�
   assert.deepEqual(opened, ['open', 'sync']);
   assert.equal(plugin.openLimits, true);
 });
+
+test('插件选择可搜索并跨筛选保留开关，关闭总开关不丢失选择，取消不保存', () => {
+  const saved = [];
+  const items = [{ id: 'one', name: '一号', version: '1' }, { id: 'two', cloud: true }];
+  const plugin = { app: {} };
+  const picker = new module.exports.PluginPicker(plugin, { ids: [], enabled: false }, { items }, v => saved.push(v));
+  picker.open();
+  const [master, , actions, search, results] = picker.contentEl.children;
+  assert.equal(actions.fields[1].disabled, true);
+  const first = () => results.children[0].children[0].fields[0];
+  first().change(true);
+  assert.equal(master.fields[0].value, true);
+  assert.equal(actions.fields[1].disabled, false);
+  search.fields[0].change('TWO');
+  first().change(true);
+  search.fields[0].change('一号');
+  assert.equal(first().value, true);
+  first().change(false);
+  master.fields[0].change(false);
+  assert.equal(actions.fields[1].disabled, true);
+  findControl(picker.contentEl, '保存选择')();
+  assert.deepEqual(JSON.parse(JSON.stringify(saved)), [{ enabled: false, ids: ['two'] }]);
+  const cancel = new module.exports.PluginPicker(plugin, saved[0], { items }, v => saved.push(v));
+  cancel.open();
+  cancel.close();
+  assert.equal(saved.length, 1);
+});
+
+test('插件预览安装须手动选择，和笔记的上传、删除选项独立', async () => {
+  const plugin = { settings: { deleteBatchLimit: 10 } };
+  const row = { id: 'demo', down: true, choice: 'skip', reason: '云端 1.0' };
+  const result = preview({}, [], 'test', plugin, { pluginsOnly: true, plugins: [row] });
+  const dialog = plugin.dialog;
+  assert.match(dialog.summary.text, /插件跳过 1/);
+  const control = dialog.contentEl.children.find(c => c.name === 'demo').fields[0];
+  assert.deepEqual(control.options, ['skip', 'down']);
+  control.change('down');
+  assert.equal(dialog.execute.text, '执行同步');
+  assert.match(dialog.summary.text, /插件下载 1/);
+  dialog.execute.click();
+  assert.ok(await result);
+  assert.equal(row.choice, 'down');
+});

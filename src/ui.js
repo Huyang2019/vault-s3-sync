@@ -23,7 +23,7 @@ class Preview extends Modal {
     this.batchApproved = false;
   }
   onOpen() {
-    this.setTitle('同步预览');
+    this.setTitle(this.stats.pluginsOnly ? '插件同步预览' : '同步预览');
     this.summary = this.contentEl.createEl('p');
     this.filterNotice = this.contentEl.createDiv({ attr: { 'aria-live': 'polite' } });
     this.deleteReview = new Setting(this.contentEl).setName('确认批量移除').addToggle(toggle => {
@@ -39,7 +39,21 @@ class Preview extends Modal {
     controls.controlEl.style.flexWrap = 'wrap';
     this.contentEl.createEl('p', { text: this.target });
     const unchanged = this.stats.unchanged ? '跳过未变化文件 ' + this.stats.unchanged + ' 个，' : '';
-    this.contentEl.createEl('p', { text: unchanged + '复用本地校验结果 ' + this.stats.hits + ' 个，本次读取 ' + this.stats.reads + ' 个文件。' });
+    if (!this.stats.pluginsOnly) this.contentEl.createEl('p', { text: unchanged + '复用本地校验结果 ' + this.stats.hits + ' 个，本次读取 ' + this.stats.reads + ' 个文件。' });
+    if (this.stats.plugins?.length) {
+      this.contentEl.createEl('h3', { text: '插件同步' });
+      this.contentEl.createEl('p', { text: '插件可执行代码。仅安装来源可信的版本。更新后请重启 Obsidian，新插件需手动启用。' });
+      for (const row of this.stats.plugins) {
+        const item = new Setting(this.contentEl).setName(row.name ? row.name + ' · ' + row.id : row.id).setDesc(row.reason);
+        item.settingEl.style.flexWrap = 'wrap';
+        if (row.up || row.down) item.addDropdown(d => {
+          d.addOption('skip', '跳过本次');
+          if (row.up) d.addOption('up', row.entry ? '用本机版覆盖云端' : '上传到云端');
+          if (row.down) d.addOption('down', row.localHash ? '用云端版更新本机' : '安装到本机');
+          d.setValue(row.choice).onChange(value => { row.choice = value; this.updateDeleteReview(); });
+        });
+      }
+    }
     if (this.stats.verifiedByOssCrc64) this.contentEl.createEl('p', {
       text: `OSS CRC-64 核对一致，${this.stats.verifiedByOssCrc64} 个文件已记入同步记录。`
     });
@@ -123,6 +137,11 @@ class Preview extends Modal {
     this.filterNotice.setText(this.filtered.length === this.items.length ? '' :
       '筛选仅用于查看，同步将按完整清单执行。' + (hidden ? `筛选外另有 ${hidden} 项已选移除或云端移动。` : ''));
     const summary = [...counts].map(([key, n]) => (pending && (key === 'move' || key === 'trashLocal') ? '待确认' : '') + labels[key] + ' ' + n);
+    const plugins = this.stats.plugins || [];
+    for (const action of ['up', 'down', 'skip']) {
+      const count = plugins.filter(p => p.choice === action).length;
+      if (count) summary.push('插件' + labels[action] + ' ' + count);
+    }
     if (pending && selected) summary.push(`待确认删除 ${selected} · 本次删除 0`);
     else if (selected) summary.push(`删除云端 ${selected}`);
     this.summary.setText(summary.join(' · ') || '两端文件内容一致。');
@@ -135,6 +154,7 @@ class Preview extends Modal {
     else if (trash) label = selected || moves ? '同步并移除 ' + affected + ' 项' : '同步并移入废纸篓 ' + trash + ' 项';
     else if (moves) label = `同步并移除 ${affected} 个云端旧路径`;
     else if (selected) label = `同步并删除云端 ${selected} 项`;
+    if (plugins.some(p => p.choice !== 'skip') && label === '确认完成') label = '执行同步';
     this.execute.setButtonText(label);
   }
   showPage() {
@@ -225,6 +245,75 @@ export function preview(app, rows, target, plugin, stats) {
   });
 }
 
+export class PluginPicker extends Modal {
+  constructor(plugin, selection, catalog, save) {
+    super(plugin.app);
+    this.selection = selection;
+    this.catalog = catalog;
+    this.save = save;
+    this.plugin = plugin;
+  }
+  onOpen() {
+    this.setTitle('插件同步');
+    const root = this.contentEl;
+    const ids = new Set(this.selection.ids);
+    let enabled = this.selection.enabled;
+    const master = new Setting(root).setName('启用插件同步').addToggle(t => {
+      this.toggle = t.setValue(enabled).onChange(value => { enabled = value; refresh(); });
+    });
+    root.createEl('p', { text: '只同步勾选的第三方插件程序和样式。保留本机设置和启用状态。自动同步不处理插件。单独预览会保存选择，不处理笔记。' });
+    const actions = new Setting(root).addButton(b => b.setButtonText('保存选择').onClick(() => submit(false)))
+      .addButton(b => { this.preview = b.setCta().setButtonText('只预览所选插件').onClick(() => submit(true)); });
+    actions.controlEl.style.flexWrap = 'wrap';
+    const refresh = () => {
+      master.setDesc((enabled ? '已开启' : '已关闭') + ' · 本机已选 ' + ids.size + ' 个');
+      this.preview.setDisabled(!enabled || !ids.size);
+    };
+    const submit = preview => {
+      try {
+        this.save({ enabled, ids: [...ids] });
+        this.close();
+        if (preview) {
+          this.plugin.app.setting?.close();
+          this.plugin.run(true, true);
+        }
+      } catch (error) { new Notice(error.message); }
+    };
+    refresh();
+    const { items, warning } = this.catalog;
+    if (warning) root.createEl('p', { text: warning });
+    if (!items.length) return root.createEl('p', { text: '暂未找到其他第三方插件。' });
+    const search = new Setting(root).setName('查找插件');
+    const results = root.createDiv();
+    const show = value => {
+      results.empty();
+      const query = fold(value.trim());
+      const matches = items.filter(item => fold(item.id + ' ' + (item.name || '')).includes(query));
+      if (!matches.length) results.createEl('p', { text: '没有匹配的插件。' });
+      pagedList(results, matches, (list, item) => {
+        const status = [item.name && item.id, item.version && '本机 ' + item.version, item.cloud && '云端已有',
+          item.desktop && '仅桌面端'].filter(Boolean).join(' · ') || '未找到，可取消选择';
+        new Setting(list).setName(item.name || item.id).setDesc(status).addToggle(t => {
+          t.setValue(ids.has(item.id)).onChange(checked => {
+            if (checked) {
+              ids.add(item.id);
+              enabled = true;
+              this.toggle.setValue(true);
+            } else ids.delete(item.id);
+            refresh();
+          });
+        });
+      });
+    };
+    search.addText(t => t.setPlaceholder('插件名称或 ID').onChange(show));
+    show('');
+  }
+  onClose() {
+    if (this.plugin.browserPage === this) this.plugin.browserPage = null;
+    this.contentEl.empty();
+  }
+}
+
 export class SyncSettings extends PluginSettingTab {
   constructor(app, plugin) { super(app, plugin); this.plugin = plugin; }
   display() {
@@ -256,6 +345,14 @@ export class SyncSettings extends PluginSettingTab {
       .addButton(b => b.setButtonText('云端回收站').onClick(() => plugin.recycleBin()));
     history.controlEl.style.flexWrap = 'wrap';
     if (plugin.summary) history.setDesc(plugin.summary);
+    const packages = new Setting(el).setName('插件同步')
+      .addButton(b => b.setButtonText('选择插件').onClick(() => plugin.pickPlugins(refreshPlugins)));
+    const refreshPlugins = () => {
+      const selection = plugin.pluginSelection?.();
+      packages.setDesc(selection?.enabled ? '手动同步时预览已选的 ' + selection.ids.length + ' 个插件。' :
+        '已关闭。可分别选择本机和云端的第三方插件。');
+    };
+    refreshPlugins();
 
     const limitsRequested = Boolean(plugin.openLimits);
     plugin.openLimits = false;
@@ -273,7 +370,7 @@ export class SyncSettings extends PluginSettingTab {
       summaries.push(() => status.setText(describe(plugin.settings)));
       return group;
     };
-    const refresh = () => summaries.forEach(update => update());
+    const refresh = () => { summaries.forEach(update => update()); refreshPlugins(); };
     const connection = () => section('存储连接与密钥', s =>
       s.bucket ? s.bucket + ' · 测试连接' : '填写存储桶、服务地址和密钥', setup && !limitsRequested);
     const first = setup && !limitsRequested ? connection() : null;
