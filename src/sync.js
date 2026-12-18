@@ -63,6 +63,20 @@ function matchesListing(md5, size, entry) {
   return md5 === tag.toLowerCase();
 }
 
+// Across modes the ETags are unrelated. Only a verified destination digest
+// can rebind a path previously synced on this device. Keep the old hash
+// for detecting moves and one-sided edits, never the old mode's ETag.
+export function carryBaselines(baseline, previous, versions) {
+  for (const [path, old] of previous) {
+    if (!/^[a-f0-9]{64}$/.test(old?.hash) || path.startsWith(PLUGIN_PREFIX) || baseline.has(path)) continue;
+    const entry = versions.get(path);
+    const next = { ...old, etag: entry?.digest === old.hash ? entry.etag : null };
+    // A skipped removal inferred across modes still needs manual approval.
+    if (entry) next.pendingDelete = true;
+    baseline.set(path, next);
+  }
+}
+
 function displayMiB(bytes) {
   return `${Number((bytes / MIB).toFixed(2))} MiB`;
 }
@@ -210,6 +224,7 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
   active();
   cache.unchanged = 0;
   cache.digestMatches = 0;
+  if (remote.encrypted && settings.previousBaseline) carryBaselines(baseline, settings.previousBaseline, cloud);
   const unchanged = scan?.unchanged(cloud, baseline);
   if (unchanged && !(settings.manual && local.mobile && local.emptyFolders?.().length)) {
     cache.unchanged = cloud.size;
@@ -231,7 +246,12 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
     return false;
   }) : paths;
   candidates.sort();
-  const moveSizes = new Set([...cloud].filter(([p, e]) => e.size <= downloadLimit && !files.has(p) && baseline.get(p)?.etag === e.etag && !excluded(p) && !pathIssue(p, local.configDir)).map(([, e]) => e.size));
+  // Re-encrypting unchanged bytes produces a new ETag. The adapter only
+  // attaches a digest authenticated for this exact path, ETag and size.
+  const cloudUnchanged = (base, entry) => base && entry && (base.etag && base.etag === entry.etag ||
+    remote.encrypted && entry.digest && entry.digest === base.hash);
+  const moveSizes = new Set([...cloud].filter(([p, e]) => e.size <= downloadLimit && !files.has(p) &&
+    cloudUnchanged(baseline.get(p), e) && !excluded(p) && !pathIssue(p, local.configDir)).map(([, e]) => e.size));
   for (const [done, path] of candidates.entries()) {
     active();
     if (progress) await progress.step({ stage: 'scan', done, total: candidates.length, path, hits: cache.hits, reads: cache.reads });
@@ -262,7 +282,7 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
       row.reason = blocked.down;
       continue;
     }
-    if (blocked.up && (!entry || (base?.etag === entry.etag && row.localSize !== entry.size))) {
+    if (blocked.up && (!entry || (cloudUnchanged(base, entry) && row.localSize !== entry.size))) {
       row.action = 'skip';
       row.reason = blocked.up;
       if (!entry && moveSizes.has(file.size) && remote.copy) {
@@ -297,16 +317,20 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
       continue;
     }
     if (!file && !entry) row.action = 'forget';
-    else if (!file && entry && base?.etag === entry.etag) {
+    else if (!file && cloudUnchanged(base, entry)) {
       row.action = 'deleteRemote';
       if (base.pendingDelete) row.reason = '等待手动确认后删除云端文件';
     }
     else if (!file || !entry) {
       row.action = base ? 'missing' : (file ? 'up' : 'down');
-      if (!file && base) row.reason = '本地已移除，云端有改动';
+      if (!file && base) row.reason = base.etag === null && !entry.digest ?
+        '本地已移除，无法核验切换前后的云端内容，保留云端文件' : '本地已移除，云端有改动';
     } else if (!digest) row.action = 'review';
-    else if (base?.etag === entry.etag) row.action = base.hash === row.hash ? 'same' : 'up';
-    else if (remote.encrypted && entry.digest && file.size === entry.size && entry.digest === row.hash) {
+    else if (cloudUnchanged(base, entry)) {
+      row.action = base.hash === row.hash ? 'same' : 'up';
+      if (row.action === 'same' && remote.encrypted && entry.digest === row.hash &&
+          (base.etag !== entry.etag || settings.previousBaseline?.has(path))) cache.digestMatches++;
+    } else if (remote.encrypted && entry.digest && file.size === entry.size && entry.digest === row.hash) {
       row.action = 'same';
       cache.digestMatches++;
     }
@@ -314,21 +338,21 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
       row.action = 'same';
       row.verifiedByOssCrc64 = true;
     } else if (!remote.encrypted && matchesListing(digest.md5, file.size, entry)) row.action = 'same';
-    else if (remote.encrypted && !base && file.size === entry.size) {
+    else if (base?.hash === row.hash && (base.etag || remote.encrypted && entry.digest)) row.action = 'down';
+    else if (remote.encrypted && !base?.etag && file.size === entry.size) {
       if (entry.digest) row.action = 'conflict';
-      else if (local.mobile || blocked.down) row.action = 'review';
+      else if (settings.manual || local.mobile || blocked.down) row.action = 'review';
       else {
-        // Older encrypted targets can be bootstrapped from a desktop check.
+        // Only a background desktop check may bootstrap missing digests automatically.
         const cloudHash = await sha256(await remote.get(path, entry));
         active();
         row.action = cloudHash === digest.hash ? 'same' : 'conflict';
       }
-    } else if (base && base.hash === row.hash) row.action = 'down';
-    else if (crc64Match === false || base || file.size !== entry.size) {
+    } else if (crc64Match === false || base || file.size !== entry.size) {
       row.action = 'conflict';
       if (crc64Match === false) row.reason = '两端 CRC-64 校验值不同';
     } else row.action = 'review';
-    if (row.action === 'conflict' && base && !row.blocked && /\.md$/i.test(path) && remote.oss && remote.versionPage) {
+    if (row.action === 'conflict' && base?.etag && !row.blocked && /\.md$/i.test(path) && remote.oss && remote.versionPage) {
       try {
         row.plan = await prepareMerge(row, base, file, local, remote, Math.min(uploadLimit, downloadLimit), active);
         row.action = 'merge';
@@ -348,12 +372,8 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
     }
     if (row.blocked) {
       if (needsVersionChoice(row.action)) {
-        const limits = [blocked.up, blocked.down].filter(Boolean);
-        if (blocked.down && !blocked.up) {
-          blocked.up = `采用本地版本需要先备份云端文件。${blocked.down}`;
-          limits.push('采用本地版本也需先下载云端备份');
-        }
-        row.reason = [row.reason || '两端内容冲突', ...limits].join(' · ');
+        row.action = 'skip';
+        row.reason = [blocked.up, blocked.down].filter(Boolean).join(' · ');
       } else {
         const transfer = row.action === 'missing' ? (file ? 'up' : 'down') : row.action;
         if (blocked[transfer]) {
@@ -372,7 +392,7 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
     for (const row of rows) {
       if (row.action !== 'missing' || row.entry || !row.stamp || !row.hash) continue;
       const base = baseline.get(row.path);
-      if (row.hash !== base?.hash || base.pendingDelete || base.renamedTo !== undefined) continue;
+      if (!base?.etag || row.hash !== base.hash || base.pendingDelete || base.renamedTo !== undefined) continue;
       active();
       if (progress) await progress.wait();
       active();
@@ -426,7 +446,7 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
   let checked = false;
   const state = { stage: 'sync', done: 0, total: 0, bytes: 0, totalBytes: 0 };
   function actionFor(row) {
-    if (row.action === 'deleteRemote' && row.blocked?.down) return 'skip';
+    if (row.action === 'skip' || (row.action === 'deleteRemote' && row.blocked?.down)) return 'skip';
     if (row.holdDelete && !manual) return 'pendingDelete';
     const action = row.choice || row.action;
     if (action === 'trashLocal' && (manual ? batch && !batchApproved : row.manualTrash || batch || baseline.get(row.path)?.pendingTrash)) {
@@ -435,7 +455,7 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
     if (action === 'move' || action === 'deleteRemote') {
       const base = baseline.get(action === 'move' ? row.source : row.path);
       const pending = manual ? batch && !batchApproved :
-        deleteMode !== 'scheduled' || batch || base?.pendingDelete || base?.renamedTo === null;
+        deleteMode !== 'scheduled' || batch || base?.pendingDelete || base?.etag === null || base?.renamedTo === null;
       if (pending) return action === 'move' ? 'pendingMove' : 'pendingDelete';
     }
     return action;

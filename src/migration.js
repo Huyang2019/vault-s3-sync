@@ -1,4 +1,4 @@
-import { ENCRYPTED_PREFIX, PLUGIN_PREFIX, SWITCH_KEY, sha256 } from './s3.js';
+import { ENCRYPTED_PREFIX, PLUGIN_PREFIX, SWITCH_KEY, PLAIN_KEY, sha256 } from './s3.js';
 import { headerKey, headerSize, manifestKey, objects, encryptedPath, openRemote, setupEncryption } from './encryption.js';
 import { MIB, pathIssue, fold } from './sync.js';
 import { noteText } from './merge.js';
@@ -17,6 +17,22 @@ function plainFiles(inventory, configDir) {
     if (pluginPath(path) || !pathIssue(path, configDir)) files.set(path, item);
   }
   return files;
+}
+
+// Settings only need the first eligible path. Never fetch file contents.
+export async function hasLegacyPlaintext(raw, configDir, active) {
+  const seen = new Set();
+  let token;
+  do {
+    if (!active()) return false;
+    const page = await raw.page(token, '1000', '');
+    if (page.files.has(SWITCH_KEY) || page.files.has(PLAIN_KEY)) return false;
+    if (plainFiles(page.files, configDir).size) return true;
+    token = page.next;
+    if (token && seen.has(token)) throw Error('S3 返回了重复的分页标记。');
+    seen.add(token);
+  } while (token);
+  return false;
 }
 
 async function checkLock(raw, lock, task) {
@@ -38,7 +54,7 @@ async function checkArchive(raw, inventory, id) {
 function checkNamespace(inventory) {
   for (const key of inventory.keys()) {
     if (key.startsWith(ENCRYPTED_PREFIX) && !key.startsWith(objects) &&
-        key !== headerKey && key !== SWITCH_KEY && key !== manifestKey) {
+        key !== PLAIN_KEY && key !== headerKey && key !== SWITCH_KEY && key !== manifestKey) {
       throw Error('发现无法识别的加密对象，已暂停切换。请核对云笺版本。');
     }
   }
@@ -75,14 +91,20 @@ export async function planSwitch(raw, storage, options, pending) {
   }
   const source = encrypt ? plain : encrypted;
   const target = encrypt ? encrypted : plain;
+  const plainMarker = inventory.get(PLAIN_KEY);
+  if (plainMarker && (plainMarker.size !== 64 || new TextDecoder().decode(await raw.get(PLAIN_KEY, plainMarker)) !== id)) throw changed();
+  const skipped = new Set();
   for (const [path, item] of source) {
+    if (Math.max(item.size, target.get(path)?.size || 0) > limitMiB * MIB) {
+      skipped.add(path);
+      continue;
+    }
     if (encrypt) {
       try { encryptedPath(raw.prefix, path); }
       catch (error) { throw Error(path + ' · ' + error.message); }
     }
-    if (!target.has(path) && item.size > limitMiB * MIB) throw Error(path + ' · 超过传输上限，请调高上传和下载上限后继续。');
   }
-  return { raw, storage, secure, id, lock, pending, encrypt, configDir, source, target };
+  return { raw, storage, secure, id, lock, pending, encrypt, configDir, source, target, skipped, plainMarker };
 }
 
 async function verifyPair(path, bytes, to, item, existing = false) {
@@ -154,7 +176,7 @@ async function resolveConflict(ctx, row, decision) {
   await guard();
   const source = await from.get(path, item), target = await to.get(path, other);
   const merged = choice === 'merge' && encoder.encode(decision.text).buffer;
-  if (merged && merged.byteLength > limit) throw Error('合并结果超过传输上限。');
+  if (merged && merged.byteLength > limit) return null;
   const copies = [...(done.get(path)?.copies || [])];
   const backup = async (bytes, side) => {
     const hash = await sha256(bytes);
@@ -211,6 +233,7 @@ export async function runSwitch(plan, options, hooks) {
   let { secure, id, lock } = plan;
   if (pending && pending.token !== hooks.token) throw changed();
   const done = await journal.load();
+  const skipped = new Set(plan.skipped);
   const completed = [...done.keys()].filter(path => !source.has(path)).length;
   const total = completed + source.size;
   if (pending && total < pending.total) throw changed();
@@ -220,7 +243,7 @@ export async function runSwitch(plan, options, hooks) {
   }
   let count = completed;
   const step = async (path, action) => {
-    await progress.step({ stage: 'switch', action, path, done: count, total });
+    await progress.step({ stage: 'switch', action, path, done: count + skipped.size, total });
     active();
   };
   active();
@@ -266,14 +289,14 @@ export async function runSwitch(plan, options, hooks) {
   };
   await guard();
   for (const [path, item] of source) {
+    if (skipped.has(path)) continue;
     await step(path, encrypt ? 'encrypt' : 'decrypt');
     try {
       const copy = target.get(path), prior = done.get(path);
-      const blocked = copy && Math.max(item.size, copy.size) > limit;
       // A backup PUT may have succeeded just before a disconnect. Reuse it
       // only after reading that exact object back and verifying its digest.
       const writing = prior?.writing;
-      if (writing && !blocked && writing.size <= limit) {
+      if (writing && writing.size <= limit) {
         const saved = target.get(writing.path);
         if (saved?.size === writing.size && await sha256(await to.get(writing.path, saved)) === writing.hash) {
           prior.copies.push({ ...writing, etag: saved.etag });
@@ -284,10 +307,10 @@ export async function runSwitch(plan, options, hooks) {
       let receipt;
       if (copy && same(prior?.source, item) && same(copy, prior)) {
         receipt = prior;
-      } else if (copy && !blocked && prior?.expected && same(prior.source, item) &&
+      } else if (copy && prior?.expected && same(prior.source, item) &&
           await sha256(await to.get(path, copy)) === prior.expected) {
         receipt = { ...copy, hash: prior.expected, copies: prior.copies, source: item };
-      } else if (!copy || (!blocked && item.size === copy.size)) {
+      } else if (!copy || item.size === copy.size) {
         const bytes = await from.get(path, item);
         if (!copy) await guard();
         const dest = copy || { etag: await to.put(path, bytes), size: bytes.byteLength };
@@ -296,7 +319,7 @@ export async function runSwitch(plan, options, hooks) {
       }
       if (!receipt) {
         conflicts.push({ path, plainSize: encrypt ? item.size : copy.size, encryptedSize: encrypt ? copy.size : item.size,
-          blocked, canMerge: !blocked && /\.md$/i.test(path) && Math.max(item.size, copy.size) <= 2 * MIB });
+          canMerge: /\.md$/i.test(path) && Math.max(item.size, copy.size) <= 2 * MIB });
         continue;
       }
       if (prior?.copies) receipt.copies = prior.copies;
@@ -329,19 +352,21 @@ export async function runSwitch(plan, options, hooks) {
     for (const row of conflicts) {
       const { path } = row;
       const decision = choices?.get(path);
-      if (row.blocked || !decision || decision.choice === 'skip') continue;
+      if (!decision || decision.choice === 'skip') continue;
       await step(path, 'resolve');
       try {
         const receipt = await resolveConflict(context, row, decision);
-        await commit(path, source.get(path), receipt);
+        if (!receipt) skipped.add(path);
+        else await commit(path, source.get(path), receipt);
       } catch (error) {
         active();
         throw Error(path + ' · ' + error.message);
       }
     }
-    if (count < total) {
-      await remember({ ...task, remaining: total - count });
-      return { count, remaining: total - count };
+    const remaining = total - count - skipped.size;
+    if (remaining) {
+      await remember({ ...task, remaining });
+      return { count, remaining };
     }
   }
 
@@ -350,25 +375,46 @@ export async function runSwitch(plan, options, hooks) {
   if (!same(final.get(SWITCH_KEY), lock)) throw changed();
   checkNamespace(final);
   const plain = plainFiles(final, configDir);
-  if (encrypt ? plain.size : [...final.keys()].some(k => k.startsWith(objects))) throw changed();
-  const destination = encrypt ? await secure.decodeListing(final) : plain;
+  const encrypted = secure ? await secure.decodeListing(final) : new Map();
+  const leftover = encrypt ? plain : encrypted;
+  const destination = encrypt ? encrypted : plain;
+  if (leftover.size !== skipped.size) throw changed();
+  for (const path of skipped) {
+    if (!same(leftover.get(path), source.get(path))) throw changed();
+    if (target.has(path) ? !same(destination.get(path), target.get(path)) : destination.has(path)) throw changed();
+  }
+  const markerEntry = final.get(PLAIN_KEY);
+  if ((markerEntry || plan.plainMarker) && !same(markerEntry, plan.plainMarker)) throw changed();
   const digests = new Map(done);
+  const versions = new Map();
   for (const [path, receipt] of done) {
+    if (skipped.has(path)) continue;
     if (!same(destination.get(path), receipt)) throw changed();
     checkCopies(receipt, destination);
+    // Only original paths have a sync history. Backups are new files.
+    versions.set(path, { etag: receipt.etag, digest: receipt.hash });
     for (const copy of receipt.copies || []) digests.set(copy.path, copy);
   }
   await guard();
+  let retained = markerEntry;
+  if (markerEntry && (encrypt || !skipped.size)) await raw.remove(PLAIN_KEY, markerEntry, guard);
   if (encrypt) {
+    for (const path of skipped) digests.delete(path);
     await secure.publishDigests(digests, active);
+  } else if (skipped.size) {
+    // Keep the original key and ciphertext accessible for a future switch.
+    if (!retained) retained = { etag: await raw.put(PLAIN_KEY, encoder.encode(id).buffer), size: 64 };
+    if (new TextDecoder().decode(await raw.get(PLAIN_KEY, retained)) !== id) throw changed();
   } else {
     await retireKey(raw, final, id, guard);
   }
   await raw.remove(SWITCH_KEY, lock, async () => {
     active();
-    if (encrypt) await raw.assertVersion(headerKey, secure.header);
+    if (encrypt || skipped.size) await raw.assertVersion(headerKey, secure.header);
     else await raw.assertMissing(headerKey);
+    if (!encrypt && skipped.size) await raw.assertVersion(PLAIN_KEY, retained);
+    else await raw.assertMissing(PLAIN_KEY);
   });
   progress.complete({ stage: 'switch', done: total, total, action: 'finish' });
-  return { id, count, warning: encrypt && secure.digestWarning };
+  return { id, count, skipped: skipped.size, warning: encrypt && secure.digestWarning, versions };
 }

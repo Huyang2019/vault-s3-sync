@@ -4,7 +4,7 @@ import { setImmediate as settle } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { destination, sha256, PLUGIN_PREFIX, ENCRYPTED_PREFIX, SWITCH_KEY } from '../src/s3.js';
+import { destination, sha256, PLUGIN_PREFIX, ENCRYPTED_PREFIX, SWITCH_KEY, PLAIN_KEY, headerKey, headerSize } from '../src/s3.js';
 import { saveSelection } from '../src/plugins.js';
 import { SyncProgress, SyncCancelled } from '../src/progress.js';
 
@@ -50,8 +50,21 @@ async function harness(settings, ready = true, mobile = false) {
   };
   const deps = {
     obsidian: { Plugin, normalizePath: path => path, TFile, TFolder: class {}, Platform: { isMobile: mobile }, Notice: class {} },
-    './s3.js': { destination, sha256, PLUGIN_PREFIX, ENCRYPTED_PREFIX, SWITCH_KEY, S3: class { scope = 'test'; list() { calls.push('list'); return new Map(); } } },
-    './state.js': { openIndex: () => ({ load: () => new Map(app.baseline), loadDigests: () => new Map(), saveDigests() {}, save() {}, clear() {}, close() {} }) },
+    './s3.js': { destination, sha256, PLUGIN_PREFIX, ENCRYPTED_PREFIX, SWITCH_KEY, PLAIN_KEY, headerKey, headerSize, S3: class { scope = 'test'; list() { calls.push('list'); return new Map(); } } },
+    './state.js': { openIndex: (_, scope) => {
+      if (app.indexes && !app.indexes.has(scope)) app.indexes.set(scope, new Map());
+      const records = app.indexes?.get(scope);
+      return {
+        load: () => new Map(records ?? app.baseline), loadDigests: () => new Map(), saveDigests() {},
+        save(changes) {
+          if (records) for (const [path, value] of changes) {
+            if (value === null) records.delete(path);
+            else records.set(path, value);
+          }
+        },
+        clear() { records?.clear(); }, close() {}
+      };
+    } },
     './ui.js': { SyncSettings: class {}, confirmSwitch: () => Boolean(app.approveSwitch),
       resolveSwitchConflicts: (_plugin, details) => app.resolveSwitch?.(details), preview: (...args) => {
       if (app.preview) return app.preview(...args);
@@ -324,7 +337,7 @@ test('仅同步所选插件不触碰笔记或首次同步标记，自动同步�
   plugin.unload();
 });
 
-test('加密设置只持久化标识，旧同步记录不触发上传，正确密码解锁后才允许同步', async () => {
+async function encryptedVault() {
   const { plugin, app, file, data } = await harness({});
   app.ready();
   const secrets = new Map(), objects = new Map();
@@ -354,6 +367,11 @@ test('加密设置只持久化标识，旧同步记录不触发上传，正确�
   saveSelection(app, scope, { enabled: false, ids: ['keep'] });
   const start = (value, enabled = true) => plugin.configure({ ...plugin.settings }, creds,
     { enabled, password: value, confirmation: value });
+  return { plugin, app, file, data, objects, secrets, password, scope, start };
+}
+
+test('加密设置只持久化标识，旧同步记录不触发上传，正确密码解锁后才允许同步', async () => {
+  const { plugin, app, file, data, objects, secrets, password, scope, start } = await encryptedVault();
   await start(password);
   const saved = app.loadLocalStorage('vault-s3-sync-settings');
   assert.match(saved.encryptionId, /^[a-f0-9]{64}$/);
@@ -436,5 +454,106 @@ test('加密设置只持久化标识，旧同步记录不触发上传，正确�
   assert.equal(plugin.pendingSwitch(), null);
   assert.deepEqual(new Uint8Array(objects.get(file.path)), new Uint8Array(data));
   assert.equal(new TextDecoder().decode(objects.get('云笺迁移备份/秘密（明文副本）.md')), '另一个版本');
+  plugin.unload();
+});
+
+test('已解锁但未首次同步的加密库从同一目标恢复记录，取消不写入，跳过的删除不会变下载', async () => {
+  const { plugin, app, data, file, password, scope, start, objects } = await encryptedVault();
+  const hash = await sha256(data);
+  const previous = new Map(['旧.md', '移动前.md', '编辑.md', '改过.md'].map(path => [path, { etag: 'plain', hash }]));
+  for (const path of ['旧.md', '编辑.md', '新增.md']) objects.set(path, data);
+  const moved = new Uint8Array([0, 1, 2]).buffer;
+  objects.set('移动前.md', moved);
+  previous.get('移动前.md').hash = await sha256(moved);
+  objects.set('改过.md', new Uint8Array([3, 4]).buffer);
+  app.approveSwitch = true;
+  await start(password);
+  const target = destination(plugin.settings).scope;
+  const current = new Map();
+  // Simulate a vault that enabled encryption with an older build, or joined
+  // an already migrated bucket on a second device.
+  app.indexes = new Map([[scope, previous], [target, current]]);
+  app.saveLocalStorage('vault-s3-sync-ready-' + target, null);
+  app.saveLocalStorage('vault-s3-sync-initialized-' + target, null);
+  const local = new Map([['移动后.md', moved], ['编辑.md', new Uint8Array([8, 9]).buffer]]);
+  app.vault.getFiles = () => [...local].map(([path, bytes]) =>
+    Object.assign(new file.constructor(), { path, stat: { size: bytes.byteLength, mtime: 2, ctime: 1 } }));
+  app.vault.getAbstractFileByPath = path => app.vault.getFiles().find(f => f.path === path);
+  plugin.local.read = path => local.get(path);
+  plugin.local.stamp = path => path;
+  const previews = [];
+  app.preview = (_, rows) => {
+    previews.push(Object.fromEntries(rows.map(r => [r.path, r.action])));
+    for (const row of rows) row.choice = 'skip';
+    return previews.length === 2 ? {} : null;
+  };
+  const before = new Map(objects);
+  await plugin.run(false);
+  assert.equal(previews.length, 0);
+  await plugin.run(true);
+  const expected = { '旧.md': 'deleteRemote', '新增.md': 'down', '改过.md': 'missing',
+    '移动前.md': 'moveSource', '移动后.md': 'move', '编辑.md': 'up' };
+  assert.deepEqual(previews[0], expected, plugin.summary);
+  assert.equal(current.size, 0);
+  assert.deepEqual(objects, before);
+  await plugin.run(true);
+  assert.deepEqual(previews[1], expected);
+  assert.equal(current.get('旧.md').etag, 'tag');
+  assert.equal(current.has('新增.md'), false);
+  assert.equal(previous.get('旧.md').etag, 'plain');
+  await plugin.run(true);
+  assert.deepEqual(previews[2], expected);
+  assert.deepEqual(objects, before);
+  plugin.unload();
+});
+
+test('同机加密和解密后立即预览沿用已核验记录，旧目标残留记录不能触发删除', async () => {
+  const { plugin, app, data, objects, password, scope, start } = await encryptedVault();
+  const hash = await sha256(data);
+  const previous = new Map([['旧.md', { etag: 'plain', hash }]]);
+  app.indexes = new Map([[scope, previous]]);
+  objects.set('旧.md', data);
+  objects.set('仅云端.md', data);
+  app.approveSwitch = true;
+  let actions;
+  app.preview = (_, rows) => { actions = Object.fromEntries(rows.map(r => [r.path, r.action])); return null; };
+  await start(password);
+  const target = destination(plugin.settings).scope;
+  await plugin.run(true);
+  assert.deepEqual(actions, { '旧.md': 'deleteRemote', '仅云端.md': 'down' }, plugin.summary);
+  assert.equal(app.indexes.get(target).get('旧.md').etag, 'tag');
+  app.saveLocalStorage('vault-s3-sync-ready-' + target, 2);
+  previous.set('仅云端.md', { etag: 'tag', hash });
+  await start('', false);
+  actions = null;
+  await plugin.run(true);
+  assert.deepEqual(actions, { '旧.md': 'deleteRemote', '仅云端.md': 'down' }, plugin.summary);
+  assert.equal(app.loadLocalStorage('vault-s3-sync-ready-' + scope), false);
+  plugin.unload();
+});
+
+test('迁移遗留明文时保留已有加密记录，已完成首次同步的目标不再回填旧明文记录', async () => {
+  const { plugin, app, data, objects, password, scope, start } = await encryptedVault();
+  const hash = await sha256(data);
+  objects.set('本地删除.md', data);
+  objects.set('仅云端.md', data);
+  app.approveSwitch = true;
+  await start(password);
+  const target = destination(plugin.settings).scope;
+  const current = new Map();
+  app.indexes = new Map([[scope, new Map([['仅云端.md', { hash, etag: 'old' }]])], [target, current]]);
+  app.saveLocalStorage('vault-s3-sync-ready-' + target, 2);
+  let actions;
+  app.preview = (_, rows) => { actions = Object.fromEntries(rows.map(r => [r.path, r.action])); return null; };
+  await plugin.run(true);
+  assert.equal(actions['仅云端.md'], 'down');
+  current.set('本地删除.md', { hash, etag: 'tag' });
+  objects.set('遗留.md', data);
+  await plugin.configure({ ...plugin.settings }, plugin.secrets(), { enabled: true, cleanup: true });
+  await plugin.run(true);
+  assert.deepEqual(actions, { '本地删除.md': 'deleteRemote', '仅云端.md': 'down', '遗留.md': 'down' });
+  current.clear();
+  await plugin.run(true);
+  assert.equal(actions['仅云端.md'], 'down');
   plugin.unload();
 });

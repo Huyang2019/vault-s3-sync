@@ -54,7 +54,7 @@ class Setting {
 for (const kind of ['Text', 'TextArea', 'Dropdown', 'Toggle', 'Button', 'ExtraButton']) {
   Setting.prototype['add' + kind] = function (init) {
     const field = {
-      inputEl: {}, extraSettingsEl: { setAttribute() {} },
+      inputEl: {}, buttonEl: { style: {} }, extraSettingsEl: { setAttribute() {} },
       setPlaceholder() { return this; }, setCta() { return this; }, setIcon() { return this; },
       setTooltip() { return this; }, options: [], addOption(value, label) { this.options.push(value); return this; },
       setButtonText(text) { this.text = text; return this; },
@@ -96,6 +96,72 @@ test('预览展示加密清单免下载数量，核对一致的项目不进入�
   assert.equal(plugin.dialog.execute.text, '确认完成');
   plugin.dialog.close();
   assert.equal(await result, null);
+});
+
+test('加密和明文同步预览共用分类、搜索、批量恢复、删除保护与版本选择', async () => {
+  for (const encrypted of [false, true]) {
+    const plugin = { settings: { deleteBatchLimit: 2 } };
+    const rows = [
+      { action: 'deleteRemote', path: '甲/旧.md', entry: {} },
+      { action: 'deleteRemote', path: '乙/旧.md', entry: {} },
+      { action: 'review', path: '核对.md', hash: 'hash' },
+      { action: 'conflict', path: '冲突.md' },
+      { action: 'merge', path: '合并.md', plan: { conflicts: 1 } },
+      { action: 'moveLocal', source: '原名.md', path: '新名.md' }
+    ];
+    const result = preview({}, rows, encrypted ? '🔒 端到端加密 · notes' : 'notes', plugin,
+      { hits: 0, reads: 1, digestMatches: encrypted ? 1 : 0 });
+    const page = plugin.dialog;
+    assert.deepEqual([...page.filters.keys()], ['', 'merge', 'conflict', 'review', 'deleteRemote', 'move']);
+    assert.deepEqual(page.list.children[2].fields[0].options, ['', 'skip', 'verify', 'up', 'down']);
+    assert.deepEqual(page.list.children[3].fields[0].options, ['', 'skip', 'up', 'down']);
+    assert.equal(page.list.children[4].fields[0].text, '逐处选择');
+    page.filters.get('deleteRemote').onclick();
+    page.input.change('甲/');
+    page.batchToggle.change(true);
+    findControl(page.contentEl, '恢复到本地')();
+    assert.equal(rows[0].choice, 'down');
+    assert.equal(rows[1].choice, '');
+    assert.equal(page.batchToggle.value, false);
+    page.close();
+    assert.equal(await result, null);
+  }
+});
+
+test('加密与明文预览批量选版跨页，按分类和路径生效，允许逐项修改及恢复保留两端', async () => {
+  for (const target of ['🔒 端到端加密 · notes', 'notes']) {
+    const plugin = { settings: { deleteBatchLimit: 10 } };
+    const rows = Array.from({ length: 42 }, (_, i) => ({ path: '项目/' + i, action: 'review', hash: 'hash' }));
+    rows.push({ path: '项目/冲突', action: 'conflict' }, { path: '其他/冲突', action: 'conflict', choice: 'skip' },
+      { path: '项目/超限', action: 'skip' }, { path: '项目/删除', action: 'deleteRemote' },
+      { path: '项目/受限', action: 'review', blocked: { down: '下载超限' } });
+    const approval = preview({}, rows, target, plugin, { hits: 0, reads: 0 });
+    const { filters, input, versionBulk, list, summary } = plugin.dialog;
+    const choose = text => versionBulk.fields.find(b => b.text === text).click();
+    input.change('项目/');
+    assert.match(versionBulk.desc, /43 个/);
+    choose('采用本地');
+    assert.ok(rows.slice(0, 43).every(row => row.choice === 'up'));
+    assert.deepEqual(rows.slice(43).map(row => row.choice), ['skip', undefined, '', undefined]);
+    assert.match(summary.text, /上传 43/);
+    filters.get('review').onclick();
+    list.children.at(-1).fields[1].click();
+    choose('采用云端');
+    assert.equal(list.children[0].fields[0].value, 'down');
+    assert.ok(rows.slice(0, 42).every(row => row.choice === 'down'));
+    assert.equal(rows[42].choice, 'up');
+    list.children[0].fields[0].change('verify');
+    assert.equal(rows[40].choice, 'verify');
+    filters.get('conflict').onclick();
+    choose('保留两端');
+    assert.equal(rows[42].choice, '');
+    assert.equal(rows[43].choice, 'skip');
+    assert.equal(rows[40].choice, 'verify');
+    filters.get('deleteRemote').onclick();
+    assert.equal(versionBulk.settingEl.style.display, 'none');
+    plugin.dialog.close();
+    assert.equal(await approval, null);
+  }
 });
 
 test('批量删除跳过、恢复或重新选择后仍须确认，预览和按钮同步更新数量', async () => {
@@ -345,23 +411,23 @@ test('执行同步位于文件列表和筛选前，本地移除可逐项跳过�
   assert.equal(await result, null);
 });
 
-test('手机待核对始终有选项，双向超限可打开设置，空目录不能误上传', async () => {
+test('手机待核对始终有选项，超限项自动跳过，空目录不能误上传', async () => {
   const plugin = { settings: { deleteBatchLimit: 10 }, manifest: { id: 'test' } };
   const events = [];
   const app = { setting: { open: () => events.push('open'), openTabById: id => events.push(id) } };
   const rows = [
-    { action: 'review', path: 'large', blocked: { up: '上限', down: '上限' } },
+    { action: 'skip', path: 'large', blocked: { up: '上限', down: '上限' } },
     { action: 'review', path: 'small', hash: 'hash' },
     { action: 'trashLocal', path: 'empty', folder: true }
   ];
   const result = preview(app, rows, '', plugin, { hits: 0, reads: 0 });
   const [large, small, empty] = plugin.dialog.list.children;
-  assert.deepEqual(large.fields.at(-1).options, ['', 'skip']);
+  assert.equal(large.fields.length, 0);
   assert.deepEqual(small.fields[0].options, ['', 'skip', 'verify', 'up', 'down']);
   assert.deepEqual(empty.fields[0].options, ['', 'skip']);
-  large.fields[0].click();
+  plugin.dialog.close();
   assert.equal(await result, null);
-  assert.deepEqual(events, ['open', 'test']);
+  assert.deepEqual(events, []);
 });
 
 test('设置页可搜索笔记查看历史，排除目录不出现在候选中', () => {
@@ -621,8 +687,11 @@ test('加密密码独立于连接设置，关闭或成功保存后清空，预�
   const root = tab.containerEl;
   const fields = root.children.flatMap(c => c.tag === 'div' ? c.children : [c]);
   const get = name => fields.find(c => c.name === name).fields[0];
+  const group = () => root.children.find(c => c.children?.some(row => row.name === '加密密码'));
   const toggle = get('端到端加密'), pwd = get('加密密码'), repeat = get('确认密码');
   toggle.change(true);
+  assert.equal(group().style.display, '');
+  assert.equal(group().children[1].settingEl.style.display, '');
   pwd.change(secret);
   toggle.change(false);
   assert.equal(pwd.value, '');
@@ -634,6 +703,16 @@ test('加密密码独立于连接设置，关闭或成功保存后清空，预�
   assert.equal(saved.encryption.password, secret);
   assert.ok(!JSON.stringify([saved.draft, saved.credentials]).includes(secret));
   assert.equal(pwd.value + repeat.value, '');
+  assert.equal(group().style.display, 'none');
+  findControl(root, '重新解锁')();
+  assert.equal(group().style.display, '');
+  assert.equal(group().children[1].settingEl.style.display, 'none');
+  pwd.change(secret);
+  findControl(root, '取消解锁')();
+  assert.equal(pwd.value, '');
+  assert.equal(group().style.display, 'none');
+  tab.display();
+  assert.equal(group().style.display, 'none');
   findControl(root, '同步已选插件')();
   assert.deepEqual(ran, [true, true]);
 });
@@ -643,10 +722,11 @@ test('模式切换列出目标和待处理文件，关闭窗口不会同意迁�
     source: new Map(Array.from({ length: 31 }, (_, i) => ['笔记' + i + '.md', { size: 42 }])) };
   const plugin = { app: {}, settings: { bucket: 'notes' }, secrets: () => ({}) };
   const confirm = module.exports.confirmSwitch;
-  const first = confirm(plugin, { ...plan, encrypt: true });
+  const first = confirm(plugin, { ...plan, encrypt: true, skipped: new Set(['笔记0.md']) });
   const content = plugin.dialog.contentEl;
   assert.equal(content.children[0].text, 'https://server/bucket/vault/');
-  assert.match(content.children[1].text, /31 个云端文件/);
+  assert.match(content.children[1].text, /30 个云端文件/);
+  assert.match(content.children[2].text, /自动跳过 1.*明文/);
   findControl(content, '下一页')();
   assert.equal(content.children.find(c => c.tag === 'div').children[0].children[0].name, '笔记30.md');
   plugin.dialog.close();
@@ -659,6 +739,8 @@ test('模式切换列出目标和待处理文件，关闭窗口不会同意迁�
 
   let pending = { encrypt: true }, called;
   plugin.pendingSwitch = () => pending;
+  let legacy = true;
+  plugin.hasLegacyPlaintext = async () => legacy;
   plugin.configure = (draft, secrets, options) => {
     called = options;
     pending = null;
@@ -668,11 +750,40 @@ test('模式切换列出目标和待处理文件，关闭窗口不会同意迁�
   tab.display();
   const toggle = tab.containerEl.children.find(c => c.name === '端到端加密').fields[0];
   assert.ok(toggle.value && toggle.disabled);
+  const migration = tab.containerEl.children.find(c => c.name === '切换未完成');
+  assert.equal(migration.settingEl.style.display, '');
   await findControl(tab.containerEl, '继续切换')();
   assert.ok(called.enabled && !called.cleanup);
   assert.equal(toggle.disabled, false);
+  await new Promise(setImmediate);
+  assert.equal(migration.settingEl.style.display, '');
+  legacy = false;
   await findControl(tab.containerEl, '迁移遗留明文')();
   assert.ok(called.cleanup);
+  await new Promise(setImmediate);
+  assert.equal(migration.settingEl.style.display, 'none');
+});
+
+test('旧明文入口仅在当前已加密目标查到遗留文件时显示', async () => {
+  let finish;
+  const plugin = { settings: { bucket: 'notes', encryptionId: 'a'.repeat(64) }, secrets: () => ({}),
+    hasLegacyPlaintext: () => new Promise(resolve => { finish = resolve; }) };
+  const tab = new SyncSettings({}, plugin);
+  tab.display();
+  const migration = tab.containerEl.children.find(c => c.name === '旧明文文件');
+  const toggle = tab.containerEl.children.find(c => c.name === '端到端加密').fields[0];
+  assert.equal(migration.settingEl.style.display, 'none');
+  toggle.change(false);
+  finish(true);
+  await new Promise(setImmediate);
+  assert.equal(migration.settingEl.style.display, 'none');
+  toggle.change(true);
+  assert.equal(migration.settingEl.style.display, '');
+  tab.display();
+  const current = tab.containerEl.children.find(c => c.name === '旧明文文件');
+  finish(false);
+  await new Promise(setImmediate);
+  assert.equal(current.settingEl.style.display, 'none');
 });
 
 test('迁移冲突跨页批量处理，保留手动合并，默认跳过，按筛选撤销且不选超限项', async () => {

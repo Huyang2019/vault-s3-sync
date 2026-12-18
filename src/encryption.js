@@ -1,11 +1,10 @@
 import { aessiv } from '@noble/ciphers/aes.js';
-import { ENCRYPTED_PREFIX, PLUGIN_PREFIX, SWITCH_KEY, sha256 } from './s3.js';
+import { ENCRYPTED_PREFIX, PLUGIN_PREFIX, SWITCH_KEY, PLAIN_KEY, headerKey, headerSize, sha256 } from './s3.js';
 
-const headerKey = ENCRYPTED_PREFIX + '0-key';
 const manifestKey = ENCRYPTED_PREFIX + 'digests-v1';
 const manifestLimit = 16 * 1024 * 1024;
 const objects = ENCRYPTED_PREFIX + 'objects/';
-export { headerKey, manifestKey, objects };
+export { headerKey, headerSize, manifestKey, objects };
 const packages = objects + 'p/';
 const notes = objects + 'n/';
 const encoder = new TextEncoder();
@@ -15,7 +14,6 @@ const encode = bytes => btoa(String.fromCharCode(...bytes)).replaceAll('+', '-')
 const decode = text => Uint8Array.from(atob(text.replaceAll('-', '+').replaceAll('_', '/')), c => c.charCodeAt(0));
 const aes = bytes => crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, ['encrypt', 'decrypt']);
 const params = (iv, name) => ({ name: 'AES-GCM', iv, additionalData: encoder.encode('yunjian-v1/' + name) });
-export const headerSize = 16 + 12 + 32 + 16; // salt, wrapping IV, wrapped random master key, tag
 const overhead = 12 + 8 + 16; // IV, encrypted modification time, tag
 // Large plugin packages have an independently readable manifest tail.
 // Authenticate its exact ciphertext in the main part to prevent splicing.
@@ -27,6 +25,7 @@ const keyName = id => 'yunjian-e2ee-' + id.slice(0, 32);
 async function readHeader(raw, migrating = false) {
   const page = await raw.page(null, '1', migrating ? headerKey : ENCRYPTED_PREFIX);
   if (!migrating && page.files.has(SWITCH_KEY)) throw Error('此目录正在切换加密模式，请先在发起设备上继续切换。');
+  if (!migrating && page.files.has(PLAIN_KEY)) throw Error('此目录已转为明文同步，请关闭端到端加密。');
   const item = page.files.get(headerKey);
   if (!item && !page.files.size && !page.next) return null;
   if (!item || item.size !== headerSize) throw Error('加密信息缺失或损坏，已暂停同步。');
@@ -194,7 +193,7 @@ class EncryptedRemote {
     return this.decodeListing(files, beforePage, pluginsOnly, scan);
   }
   async decodeListing(files, beforePage, pluginsOnly = false, scan) {
-    if (!this.migrating && files.has(SWITCH_KEY)) throw Error('云端正在切换加密模式，请稍后再试。');
+    if (!this.migrating && (files.has(SWITCH_KEY) || files.has(PLAIN_KEY))) throw Error('云端正在切换加密模式，请稍后再试。');
     if (!pluginsOnly) {
       this.files.clear();
       this.fullListing = true;
@@ -281,7 +280,7 @@ class EncryptedRemote {
   }
   async assertMode() {
     const { files } = await this.raw.page(null, '1', ENCRYPTED_PREFIX);
-    if (files.has(SWITCH_KEY) || files.get(headerKey)?.etag !== this.header.etag) {
+    if (files.has(SWITCH_KEY) || files.has(PLAIN_KEY) || files.get(headerKey)?.etag !== this.header.etag) {
       throw Error('云端正在切换或已更改加密模式，已暂停同步。');
     }
   }

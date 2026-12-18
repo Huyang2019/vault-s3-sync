@@ -7,6 +7,10 @@ const PROBE_DIR = '.vault-s3-sync/';
 export const ENCRYPTED_PREFIX = PROBE_DIR + 'e2ee-v1/';
 // Sort before 0-key so older clients also refuse to open a partial vault.
 export const SWITCH_KEY = ENCRYPTED_PREFIX + '-switch-v1';
+// Ordered after the switch lock and before the header. Older clients fail closed.
+export const PLAIN_KEY = ENCRYPTED_PREFIX + '-z-plain-v1';
+export const headerKey = ENCRYPTED_PREFIX + '0-key';
+export const headerSize = 16 + 12 + 32 + 16; // salt, wrapping IV, wrapped random master key, tag
 export const PLUGIN_PREFIX = PROBE_DIR + 'plugins-v1/';
 const WRITE_PROBE = PROBE_DIR + 'probe-v1';
 const PROBE_MISMATCH = '"vault-s3-sync-invalid-etag"';
@@ -140,13 +144,17 @@ export class S3 {
   async listPages(beforePage, subdir, requirePlain) {
     const files = new Map();
     const seen = new Set();
-    let token;
+    let token, retainedCiphertext = false;
     do {
       if (beforePage) await beforePage(files.size);
       const page = await this.page(token, '1000', subdir);
       for (const [path, item] of page.files) {
         if (requirePlain && path === SWITCH_KEY) throw Error('此目录正在切换加密模式，请先在发起设备上继续切换。');
-        if (requirePlain && path.startsWith(ENCRYPTED_PREFIX)) throw Error('此目录已加密，请在端到端加密设置中解锁。');
+        if (requirePlain && path.startsWith(ENCRYPTED_PREFIX)) {
+          if (!retainedCiphertext) await this.checkPlainMarker(path === PLAIN_KEY && item);
+          retainedCiphertext = true;
+          continue;
+        }
         files.set(path, item);
       }
       token = page.next;
@@ -159,7 +167,16 @@ export class S3 {
   async assertPlain() {
     const page = await this.page(null, '1', ENCRYPTED_PREFIX);
     if (page.files.has(SWITCH_KEY)) throw Error('此目录正在切换加密模式，请先在发起设备上继续切换。');
-    if (page.files.size || page.next) throw Error('此目录已加密，请在端到端加密设置中解锁。');
+    if (page.files.size || page.next) await this.checkPlainMarker(page.files.get(PLAIN_KEY));
+  }
+
+  async checkPlainMarker(marker) {
+    if (marker?.size !== 64) throw Error('此目录已加密，请在端到端加密设置中解锁。');
+    const header = (await this.page(null, '1', headerKey)).files.get(headerKey);
+    if (header?.size !== headerSize ||
+        new TextDecoder().decode(await this.get(PLAIN_KEY, marker)) !== await sha256(await this.get(headerKey, header))) {
+      throw Error('无法核验明文模式标记，已暂停同步。');
+    }
   }
 
   async get(path, item) {

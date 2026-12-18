@@ -448,7 +448,24 @@ test('分别使用上传和下载上限，边界文件可传输，超限新增�
   assert.deepEqual(reads, ['update-with-large-remote', 'upload-at-limit']);
 });
 
-test('同尺寸分片对象超限时仍标为待核对，有匹配的缓存时可识别两端一致', async () => {
+test('单向超限的冲突自动跳过，同批后续文件继续上传和下载', async () => {
+  const large = 'x'.repeat(MIB + 1);
+  const local = device({ a: large, b: 'local', c: 'upload' }), cloud = service(), base = new Map();
+  await cloud.put('a', bytes('cloud'));
+  await cloud.put('b', bytes(large));
+  await cloud.put('d', bytes('download'));
+  const rows = await planSync(local, cloud, base, undefined, undefined, { uploadLimitMiB: 1, downloadLimitMiB: 1 });
+  assert.deepEqual(rows.map(row => row.action), ['skip', 'skip', 'up', 'down']);
+  const counts = await apply(rows, local, cloud, base);
+  assert.equal(counts.skip, 2);
+  assert.deepEqual([...base.keys()].sort(), ['c', 'd']);
+  assert.deepEqual(cloud.data.get('c').bytes, bytes('upload'));
+  assert.deepEqual(local.content.get('d'), bytes('download'));
+  assert.deepEqual(cloud.data.get('a').bytes, bytes('cloud'));
+  assert.deepEqual(local.content.get('b'), bytes('local'));
+});
+
+test('同尺寸分片对象超限时自动跳过，有匹配的缓存时可识别两端一致', async () => {
   const local = device(), cloud = service();
   const sizes = new Map([
     ['cold.mov', 431 * MIB], ['small-enough-to-upload.mov', 135 * MIB], ['verified.mov', 450 * MIB]
@@ -467,15 +484,15 @@ test('同尺寸分片对象超限时仍标为待核对，有匹配的缓存时�
   const cached = new DigestCache(new Map([['verified.mov', { stamp: 'verified.mov', size: sizes.get('verified.mov'), hash, md5 }]]));
   const policy = { uploadLimitMiB: 420, downloadLimitMiB: 128 };
   const rows = await planSync(local, cloud, new Map(), undefined, cached, policy);
-  assert.deepEqual(rows.map(row => row.action), ['review', 'review', 'same']);
+  assert.deepEqual(rows.map(row => row.action), ['skip', 'skip', 'same']);
   assert.deepEqual(reads, ['small-enough-to-upload.mov']);
-  assert.match(rows[0].reason, /431 MiB.*分片上传.*420 MiB 上传上限.*128 MiB 下载上限/);
-  assert.match(rows[1].reason, /135 MiB.*分片上传.*128 MiB 下载上限/);
+  assert.match(rows[0].reason, /431 MiB.*420 MiB 上传上限.*128 MiB 下载上限/);
+  assert.match(rows[1].reason, /135 MiB.*128 MiB 下载上限/);
   assert.equal(rows[2].hash, hash);
   cloud.get = async () => assert.fail('待核对文件默认保留两端');
   const counts = await apply(rows, local, cloud, new Map());
-  assert.equal(counts.review, 2);
-  assert.equal(counts.skip, 0);
+  assert.equal(counts.review, 0);
+  assert.equal(counts.skip, 2);
 });
 
 test('OSS 核对超限分片对象后保存基线，下一轮复用结果且无需传输', async () => {
@@ -543,7 +560,7 @@ test('OSS 校验值缺失或不同时保留现有副本，移动端避免整块�
   cloud.get = cloud.put = cloud.remove = async () => assert.fail('未知或冲突的对象默认保留两端');
   const base = new Map();
   const rows = await planSync(local, cloud, base);
-  assert.deepEqual(rows.map(row => row.action), ['conflict', 'review', 'review']);
+  assert.deepEqual(rows.map(row => row.action), ['conflict', 'review', 'skip']);
   assert.match(rows[0].reason, /CRC-64 校验值不同/);
   assert.deepEqual(head, ['different.mov', 'missing-crc.mov']);
   await apply(rows, local, cloud, base);
@@ -568,12 +585,13 @@ test('下载可处理超过上传上限的本地旧文件，超限的云端备�
     ['deleted-local', { hash: 'previous', etag: '"unchanged"' }]
   ]);
   const rows = await planSync(local, cloud, base, undefined, undefined, { uploadLimitMiB: 1, downloadLimitMiB: 2 });
-  assert.deepEqual(rows.map(row => row.action), ['down', 'conflict', 'skip']);
-  assert.match(rows[1].blocked.up, /备份云端文件/);
+  assert.deepEqual(rows.map(row => row.action), ['down', 'skip', 'skip']);
+  assert.match(rows[1].reason, /下载上限/);
   assert.match(rows[2].blocked.down, /下载上限/);
   rows[1].choice = 'up';
   cloud.get = async () => assert.fail('超限时不读取云端数据');
-  await assert.rejects(apply([rows[1]], local, cloud, base), /备份云端文件.*下载上限/);
+  assert.equal((await apply([rows[1]], local, cloud, base)).skip, 1);
+  assert.equal(base.get('conflict').hash, 'previous');
 });
 
 test('仅预览也可复用持久摘要，云端清单每轮刷新，只重读改动和新增文件', async () => {

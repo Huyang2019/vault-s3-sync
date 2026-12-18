@@ -3,9 +3,9 @@ import { isHistoryPath, isCanvas } from './history.js';
 import { noteText, commitNote } from './merge.js';
 import { S3, sha256, destination, PLUGIN_PREFIX } from './s3.js';
 import { openRemote, setupEncryption } from './encryption.js';
-import { planSwitch, runSwitch } from './migration.js';
+import { hasLegacyPlaintext, planSwitch, runSwitch } from './migration.js';
 import { pluginCatalog, readSelection, saveSelection, planPlugins, applyPlugins } from './plugins.js';
-import { MIB, DEFAULT_LIMIT_MIB, DEFAULT_DELETE_BATCH_LIMIT, validLimitMiB, validDeleteBatchLimit, compileExclusions, pathIssue, planSync, applyPlan } from './sync.js';
+import { MIB, DEFAULT_LIMIT_MIB, DEFAULT_DELETE_BATCH_LIMIT, validLimitMiB, validDeleteBatchLimit, compileExclusions, pathIssue, carryBaselines, planSync, applyPlan } from './sync.js';
 import { LocalVault } from './local.js';
 import { openIndex, forgetMatchingBaselines } from './state.js';
 import { DigestCache } from './digests.js';
@@ -138,12 +138,23 @@ export default class VaultS3Sync extends Plugin {
     try { return this.app.loadLocalStorage(switchKey(settings)); }
     catch { return; }
   }
+  async hasLegacyPlaintext(active) {
+    return hasLegacyPlaintext(this.client(), this.local.configDir, () => !this.stopped && active());
+  }
+  async previousSync(settings) {
+    const { scope } = destination(settings);
+    const time = this.app.loadLocalStorage(NS + 'ready-' + scope);
+    if (!time) return;
+    const index = await openIndex(this.vaultId, scope);
+    try { return { time, baseline: await index.load() }; }
+    finally { index.close(); }
+  }
   async switchMode(raw, draft, encryption, pinned, pending) {
     const options = { ...encryption, encrypt: encryption.enabled, pinned, configDir: this.local.configDir,
       limitMiB: Math.min(draft.uploadLimitMiB, draft.downloadLimitMiB) };
     const plan = await planSwitch(raw, this.app.secretStorage, options, pending);
     if (this.stopped) throw Error('插件已停用。');
-    if (!pending && !plan.source.size && options.encrypt) {
+    if (!pending && !plan.source.size && options.encrypt && !plan.plainMarker) {
       if (encryption.cleanup) throw Error('未找到需要迁移的旧明文文件。');
       return { id: plan.id || await setupEncryption(raw, this.app.secretStorage, encryption.password, encryption.confirmation) };
     }
@@ -227,12 +238,27 @@ export default class VaultS3Sync extends Plugin {
         if (secrets[field] || this.app.secretStorage.getSecret(NS + id)) this.app.secretStorage.setSecret(NS + id, secrets[field] || '');
       }
       if (switched?.token) {
-        // The previous mode may have been used months ago. Its deletion
-        // baselines must not be applied to newly converted cloud-only files.
         const scope = destination(draft).scope;
+        const wasReady = this.app.loadLocalStorage(NS + 'ready-' + scope);
         this.app.saveLocalStorage(NS + 'ready-' + scope, false);
-        const index = await openIndex(this.vaultId, scope);
-        try { await index.clear(); } finally { index.close(); }
+        // Cleaning up legacy plaintext leaves the active encrypted index
+        // intact. On a mode change, discard stale destination records and
+        // carry only original paths from this vault and this exact target.
+        if (!sameTarget || pinned !== draft.encryptionId) {
+          const next = new Map();
+          const previous = sameTarget && switched.versions && await this.previousSync(this.settings);
+          if (previous) carryBaselines(next, previous.baseline, switched.versions);
+          const index = await openIndex(this.vaultId, scope);
+          try {
+            await index.clear();
+            if (next.size) await index.save(next);
+          } finally { index.close(); }
+        }
+        // Even an empty initialized index is authoritative. In particular,
+        // cleaning up a vault with no synced files must not revive old paths.
+        if (draft.encryptionId && (wasReady || !sameTarget || !pinned)) {
+          this.app.saveLocalStorage(NS + 'initialized-' + scope, true);
+        }
         this.scan.reset();
       }
       this.app.saveLocalStorage(NS + 'settings', draft);
@@ -244,6 +270,8 @@ export default class VaultS3Sync extends Plugin {
           try { await journal.clear(); } finally { journal.close(); }
         } catch { new Notice('切换已完成，未能清空本机临时校验记录。'); }
         new Notice('已切换到' + (draft.encryptionId ? '端到端加密' : '明文同步') + '，共核验 ' + switched.count + ' 个云端文件。');
+        if (switched.skipped) new Notice('已自动跳过 ' + switched.skipped + ' 个超限文件。' +
+          (draft.encryptionId ? '这些文件仍以明文保存在云端。' : '这些文件仍为密文，请保管原加密密码。'), 12000);
         if (switched.warning) new Notice(switched.warning, 10000);
       }
       if ((!pinned && draft.encryptionId) || (pinned && !draft.encryptionId && sameTarget)) {
@@ -438,16 +466,24 @@ export default class VaultS3Sync extends Plugin {
       const cache = new DigestCache();
       const local = this.local;
       const progress = this.progress.job;
-      let rows = [], baseline;
+      let rows = [], baseline, previous;
       if (pluginsOnly) {
         pluginEntries = await remote.list(done => progress.step({ stage: 'list', done }), PLUGIN_PREFIX);
       } else {
         index = await openIndex(this.vaultId, remote.scope);
         baseline = await index.load();
+        // Another device (or an older build) may have done the conversion.
+        // Reconstruct the first preview in memory, never from the digest
+        // cache alone. A cancelled preview must not enable automatic sync.
+        if (manual && remote.encrypted && !lastSync && !baseline.size &&
+            !this.app.loadLocalStorage(NS + 'initialized-' + remote.scope)) {
+          previous = await this.previousSync({ ...this.settings, encryptionId: undefined });
+        }
+        const since = lastSync || previous?.time;
         try {
           rows = await planSync(local, remote, baseline, active, cache,
             { ...this.settings, manual, progress, scan: this.scan, loadDigests: index.loadDigests,
-              pluginEntries, lastSync: Number.isFinite(lastSync) ? lastSync : 0 });
+              pluginEntries, previousBaseline: previous?.baseline, lastSync: Number.isFinite(since) ? since : 0 });
         } finally { await index.saveDigests(cache.changes); }
         active();
         this.placeholders?.update(rows, remote.scope);
@@ -479,6 +515,7 @@ export default class VaultS3Sync extends Plugin {
       }
       active();
       this.status?.setText('云笺 · 正在同步');
+      if (previous && baseline.size) await index.save(baseline);
       let packageSummary = '';
       if (plugins.length) {
         const { up, down } = await applyPlugins(this, remote, plugins, active, activity.record);
