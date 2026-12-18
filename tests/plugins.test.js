@@ -221,6 +221,60 @@ test('云端未安装排在本机插件前，超限、读取失败或 ID 不匹�
   const result = await pluginCatalog(d.local, s.remote, [], 3);
   assert.deepEqual(result.items.map(item => item.id), ['large','mismatch','unreadable',id]);
   assert.ok(result.items.slice(0,3).every(item => !item.name && item.cloud));
-  assert.equal(reads.length, 2);
+  assert.equal(reads.length, 3);
+  assert.equal(result.items.at(-1).cloudVersion, '1');
   assert.ok(!reads.some(path => path.includes('large')));
+});
+
+test('已安装插件显示双方版本，云端元数据按目标和版本复用，手机提示不兼容', async () => {
+  const d = device(), s = service();
+  d.local.mobile = true;
+  d.set(program('1'));
+  s.publish(program('2'));
+  let requests = 0;
+  s.remote.pluginTail = path => { requests++; return s.objects.get(path); };
+  const read = async () => (await pluginCatalog(d.local, s.remote, [], 3, d.app)).items[0];
+  assert.equal((await read()).version, '1');
+  assert.equal((await read()).cloudVersion, '2');
+  assert.equal(requests, 1);
+  s.publish({ ...program('3'), 'manifest.json': '{"id":"example","name":"示例","version":"3","isDesktopOnly":true}' });
+  assert.equal((await read()).cloudVersion, '3');
+  assert.match((await read()).blocked, /桌面/);
+  assert.equal(requests, 2);
+  s.remote.scope = 'another';
+  await read();
+  assert.equal(requests, 3);
+});
+
+test('仅云端变动可批量更新，双方均有变动仍交给用户处理', async () => {
+  const d = device(), s = service();
+  d.set(program('1'));
+  await s.apply(d, await s.plan(d));
+  s.publish(program('2'));
+  const [update] = await s.plan(d);
+  assert.equal(update.cloudChanged, true);
+  assert.equal(update.choice, 'skip');
+  d.set(program('3'));
+  const [conflict] = await s.plan(d);
+  assert.ok(!conflict.cloudChanged);
+  assert.equal(conflict.choice, 'skip');
+});
+
+test('预览后只复核云端版本即可安装，发生并发更新时拒绝使用预览缓存', async () => {
+  const d = device(), s = service();
+  s.remote.assertVersion = (k, entry) => {
+    s.calls.push('head');
+    if (s.entries.get(k)?.etag !== entry.etag) throw Error('云端已变化');
+  };
+  s.publish(program('1'));
+  const rows = await s.plan(d);
+  rows[0].choice = 'down';
+  await s.apply(d, rows);
+  assert.deepEqual(s.calls, ['put', 'get', 'head']);
+  s.publish(program('2'));
+  const update = await s.plan(d);
+  update[0].choice = 'down';
+  s.publish(program('3'));
+  await assert.rejects(s.apply(d, update), /云端已变化/);
+  assert.equal(d.files.get(dir + id + '/main.js'), '// 程序 1');
 });

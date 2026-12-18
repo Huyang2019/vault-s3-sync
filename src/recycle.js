@@ -27,5 +27,7 @@ export async function restoreDeletedNote({ note, bytes }, local, remote, index, 
     await index.save(new Map([[path, null]]));
     throw Error('OSS 已恢复，本地未写入。' + error.message);
   }
-  await index.save(new Map([[path, { hash, etag }]]));
+  const changes = new Map([[path, { hash, etag }]]);
+  await index.save(changes);
+  await remote.publishDigests?.(changes, active);
 }

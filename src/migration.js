@@ -1,0 +1,374 @@
+import { ENCRYPTED_PREFIX, PLUGIN_PREFIX, SWITCH_KEY, sha256 } from './s3.js';
+import { headerKey, headerSize, manifestKey, objects, encryptedPath, openRemote, setupEncryption } from './encryption.js';
+import { MIB, pathIssue, fold } from './sync.js';
+import { noteText } from './merge.js';
+
+const archiveKey = id => '.vault-s3-sync/retired-keys-v1/' + id;
+const pluginPath = path => path.startsWith(PLUGIN_PREFIX) &&
+  /^[a-zA-Z0-9][a-zA-Z0-9_.-]*\.json$/.test(path.slice(PLUGIN_PREFIX.length));
+const same = (a, b) => a && b && a.size === b.size && a.etag === b.etag;
+const changed = () => Error('云端文件或切换状态已变化，请重新检查后继续。');
+const encoder = new TextEncoder();
+const marker = task => new TextEncoder().encode(JSON.stringify([task.token, task.id, task.encrypt])).buffer;
+
+function plainFiles(inventory, configDir) {
+  const files = new Map();
+  for (const [path, item] of inventory) {
+    if (pluginPath(path) || !pathIssue(path, configDir)) files.set(path, item);
+  }
+  return files;
+}
+
+async function checkLock(raw, lock, task) {
+  if (!lock) return;
+  if (!task || lock.size !== marker(task).byteLength ||
+      await sha256(await raw.get(SWITCH_KEY, lock)) !== await sha256(marker(task))) {
+    throw Error('此目录有其他切换任务，请回到发起设备继续。');
+  }
+}
+
+async function checkArchive(raw, inventory, id) {
+  const key = archiveKey(id), item = inventory.get(key);
+  if (!item || item.size !== headerSize || await sha256(await raw.get(key, item)) !== id) {
+    throw Error('无法核验已归档的密钥文件，已暂停切换。');
+  }
+  return item;
+}
+
+function checkNamespace(inventory) {
+  for (const key of inventory.keys()) {
+    if (key.startsWith(ENCRYPTED_PREFIX) && !key.startsWith(objects) &&
+        key !== headerKey && key !== SWITCH_KEY && key !== manifestKey) {
+      throw Error('发现无法识别的加密对象，已暂停切换。请核对云笺版本。');
+    }
+  }
+}
+
+// Preview is read-only on the bucket. The full inventory is available only
+// here; ordinary plaintext sync must never accept an encrypted namespace.
+export async function planSwitch(raw, storage, options, pending) {
+  const { encrypt, pinned, password, confirmation, configDir, limitMiB } = options;
+  const inventory = await raw.listForMigration();
+  const lock = inventory.get(SWITCH_KEY);
+  if (pending && (pending.encrypt !== encrypt || (pinned && pending.id !== pinned))) {
+    throw Error('请先完成上次的加密模式切换。');
+  }
+  await checkLock(raw, lock, pending);
+  checkNamespace(inventory);
+  const header = inventory.get(headerKey);
+  let id = pending?.id || pinned;
+  let secure;
+  if (header) {
+    if (password) id = await setupEncryption(raw, storage, password, confirmation, id, true);
+    if (!id) throw Error('此目录已加密，请输入加密密码。');
+    secure = await openRemote(raw, storage, id, false, true);
+    if (!same(header, secure.header)) throw changed();
+  } else {
+    if ([...inventory.keys()].some(k => k.startsWith(ENCRYPTED_PREFIX) && k !== SWITCH_KEY)) throw changed();
+    if (!encrypt && id) await checkArchive(raw, inventory, id);
+    else if (!encrypt || id || lock) throw Error('加密信息缺失，已暂停切换。');
+  }
+  const plain = plainFiles(inventory, configDir);
+  const encrypted = secure ? await secure.decodeListing(inventory) : new Map();
+  for (const path of encrypted.keys()) {
+    if (!pluginPath(path) && pathIssue(path, configDir)) throw Error('无法安全迁移此加密路径 · ' + path);
+  }
+  const source = encrypt ? plain : encrypted;
+  const target = encrypt ? encrypted : plain;
+  for (const [path, item] of source) {
+    if (encrypt) {
+      try { encryptedPath(raw.prefix, path); }
+      catch (error) { throw Error(path + ' · ' + error.message); }
+    }
+    if (!target.has(path) && item.size > limitMiB * MIB) throw Error(path + ' · 超过传输上限，请调高上传和下载上限后继续。');
+  }
+  return { raw, storage, secure, id, lock, pending, encrypt, configDir, source, target };
+}
+
+async function verifyPair(path, bytes, to, item, existing = false) {
+  const copy = await to.get(path, item);
+  const hash = await sha256(bytes);
+  if (copy.byteLength !== bytes.byteLength || await sha256(copy) !== hash) {
+    if (existing) return null;
+    throw Error('新写入的副本回读内容不同，已保留原件并暂停切换。');
+  }
+  return { size: bytes.byteLength, etag: item.etag, hash };
+}
+
+// Keep copies in the destination's normal, syncable file namespace. A
+// duplicate plugin package must never appear as another installable plugin.
+async function copyName(path, side, beside, plan, occupied) {
+  const plugin = pluginPath(path);
+  const relative = plugin ? '插件包/' + path.slice(PLUGIN_PREFIX.length) : path;
+  const label = side === 'plain' ? '明文' : '加密';
+  const slash = relative.lastIndexOf('/'), dot = relative.lastIndexOf('.');
+  const ext = dot > slash ? relative.slice(dot) : '';
+  let base = (beside && !plugin ? '' : '云笺迁移备份/') + relative.slice(0, relative.length - ext.length);
+  const fits = name => {
+    if (pathIssue(name, plan.configDir)) return false;
+    if (!plan.encrypt) return encoder.encode(plan.raw.prefix + name).length <= 1024;
+    try { encryptedPath(plan.raw.prefix, name); return true; } catch { return false; }
+  };
+  for (let i = 1; ; i++) {
+    let name = base + '（' + label + '副本' + (i === 1 ? '' : ' ' + i) + '）' + ext;
+    if (!fits(name)) {
+      base = '云笺迁移备份/' + (await sha256(encoder.encode(path))).slice(0, 16);
+      name = base + '-' + label + '-' + i + ext;
+      if (!fits(name)) throw Error('副本路径过长，请缩短文件名。');
+    }
+    const key = fold(name);
+    if (!occupied.files.has(key) && !occupied.dirs.has(key)) {
+      for (let pos = key.indexOf('/'); pos >= 0; pos = key.indexOf('/', pos + 1)) {
+        const parent = key.slice(0, pos);
+        if (occupied.files.has(parent)) throw Error('副本目录被同名文件占用 · ' + parent);
+        occupied.dirs.add(parent);
+      }
+      occupied.files.add(key);
+      return name;
+    }
+  }
+}
+
+function checkCopies(receipt, inventory) {
+  for (const copy of receipt?.copies || []) {
+    if (!same(inventory.get(copy.path), copy)) throw Error(copy.path + ' · 已校验的迁移副本发生变化，已暂停切换。');
+  }
+}
+
+async function assertCopies(to, copies) {
+  for (const copy of copies || []) await to.assertVersion(copy.path, copy);
+}
+
+// The journal stores versions, digests and copy names, never note text.
+// Record the intended hash before replacing the destination so that a lost
+// PUT response can be recovered without asking for a merge a second time.
+async function resolveConflict(ctx, row, decision) {
+  const { plan, from, to, guard, journal, done, occupied, limit } = ctx;
+  const { path, canMerge } = row;
+  const item = plan.source.get(path), other = plan.target.get(path);
+  const sourceSide = plan.encrypt ? 'plain' : 'encrypted';
+  const targetSide = plan.encrypt ? 'encrypted' : 'plain';
+  const { choice } = decision;
+  if (!['both', sourceSide, targetSide, 'merge'].includes(choice) ||
+      (choice === 'merge' && (!canMerge || typeof decision.text !== 'string'))) throw changed();
+  await guard();
+  const source = await from.get(path, item), target = await to.get(path, other);
+  const merged = choice === 'merge' && encoder.encode(decision.text).buffer;
+  if (merged && merged.byteLength > limit) throw Error('合并结果超过传输上限。');
+  const copies = [...(done.get(path)?.copies || [])];
+  const backup = async (bytes, side) => {
+    const hash = await sha256(bytes);
+    if (copies.some(copy => copy.hash === hash && copy.size === bytes.byteLength)) return;
+    const name = await copyName(path, side, choice === 'both', plan, occupied);
+    const writing = { path: name, hash, size: bytes.byteLength };
+    await journal.save(new Map([[path, { copies, writing }]]));
+    await guard();
+    const etag = await to.put(name, bytes);
+    const receipt = await verifyPair(name, bytes, to, { etag, size: bytes.byteLength });
+    copies.push({ path: name, ...receipt });
+    await journal.save(new Map([[path, { copies }]]));
+  };
+  if (choice !== sourceSide) await backup(source, sourceSide);
+  if (choice === sourceSide || merged) await backup(target, targetSide);
+  if (choice === 'both' || choice === targetSide) {
+    return { etag: other.etag, size: other.size, hash: await sha256(target), copies, source: item };
+  }
+  const bytes = merged || source;
+  const intent = { copies, source: item, expected: await sha256(bytes) };
+  await journal.save(new Map([[path, intent]]));
+  await guard();
+  await from.assertVersion(path, item);
+  await assertCopies(to, copies);
+  ctx.active();
+  const etag = await to.put(path, bytes, other);
+  const receipt = await verifyPair(path, bytes, to, { etag, size: bytes.byteLength });
+  return { ...receipt, copies, source: item };
+}
+
+// The active key must remain available until all ciphertext is gone. Keep
+// its password-wrapped bytes for versioned backups outside the active space.
+async function retireKey(raw, inventory, id, guard) {
+  const header = inventory.get(headerKey);
+  const key = archiveKey(id);
+  if (!inventory.has(key) && header) {
+    const data = await raw.get(headerKey, header);
+    if (await sha256(data) !== id) throw changed();
+    const etag = await raw.put(key, data);
+    inventory.set(key, { etag, size: data.byteLength });
+  }
+  const archive = await checkArchive(raw, inventory, id);
+  const digest = inventory.get(manifestKey);
+  if (digest) await raw.remove(manifestKey, digest, guard);
+  if (header) await raw.remove(headerKey, header, async () => {
+    await raw.assertVersion(key, archive);
+    await guard();
+  });
+}
+
+export async function runSwitch(plan, options, hooks) {
+  const { raw, storage, encrypt, pending, source, target, configDir } = plan;
+  const { active, progress, remember, journal } = hooks;
+  let { secure, id, lock } = plan;
+  if (pending && pending.token !== hooks.token) throw changed();
+  const done = await journal.load();
+  const completed = [...done.keys()].filter(path => !source.has(path)).length;
+  const total = completed + source.size;
+  if (pending && total < pending.total) throw changed();
+  for (const [path, entry] of done) {
+    checkCopies(entry, target);
+    if (!source.has(path) && !same(target.get(path), entry)) throw Error(path + ' · 已校验的目标发生变化，已暂停切换。');
+  }
+  let count = completed;
+  const step = async (path, action) => {
+    await progress.step({ stage: 'switch', action, path, done: count, total });
+    active();
+  };
+  active();
+  if (!pending && !source.size && !encrypt && !secure) return { id, count };
+  // Fail before creating a key or a lock on services without safe deletion.
+  await raw.prepareDelete();
+  active();
+  if (encrypt && !secure) {
+    id = await setupEncryption(raw, storage, options.password, options.confirmation);
+  } else await raw.verifyWrites();
+  const task = { token: hooks.token, id, encrypt, total };
+  await remember(task);
+  active();
+  if (encrypt && !secure) secure = await openRemote(raw, storage, id, false, true);
+  active();
+  if (!lock) {
+    const data = marker(task);
+    lock = { etag: await raw.put(SWITCH_KEY, data), size: data.byteLength };
+    await checkLock(raw, lock, task);
+  }
+  const guard = async () => {
+    active();
+    await raw.assertVersion(SWITCH_KEY, lock);
+    if (secure) await raw.assertVersion(headerKey, secure.header);
+    active();
+  };
+  const from = encrypt ? raw : secure, to = encrypt ? secure : raw;
+  const limit = options.limitMiB * MIB;
+  const conflicts = [];
+  const commit = async (path, item, receipt) => {
+    // Persist before conditional deletion. A crash on either side of DELETE
+    // leaves a verifiable destination and a re-listable source, never a gap.
+    await journal.save(new Map([[path, receipt]]));
+    done.set(path, receipt);
+    await step(path, 'cleanup');
+    await from.remove(path, item, async () => {
+      await guard();
+      await assertCopies(to, receipt.copies);
+      await to.assertVersion(path, receipt);
+      active();
+    });
+    count++;
+  };
+  await guard();
+  for (const [path, item] of source) {
+    await step(path, encrypt ? 'encrypt' : 'decrypt');
+    try {
+      const copy = target.get(path), prior = done.get(path);
+      const blocked = copy && Math.max(item.size, copy.size) > limit;
+      // A backup PUT may have succeeded just before a disconnect. Reuse it
+      // only after reading that exact object back and verifying its digest.
+      const writing = prior?.writing;
+      if (writing && !blocked && writing.size <= limit) {
+        const saved = target.get(writing.path);
+        if (saved?.size === writing.size && await sha256(await to.get(writing.path, saved)) === writing.hash) {
+          prior.copies.push({ ...writing, etag: saved.etag });
+          delete prior.writing;
+          await journal.save(new Map([[path, prior]]));
+        }
+      }
+      let receipt;
+      if (copy && same(prior?.source, item) && same(copy, prior)) {
+        receipt = prior;
+      } else if (copy && !blocked && prior?.expected && same(prior.source, item) &&
+          await sha256(await to.get(path, copy)) === prior.expected) {
+        receipt = { ...copy, hash: prior.expected, copies: prior.copies, source: item };
+      } else if (!copy || (!blocked && item.size === copy.size)) {
+        const bytes = await from.get(path, item);
+        if (!copy) await guard();
+        const dest = copy || { etag: await to.put(path, bytes), size: bytes.byteLength };
+        await step(path, 'verify');
+        receipt = await verifyPair(path, bytes, to, dest, Boolean(copy));
+      }
+      if (!receipt) {
+        conflicts.push({ path, plainSize: encrypt ? item.size : copy.size, encryptedSize: encrypt ? copy.size : item.size,
+          blocked, canMerge: !blocked && /\.md$/i.test(path) && Math.max(item.size, copy.size) <= 2 * MIB });
+        continue;
+      }
+      if (prior?.copies) receipt.copies = prior.copies;
+      await commit(path, item, receipt);
+    } catch (error) {
+      active();
+      throw Error(path + ' · ' + error.message);
+    }
+  }
+
+  if (conflicts.length) {
+    await step('', 'resolve');
+    await remember({ ...task, remaining: conflicts.length });
+    const readNote = async row => {
+      if (!row.canMerge || !conflicts.includes(row)) throw changed();
+      await guard();
+      const a = noteText(await from.get(row.path, source.get(row.path)));
+      const b = noteText(await to.get(row.path, target.get(row.path)));
+      return encrypt ? { plain: a, encrypted: b } : { plain: b, encrypted: a };
+    };
+    const choices = await hooks.resolveConflicts?.({ conflicts, encrypt, readNote });
+    active();
+    const occupied = { files: new Set([...source.keys(), ...target.keys()].map(fold)), dirs: new Set() };
+    for (const key of occupied.files) {
+      for (let pos = key.indexOf('/'); pos >= 0; pos = key.indexOf('/', pos + 1)) {
+        occupied.dirs.add(key.slice(0, pos));
+      }
+    }
+    const context = { plan, from, to, guard, journal, done, occupied, limit, active };
+    for (const row of conflicts) {
+      const { path } = row;
+      const decision = choices?.get(path);
+      if (row.blocked || !decision || decision.choice === 'skip') continue;
+      await step(path, 'resolve');
+      try {
+        const receipt = await resolveConflict(context, row, decision);
+        await commit(path, source.get(path), receipt);
+      } catch (error) {
+        active();
+        throw Error(path + ' · ' + error.message);
+      }
+    }
+    if (count < total) {
+      await remember({ ...task, remaining: total - count });
+      return { count, remaining: total - count };
+    }
+  }
+
+  await step('', 'finish');
+  const final = await raw.listForMigration();
+  if (!same(final.get(SWITCH_KEY), lock)) throw changed();
+  checkNamespace(final);
+  const plain = plainFiles(final, configDir);
+  if (encrypt ? plain.size : [...final.keys()].some(k => k.startsWith(objects))) throw changed();
+  const destination = encrypt ? await secure.decodeListing(final) : plain;
+  const digests = new Map(done);
+  for (const [path, receipt] of done) {
+    if (!same(destination.get(path), receipt)) throw changed();
+    checkCopies(receipt, destination);
+    for (const copy of receipt.copies || []) digests.set(copy.path, copy);
+  }
+  await guard();
+  if (encrypt) {
+    await secure.publishDigests(digests, active);
+  } else {
+    await retireKey(raw, final, id, guard);
+  }
+  await raw.remove(SWITCH_KEY, lock, async () => {
+    active();
+    if (encrypt) await raw.assertVersion(headerKey, secure.header);
+    else await raw.assertMissing(headerKey);
+  });
+  progress.complete({ stage: 'switch', done: total, total, action: 'finish' });
+  return { id, count, warning: encrypt && secure.digestWarning };
+}

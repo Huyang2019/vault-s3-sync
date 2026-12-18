@@ -87,6 +87,17 @@ test('两端一致时取消和确认都能关闭预览', async () => {
   }
 });
 
+test('预览展示加密清单免下载数量，核对一致的项目不进入下载列表', async () => {
+  const plugin = { settings: { deleteBatchLimit: 10 } };
+  const result = preview({}, [{ action: 'same', path: '已有.md' }], 'test', plugin,
+    { hits: 0, reads: 1, digestMatches: 1 });
+  assert.ok(plugin.dialog.contentEl.children.some(c => c.text?.includes('免下载 1 个文件')));
+  assert.equal(plugin.dialog.list.children.length, 0);
+  assert.equal(plugin.dialog.execute.text, '确认完成');
+  plugin.dialog.close();
+  assert.equal(await result, null);
+});
+
 test('批量删除跳过、恢复或重新选择后仍须确认，预览和按钮同步更新数量', async () => {
   const plugin = { settings: { deleteBatchLimit: 10 } };
   const rows = Array.from({ length: 10 }, (_, i) => ({ path: i + '.md', entry: {}, action: 'deleteRemote' }));
@@ -551,4 +562,182 @@ test('手机插件列表能按中文名和 ID 找到未安装的云端版本，�
     assert.equal(row.name, '极简账单');
     assert.match(row.desc, /本机未安装.*minimal-bills.*云端 1.0.2/);
   }
+});
+
+test('插件按分类和关键词跨页勾选，手机跳过受限项，取消仅影响匹配项', () => {
+  const items = Array.from({ length: 33 }, (_, i) => ({ id: 'cloud-' + i, cloud: true }));
+  items.push({ id: 'desktop', cloud: true, blocked: '仅支持桌面端' },
+    { id: 'local', version: '1' }, { id: 'different', version: '1', cloud: true, cloudVersion: '2' });
+  let saved;
+  const picker = new module.exports.PluginPicker({ app: {} }, { ids: [], enabled: false },
+    { items, prefix: '/', cloudCount: 35 }, value => { saved = value; });
+  picker.open();
+  const [search, filter, all, clear] = picker.contentEl.children.find(c => c.name === '查找插件').fields;
+  filter.change('install');
+  all.click();
+  search.change('cloud-2');
+  clear.click();
+  search.change('');
+  filter.change('different');
+  all.click();
+  findControl(picker.contentEl, '保存选择')();
+  assert.equal(saved.enabled, true);
+  assert.equal(saved.ids.length, 23);
+  assert.ok(saved.ids.includes('cloud-32') && saved.ids.includes('different'));
+  assert.ok(!saved.ids.includes('desktop') && !saved.ids.includes('local'));
+  assert.ok(!saved.ids.some(v => v.startsWith('cloud-2')));
+});
+
+test('插件批量操作相互独立，排除无法安装项和冲突并保留最终确认', async () => {
+  const plugin = { settings: { deleteBatchLimit: 10 } };
+  const rows = [{ down: true }, { down: true }, { down: true, up: true, localHash: 'a', cloudChanged: true },
+    { down: true, up: true, localHash: 'b' }, {}, { up: true, choice: 'up' }]
+    .map((row, i) => ({ id: 'id-' + i, choice: 'skip', ...row }));
+  const result = preview({}, [], 'test', plugin, { pluginsOnly: true, plugins: rows });
+  const { contentEl, summary, execute } = plugin.dialog;
+  findControl(contentEl, '全部跳过 6')();
+  findControl(contentEl, '安装缺少的 2')();
+  findControl(contentEl, '采用云端改动 1')();
+  findControl(contentEl, '上传本机改动 1')();
+  assert.deepEqual(rows.map(p => p.choice), ['down', 'down', 'down', 'skip', 'skip', 'up']);
+  assert.match(summary.text, /插件上传 1.*插件下载 3.*插件跳过 2/);
+  assert.equal(execute.text, '确认安装并同步');
+  assert.equal(contentEl.children.find(c => c.name === 'id-2').fields[0].value, 'down');
+  plugin.dialog.close();
+  assert.equal(await result, null);
+});
+
+test('加密密码独立于连接设置，关闭或成功保存后清空，预览已选插件直达独立同步', async () => {
+  const secret = 'averylongsecret';
+  let saved, ran;
+  const plugin = { settings: { bucket: 'notes' }, secrets: () => ({}),
+    pluginSelection: () => ({ enabled: true, ids: ['abc'] }),
+    async configure(draft, credentials, encryption) {
+      saved = { draft, credentials, encryption };
+      this.settings = { ...draft, encryptionId: 'a'.repeat(64) };
+    }, run: (...args) => { ran = args; } };
+  const tab = new SyncSettings({}, plugin);
+  tab.display();
+  const root = tab.containerEl;
+  const fields = root.children.flatMap(c => c.tag === 'div' ? c.children : [c]);
+  const get = name => fields.find(c => c.name === name).fields[0];
+  const toggle = get('端到端加密'), pwd = get('加密密码'), repeat = get('确认密码');
+  toggle.change(true);
+  pwd.change(secret);
+  toggle.change(false);
+  assert.equal(pwd.value, '');
+  toggle.change(true);
+  pwd.change(secret);
+  repeat.change(secret);
+  assert.equal(pwd.inputEl.type, 'password');
+  await findControl(root, '保存设置')();
+  assert.equal(saved.encryption.password, secret);
+  assert.ok(!JSON.stringify([saved.draft, saved.credentials]).includes(secret));
+  assert.equal(pwd.value + repeat.value, '');
+  findControl(root, '同步已选插件')();
+  assert.deepEqual(ran, [true, true]);
+});
+
+test('模式切换列出目标和待处理文件，关闭窗口不会同意迁移，恢复时锁定方向', async () => {
+  const plan = { raw: { root: 'https://server/bucket', prefix: 'vault/' },
+    source: new Map(Array.from({ length: 31 }, (_, i) => ['笔记' + i + '.md', { size: 42 }])) };
+  const plugin = { app: {}, settings: { bucket: 'notes' }, secrets: () => ({}) };
+  const confirm = module.exports.confirmSwitch;
+  const first = confirm(plugin, { ...plan, encrypt: true });
+  const content = plugin.dialog.contentEl;
+  assert.equal(content.children[0].text, 'https://server/bucket/vault/');
+  assert.match(content.children[1].text, /31 个云端文件/);
+  findControl(content, '下一页')();
+  assert.equal(content.children.find(c => c.tag === 'div').children[0].children[0].name, '笔记30.md');
+  plugin.dialog.close();
+  assert.equal(await first, false);
+  const second = confirm(plugin, { ...plan, encrypt: false });
+  assert.match(plugin.dialog.contentEl.children[2].text, /可读取/);
+  findControl(plugin.dialog.contentEl, '确认转为明文并清理密文')();
+  assert.equal(await second, true);
+  assert.equal(plugin.dialog, null);
+
+  let pending = { encrypt: true }, called;
+  plugin.pendingSwitch = () => pending;
+  plugin.configure = (draft, secrets, options) => {
+    called = options;
+    pending = null;
+    plugin.settings = { ...draft, encryptionId: 'a'.repeat(64) };
+  };
+  const tab = new SyncSettings({}, plugin);
+  tab.display();
+  const toggle = tab.containerEl.children.find(c => c.name === '端到端加密').fields[0];
+  assert.ok(toggle.value && toggle.disabled);
+  await findControl(tab.containerEl, '继续切换')();
+  assert.ok(called.enabled && !called.cleanup);
+  assert.equal(toggle.disabled, false);
+  await findControl(tab.containerEl, '迁移遗留明文')();
+  assert.ok(called.cleanup);
+});
+
+test('迁移冲突跨页批量处理，保留手动合并，默认跳过，按筛选撤销且不选超限项', async () => {
+  const plugin = { app: {} };
+  const conflicts = Array.from({ length: 33 }, (_, i) => ({
+    path: i === 32 ? '附件.jpg' : '项目/笔记' + i + '.md', plainSize: 4, encryptedSize: 5,
+    canMerge: i === 0, blocked: i === 31
+  }));
+  const details = { conflicts, encrypt: true, readNote: () => ({ plain: '明文内容', encrypted: '解密内容' }) };
+  const result = module.exports.resolveSwitchConflicts(plugin, details);
+  const panel = plugin.dialog, root = panel.contentEl;
+  const field = name => root.children.find(c => c.name === name).fields[0];
+  const confirm = root.children[1].fields[1];
+  assert.equal(confirm.disabled, true);
+  await findControl(root, '手动合并')();
+  const merge = panel.child.contentEl;
+  const editor = merge.children.find(c => c.tag === 'textarea');
+  assert.equal(editor.value, '解密内容');
+  findControl(merge, '使用明文版本起稿')();
+  assert.equal(editor.value, '明文内容');
+  editor.value = '两份内容合并';
+  findControl(merge, '使用合并结果')();
+  assert.equal(confirm.disabled, false);
+  field('筛选冲突').change('项目/');
+  field('批量处理').change('plain');
+  findControl(root, '应用到匹配项')();
+  assert.match(root.children[1].name, /已选 31 项/);
+  field('筛选冲突').change('笔记2.md');
+  field('批量处理').change('skip');
+  findControl(root, '应用到匹配项')();
+  field('筛选冲突').change('');
+  findControl(root, '下一页')();
+  const list = root.children.at(-1).children[0];
+  const attachment = list.children.find(c => c.name === '附件.jpg').fields[0];
+  assert.equal(attachment.value, 'skip');
+  attachment.change('both');
+  confirm.click();
+  const decisions = await result;
+  assert.equal(decisions.size, 31);
+  assert.equal(decisions.get('附件.jpg').choice, 'both');
+  assert.equal(decisions.get('项目/笔记0.md').text, '两份内容合并');
+  assert.equal(decisions.get('项目/笔记0.md').choice, 'merge');
+  assert.equal(decisions.get('项目/笔记30.md').choice, 'plain');
+  assert.ok(!decisions.has('项目/笔记2.md') && !decisions.has('项目/笔记31.md'));
+  const second = module.exports.resolveSwitchConflicts(plugin, details);
+  findControl(plugin.dialog.contentEl, '应用到匹配项')();
+  findControl(plugin.dialog.contentEl, '稍后处理')();
+  assert.equal(await second, undefined);
+  assert.equal(plugin.dialog, null);
+});
+
+test('冲突尚未处理完时保存并预览保持设置页和原模式，不启动常规同步', async () => {
+  let pending, closed = false;
+  const plugin = { settings: { bucket: 'notes' }, secrets: () => ({}), pendingSwitch: () => pending,
+    run: () => assert.fail('不应同步'), configure() {
+      pending = { encrypt: true, remaining: 2 };
+      return { pending: '剩余 2 项待处理' };
+    } };
+  const tab = new SyncSettings({ setting: { close: () => { closed = true; } } }, plugin);
+  tab.display();
+  const root = tab.containerEl;
+  root.children.find(c => c.name === '端到端加密').fields[0].change(true);
+  await findControl(root, '保存并预览')();
+  assert.equal(root.children[1].text, '剩余 2 项待处理');
+  assert.equal(closed, false);
+  assert.ok(findControl(root, '继续切换'));
+  assert.equal(plugin.settings.encryptionId, undefined);
 });

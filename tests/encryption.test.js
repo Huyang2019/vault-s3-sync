@@ -1,0 +1,888 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { DOMParser } from '@xmldom/xmldom';
+import { S3, sha256, destination, PLUGIN_PREFIX, ENCRYPTED_PREFIX, SWITCH_KEY } from '../src/s3.js';
+import { openRemote, setupEncryption, headerKey, manifestKey, objects } from '../src/encryption.js';
+import { planSwitch, runSwitch } from '../src/migration.js';
+import { planSync, applyPlan } from '../src/sync.js';
+import { ScanSession } from '../src/scan.js';
+import { DigestCache } from '../src/digests.js';
+import { prepareMerge, mergedText } from '../src/merge.js';
+import { restoreDeletedNote } from '../src/recycle.js';
+
+const settings = { bucket: 'notes', region: 'auto', prefix: 'folder', pathStyle: true };
+const pass = '一组独立的加密口令 🔐 abcde';
+const data = value => new TextEncoder().encode(value).buffer;
+const text = bytes => new TextDecoder().decode(bytes);
+const note = '档案/私人笔记 + 你好.md';
+const plugin = PLUGIN_PREFIX + 'example-plugin.json';
+const noop = () => {};
+function secrets() {
+  const keys = new Map();
+  return { keys, getSecret: k => keys.get(k), setSecret: (k, v) => keys.set(k, v) };
+}
+
+async function fixture(encrypted = true) {
+  const history = new Map(), stored = secrets(), reads = [];
+  let seq = 0;
+  const versions = key => history.get(key) || [];
+  const latest = key => versions(key)[0];
+  const entries = prefix => new Map([...history].filter(([k, [v]]) => k.startsWith(prefix) && !v.deleted)
+    .map(([key, [v]]) => [key, { size: v.size, etag: v.etag }]));
+  const check = (key, item) => {
+    assert.equal(item?.etag, latest(key)?.etag);
+    assert.equal(item?.size, latest(key)?.size);
+  };
+  const raw = {
+    ...destination(settings), oss: true,
+    verifyWrites() {},
+    prepareDelete() {},
+    listForMigration: () => entries(''),
+    page: (_token, _max, prefix) => ({ files: entries(prefix) }),
+    list: (_progress, prefix) => entries(prefix),
+    get(key, item) { reads.push(key); check(key, item); return latest(key).bytes; },
+    put(key, bytes, item) {
+      check(key, item);
+      const value = { id: String(++seq), bytes, etag: '"v' + seq + '"', size: bytes.byteLength };
+      history.set(key, [value, ...versions(key)]);
+      return value.etag;
+    },
+    versionPage(key) {
+      return { versions: versions(key).map(({ bytes, ...v }) => ({ ...v })), next: null };
+    },
+    readVersion(key, item) {
+      const v = versions(key).find(v => v.id === item.id);
+      assert.equal(item.size, v.size);
+      return v.bytes;
+    },
+    assertVersion: check,
+    assertMissing: key => assert.ok(!latest(key) || latest(key).deleted),
+    async remove(key, item, validate) {
+      check(key, item);
+      await validate();
+      history.get(key).unshift({ id: String(++seq), deleted: true });
+    },
+    deletedNotes(_progress, prefix, decode) {
+      return [...history].filter(([k, [v]]) => k.startsWith(prefix) && v.deleted)
+        .map(([key, [marker, ...rest]]) => ({ path: decode(key), marker, versions: rest }));
+    }
+  };
+  if (!encrypted) return { raw, stored, history, latest, reads };
+  const id = await setupEncryption(raw, stored, pass, pass);
+  raw.scope = destination({ ...settings, encryptionId: id }).scope;
+  return { raw, id, stored, history, latest, reads, remote: await openRemote(raw, stored, id) };
+}
+
+test('两台设备独立解锁，路径和内容保密，重传使用新密文，二进制和空文件往返一致', async () => {
+  const { raw, id, stored, remote, history } = await fixture();
+  assert.notEqual(destination(settings).scope, remote.scope);
+  assert.notEqual([...stored.keys.values()][0], pass);
+  const second = secrets();
+  assert.equal(await setupEncryption(raw, second, pass), id);
+  const reader = await openRemote(raw, second, id);
+  const files = new Map([[note, data('只有设备能读到的正文')], [plugin, data('{"main.js":"example-plugin"}')],
+    ['空白.md', new ArrayBuffer(0)], ['照片🌊.png', new Uint8Array([0, 1, 255, 3]).buffer]]);
+  for (const [path, bytes] of files) await remote.put(path, bytes);
+  const list = await reader.list();
+  assert.deepEqual([...list.keys()], [...files.keys()]);
+  for (const [path, bytes] of files) {
+    assert.equal(list.get(path).size, bytes.byteLength);
+    assert.deepEqual(await reader.get(path, list.get(path)), bytes);
+  }
+  assert.deepEqual([...(await reader.list(null, PLUGIN_PREFIX)).keys()], [plugin]);
+  assert.deepEqual(await reader.pluginTail(plugin, list.get(plugin)), files.get(plugin));
+  await reader.put(note, files.get(note), list.get(note));
+  const versions = history.get(remote.key(note));
+  assert.notDeepEqual(versions[0].bytes, versions[1].bytes);
+  for (const [key, values] of history) {
+    assert.ok(key.startsWith(ENCRYPTED_PREFIX));
+    assert.doesNotMatch(key, /私人笔记|example-plugin|md$|照片/);
+    for (const { bytes } of values) assert.doesNotMatch(text(bytes), /只有设备能读到的正文|example-plugin|独立的加密口令/);
+  }
+});
+
+test('错误密码、错误目标、缺少密钥、损坏或消失的密钥文件均不允许重建', async () => {
+  const { raw, id, stored, history } = await fixture();
+  const other = secrets();
+  await assert.rejects(setupEncryption(raw, other, 'wrong'), /密码错误/);
+  assert.equal(other.keys.size, 0);
+  await assert.rejects(openRemote(raw, other, id), /缺少密钥/);
+  const [[key, [marker]]] = history;
+  assert.equal(history.size, 1);
+  new Uint8Array(marker.bytes)[0] ^= 1;
+  await assert.rejects(openRemote(raw, stored, id), /加密信息/);
+  await assert.rejects(setupEncryption(raw, stored, pass, pass, id), /加密信息/);
+  history.delete(key);
+  await assert.rejects(openRemote(raw, stored, id), /加密信息/);
+  await assert.rejects(setupEncryption(raw, stored, pass, pass, id), /加密信息/);
+  await assert.rejects(setupEncryption(raw, other, 'short', 'short'), /12/);
+  await assert.rejects(setupEncryption(raw, other, pass), /再次输入/);
+  await assert.rejects(setupEncryption(raw, other, pass, pass + '1'), /不一致/);
+  assert.equal(history.size, 0);
+});
+
+test('密文被篡改、调换、截断、路径被篡改均中止，本地不写入', async () => {
+  const { remote, latest, history } = await fixture();
+  for (const path of [note, 'b']) await remote.put(path, data('content'));
+  const list = await remote.list();
+  const a = latest(remote.key(note));
+  const b = latest(remote.key('b'));
+  a.bytes = b.bytes.slice(0);
+  await assert.rejects(remote.get(note, list.get(note)), /认证失败/);
+  new Uint8Array(b.bytes)[12] ^= 1;
+  await assert.rejects(remote.get('b', list.get('b')), /认证失败/);
+  const rows = await planSync({ files: () => new Map(), normal: p => p, folders: () => [] }, remote, new Map());
+  await assert.rejects(applyPlan(rows, { write: assert.fail }, remote, new Map(), assert.fail), /认证失败/);
+  a.size = 1;
+  await assert.rejects(remote.list(), /不完整/);
+  a.size = b.size;
+  history.set(remote.key('b') + 'x', [b]);
+  await assert.rejects(remote.list(), /文件名认证失败/);
+  await assert.rejects(remote.put('资料'.repeat(200), data('x')), /过长|1024/);
+});
+
+test('桌面首次无清单可下载核对，云端改名复用本机内容重新加密并刷新清单', async () => {
+  const { remote, latest, reads } = await fixture();
+  const bytes = data('secret note');
+  const etag = await remote.put(note, bytes);
+  const original = latest(remote.key(note)).bytes;
+  const local = { files: () => new Map([[note, { size: bytes.byteLength }]]), normal: p => p, folders: () => [],
+    read: () => bytes, assertMissing: noop };
+  assert.equal((await planSync(local, remote, new Map()))[0].action, 'same');
+  local.read = () => data('other notes');
+  assert.equal((await planSync(local, remote, new Map()))[0].action, 'conflict');
+  const target = '新路径.md';
+  local.read = () => bytes;
+  local.files = () => new Map([[target, { size: bytes.byteLength }]]);
+  local.renames = new Map([[note, { path: target }]]);
+  const baseline = new Map([[note, { hash: await sha256(bytes), etag }]]);
+  reads.length = 0;
+  const rows = await planSync(local, remote, baseline);
+  assert.equal(rows.find(r => r.path === target).action, 'move');
+  await applyPlan(rows, local, remote, baseline, noop);
+  const list = await remote.list();
+  assert.deepEqual([...list.keys()], [target]);
+  assert.equal(list.get(target).digest, await sha256(bytes));
+  assert.ok(!reads.includes(remote.key(note)));
+  assert.deepEqual(await remote.get(target, list.get(target)), bytes);
+  assert.notDeepEqual(latest(remote.key(target)).bytes, original);
+});
+
+test('OSS 加密版本保留原编辑时间，支持共同旧稿合并及回收站恢复', async () => {
+  const { remote } = await fixture();
+  const base = data('one\ntwo'), local = data('1\ntwo'), cloud = data('one\n2');
+  const etag = await remote.put(note, base, null, 10);
+  await remote.put(note, cloud, (await remote.list()).get(note), 30);
+  const entry = (await remote.list()).get(note);
+  const plan = await prepareMerge({ path: note, entry, hash: await sha256(local) },
+    { etag, hash: await sha256(base) }, { size: local.byteLength, mtime: 20 },
+    { read: () => local }, remote, 100, noop);
+  assert.equal(mergedText(plan), '1\n2');
+  assert.equal(plan.cloudTime, 30);
+  await remote.remove(note, entry, noop);
+  assert.equal((await remote.ossVersions(note))[0].deleted, true);
+  const [removed] = await remote.deletedNotes();
+  assert.equal(removed.path, note);
+  const bytes = await remote.readVersion(note, removed.versions[0]);
+  assert.deepEqual(bytes, cloud);
+  await restoreDeletedNote({ note: removed, bytes }, { normal: p => p, assertMissing: noop,
+    create: (p, data) => { assert.equal(p, note); assert.deepEqual(data, bytes); } }, remote,
+    { save: noop }, { uploadLimitMiB: 1 }, noop, noop);
+  const restored = (await remote.list()).get(note);
+  assert.equal(restored.digest, await sha256(cloud));
+  assert.deepEqual(await remote.get(note, restored), cloud);
+});
+
+test('普通模式的全量预览和插件、历史独立入口均拒绝加密目标', async () => {
+  globalThis.DOMParser = DOMParser;
+  const raw = new S3(settings, { accessKeyId: 'test', secretAccessKey: 'test' }, req => {
+    assert.equal(req.method, 'GET');
+    return { status: 200, text: '<ListBucketResult><Contents><Key>folder/' + ENCRYPTED_PREFIX +
+      '0-key</Key><ETag>"abc"</ETag><Size>76</Size></Contents></ListBucketResult>' };
+  });
+  await assert.rejects(raw.list(), /已加密/);
+  await assert.rejects(openRemote(raw, secrets()), /已加密/);
+});
+
+test('加密插件只读取认证包尾，跨过分段边界更新及替换旧包尾校验', async () => {
+  const { raw, remote, latest } = await fixture();
+  let ranges = 0;
+  raw.pluginTail = (key, item, length) => {
+    ranges++;
+    assert.equal(length, 8192 + 28);
+    assert.equal(item.size, latest(key).bytes.byteLength);
+    return latest(key).bytes.slice(-length);
+  };
+  let entry;
+  for (const size of [8192, 8193, 25000]) {
+    const bytes = new Uint8Array(size).fill(size % 251).buffer;
+    await remote.put(plugin, bytes, entry);
+    entry = (await remote.list(null, PLUGIN_PREFIX)).get(plugin);
+    assert.equal(entry.size, size);
+    assert.deepEqual(await remote.get(plugin, entry), bytes);
+    assert.deepEqual(await remote.pluginTail(plugin, entry), bytes.slice(-8192));
+  }
+  assert.equal(ranges, 2);
+  const old = latest(remote.key(plugin)).bytes.slice(-8220);
+  await remote.put(plugin, new Uint8Array(25000).buffer, entry);
+  const next = (await remote.list()).get(plugin);
+  const current = latest(remote.key(plugin)).bytes;
+  new Uint8Array(current, current.byteLength - 8220).set(new Uint8Array(old));
+  await assert.rejects(remote.get(plugin, next), /认证失败/);
+  new Uint8Array(current)[current.byteLength - 1] ^= 1;
+  await assert.rejects(remote.pluginTail(plugin, next), /认证失败/);
+});
+
+test('经真实 S3 签名层模拟两端往返，网络不出现明文和密码，原明文对象保持原样', async () => {
+  globalThis.DOMParser = DOMParser;
+  const old = data('旧副本');
+  const values = new Map([['folder/旧副本.md', old]]);
+  const request = async req => {
+    const url = new URL(req.url);
+    const key = decodeURIComponent(url.pathname).slice('/notes/'.length);
+    const fields = JSON.stringify([decodeURIComponent(url.href), req.headers, req.body && text(req.body)]);
+    for (const snippet of [note, '私人笔记', '只能在设备上阅读', pass]) {
+      assert.ok(!fields.includes(snippet));
+    }
+    if (url.searchParams.has('list-type')) {
+      const prefix = url.searchParams.get('prefix');
+      const rows = [...values].filter(([k]) => k.startsWith(prefix)).sort().map(([k, v]) =>
+        '<Contents><Key>' + k + '</Key><Size>' + v.byteLength + '</Size><ETag>"ok"</ETag></Contents>');
+      return { status: 200, text: '<ListBucketResult>' + rows.join('') + '</ListBucketResult>' };
+    }
+    assert.ok(key.startsWith('folder/.vault-s3-sync/'));
+    if (req.method === 'PUT') {
+      if (req.headers['if-match'] || values.has(key)) return { status: 412 };
+      values.set(key, req.body);
+      return { status: 200, headers: { etag: '"ok"' } };
+    }
+    assert.equal(req.method, 'GET');
+    assert.equal(req.headers['if-match'], '"ok"');
+    return { status: 200, headers: { etag: '"ok"' }, arrayBuffer: values.get(key) };
+  };
+  const client = id => new S3({ ...settings, encryptionId: id }, { accessKeyId: 'test', secretAccessKey: 'test' }, request);
+  const a = secrets(), b = secrets();
+  const id = await setupEncryption(client(), a, pass, pass);
+  const sender = await openRemote(client(id), a, id);
+  await sender.put(note, data('只能在设备上阅读'));
+  const second = await setupEncryption(client(), b, pass);
+  const reader = await openRemote(client(second), b, second);
+  const items = await reader.list();
+  assert.deepEqual([...items.keys()], [note]);
+  assert.equal(text(await reader.get(note, items.get(note))), '只能在设备上阅读');
+  assert.equal(values.get('folder/旧副本.md'), old);
+});
+
+test('OSS 删除标记本身不能触发加密库的自动本地移除', async () => {
+  const { remote } = await fixture();
+  const bytes = data('keep me');
+  const etag = await remote.put(note, bytes);
+  const baseline = new Map([[note, { hash: await sha256(bytes), etag }]]);
+  await remote.remove(note, (await remote.list()).get(note), noop);
+  let trashed = false;
+  const local = { files: () => new Map([[note, { size: bytes.byteLength }]]), normal: p => p,
+    folders: () => [], read: () => bytes, stamp: () => 'stable', trash: () => { trashed = true; } };
+  const rows = await planSync(local, remote, baseline);
+  const result = await applyPlan(rows, local, remote, baseline, noop, noop, { manual: false, deleteMode: 'scheduled' });
+  assert.equal(result.pendingTrash, 1);
+  assert.equal(trashed, false);
+  await applyPlan(rows, local, remote, baseline, noop);
+  assert.equal(trashed, true);
+});
+
+test('加密改名不能绕过上传上限，也不能误删旧路径', async () => {
+  const { remote } = await fixture();
+  const bytes = new ArrayBuffer(1024 * 1024 + 1);
+  const etag = await remote.put(note, bytes);
+  const baseline = new Map([[note, { hash: await sha256(bytes), etag }]]);
+  const target = '新名.md';
+  const local = { files: () => new Map([[target, { size: bytes.byteLength }]]), normal: p => p,
+    folders: () => [], read: () => bytes, canStreamDigests: true, renames: new Map([[note, { path: target }]]) };
+  const rows = await planSync(local, remote, baseline, noop, undefined, { uploadLimitMiB: 1, downloadLimitMiB: 2 });
+  assert.ok(rows.every(row => row.action === 'skip'));
+  await applyPlan(rows, local, remote, baseline, noop);
+  assert.deepEqual([...(await remote.list()).keys()], [note]);
+});
+
+function device(files, mobile = false) {
+  return {
+    mobile, folders: () => [], normal: path => path,
+    files: () => new Map([...files].map(([path, bytes]) => [path, { size: bytes.byteLength }])),
+    read: path => files.get(path), assertMissing: path => assert.ok(!files.has(path)),
+    write: assert.fail, move: (from, to) => { files.set(to, files.get(from)); files.delete(from); }
+  };
+}
+async function sync(local, remote, baseline = new Map(), options = {}) {
+  const cache = new DigestCache();
+  const rows = await planSync(local, remote, baseline, noop, cache, options);
+  const counts = await applyPlan(rows, local, remote, baseline, noop);
+  return { rows, counts, cache, baseline };
+}
+
+test('新手机只取一次加密清单，同路径笔记、空文件和超过下载上限的附件均零正文请求', async () => {
+  const { raw, id, stored, remote, reads, latest, history } = await fixture();
+  const files = new Map([[note, data('不公开内容')], ['空白.md', data('')],
+    ['附件/图片.jpg', new ArrayBuffer(1024 * 1024 + 1)]]);
+  const desktop = await sync(device(files), remote);
+  assert.equal(desktop.counts.up, 3);
+  const manifest = latest(manifestKey);
+  assert.ok(manifest && !remote.digestWarning);
+  assert.ok(!text(manifest.bytes).includes(note));
+  assert.ok(!text(manifest.bytes).includes(desktop.baseline.get(note).hash));
+  const mobile = device(files, true), scan = new ScanSession();
+  const phone = await openRemote(raw, stored, id);
+  reads.length = 0;
+  const first = await sync(mobile, phone, new Map(), { scan, downloadLimitMiB: 1 });
+  assert.deepEqual(reads, [manifestKey]);
+  assert.equal(first.cache.digestMatches, 3);
+  assert.equal(first.counts.down + first.counts.up, 0);
+  assert.ok(first.rows.every(row => row.action === 'same'));
+  assert.deepEqual(first.baseline, desktop.baseline);
+  const again = await openRemote(raw, stored, id);
+  reads.length = 0;
+  await sync(mobile, again, first.baseline, { scan, downloadLimitMiB: 1 });
+  assert.deepEqual(reads, []);
+  assert.equal(history.get(manifestKey).length, 1);
+});
+
+test('旧库从原设备已确认记录补建，不回下载也不重传；手机无清单时首次同大小默认待核对', async () => {
+  const { remote, reads, history, raw, stored, id } = await fixture();
+  const bytes = data('same data');
+  const files = new Map([[note, bytes]]);
+  const etag = await remote.put(note, bytes);
+  const base = new Map([[note, { etag, hash: await sha256(bytes) }]]);
+  const phone = await openRemote(raw, stored, id);
+  reads.length = 0;
+  const mobileRows = await planSync(device(files, true), phone, new Map());
+  assert.equal(mobileRows[0].action, 'review');
+  assert.match(mobileRows[0].reason, /加密摘要/);
+  assert.ok(!history.has(manifestKey));
+  const seed = await sync(device(files), remote, base);
+  assert.equal(seed.counts.up, 0);
+  assert.deepEqual(reads, []);
+  assert.equal(history.get(remote.key(note)).length, 1);
+  const result = await sync(device(files, true), phone);
+  assert.equal(result.cache.digestMatches, 1);
+  assert.deepEqual(reads, [manifestKey]);
+});
+
+test('同大小不同内容保留冲突，重新加密的同内容可更新旧基线，旧清单不能认可新 ETag', async () => {
+  const { remote, raw, id, stored, reads, latest } = await fixture();
+  const bytes = data('abc'), files = new Map([[note, bytes]]);
+  const desktop = await sync(device(files), remote);
+  const phone = await openRemote(raw, stored, id);
+  const baseline = new Map(desktop.baseline);
+  reads.length = 0;
+  const different = await sync(device(new Map([[note, data('xyz')]]), true), phone);
+  assert.equal(different.rows[0].action, 'conflict');
+  assert.equal(different.baseline.size, 0);
+  assert.deepEqual(reads, [manifestKey]);
+  const old = latest(manifestKey);
+  const etag = await remote.put(note, bytes, (await remote.list()).get(note));
+  const missing = await planSync(device(files, true), phone, new Map());
+  assert.equal(missing[0].action, 'review');
+  await remote.publishDigests(new Map([[note, { etag, hash: await sha256(bytes) }]]), noop);
+  assert.notEqual(latest(manifestKey).etag, old.etag);
+  const result = await sync(device(files, true), phone, baseline);
+  assert.equal(result.cache.digestMatches, 1);
+  assert.equal(baseline.get(note).etag, etag);
+  assert.ok(!reads.includes(remote.key(note)));
+});
+
+test('手机唯一匹配跨目录复用本地文件；有重复候选时不自动移动', async () => {
+  const { remote, reads } = await fixture();
+  const bytes = data('unique contents');
+  await sync(device(new Map([[note, bytes]])), remote);
+  const files = new Map([['原路径.md', bytes], ['另一个.md', bytes]]);
+  const local = device(files, true);
+  reads.length = 0;
+  const ambiguous = await planSync(local, remote, new Map());
+  assert.ok(!ambiguous.some(r => r.action === 'moveLocal'));
+  files.delete('另一个.md');
+  const moved = await sync(local, remote);
+  assert.equal(moved.counts.moveLocal, 1);
+  assert.deepEqual([...files.keys()], [note]);
+  assert.ok(!reads.includes(remote.key(note)));
+});
+
+test('损坏的摘要清单不作为依据、不覆盖，手动核对仍可用', async () => {
+  const { remote, latest, history, reads } = await fixture();
+  const files = new Map([[note, data('abc')]]);
+  await sync(device(files), remote);
+  new Uint8Array(latest(manifestKey).bytes)[15] ^= 1;
+  const phone = device(files, true);
+  reads.length = 0;
+  const baseline = new Map();
+  const rows = await planSync(phone, remote, baseline);
+  assert.equal(rows[0].action, 'review');
+  assert.match(remote.digestWarning, /无法核验/);
+  assert.deepEqual(reads, [manifestKey]);
+  rows[0].choice = 'verify';
+  await applyPlan(rows, phone, remote, baseline, noop);
+  assert.equal(baseline.get(note).hash, await sha256(files.get(note)));
+  assert.equal(history.get(manifestKey).length, 1);
+});
+
+test('两台设备并发上传不覆盖对方清单，下一次同步补齐，删除后不复活旧行', async () => {
+  const { raw, remote, id, stored, latest, history } = await fixture();
+  const a = device(new Map([[note, data('abc')]]));
+  const bFiles = new Map([['b.md', data('xyz')]]);
+  const b = device(bFiles);
+  const second = await openRemote(raw, stored, id);
+  const baseline = new Map();
+  const bRows = await planSync(b, second, baseline);
+  await sync(a, remote);
+  const original = latest(manifestKey);
+  await applyPlan(bRows, b, second, baseline, noop);
+  assert.match(second.digestWarning, /未更新/);
+  assert.equal(latest(manifestKey), original);
+  assert.equal(baseline.size, 1);
+  bFiles.set(note, data('abc'));
+  await sync(b, second, baseline);
+  const combined = await remote.list();
+  assert.ok(combined.get(note).digest && combined.get('b.md').digest);
+  bFiles.delete(note);
+  await sync(b, second, baseline);
+  assert.equal(history.get(manifestKey).length, 3);
+  const remaining = await remote.list();
+  assert.equal(remaining.size, 1);
+  assert.ok(remaining.get('b.md').digest);
+  assert.equal(remote.manifest.has(note), false);
+});
+
+function migrationTest(env, encrypt, pinned = env.id) {
+  const records = new Map();
+  const opts = { encrypt, pinned, configDir: '.obsidian', limitMiB: 2,
+    password: encrypt && !pinned ? pass : '', confirmation: encrypt && !pinned ? pass : '' };
+  const hooks = {
+    token: crypto.randomUUID(), active: noop, remember(task) { env.pending = task; },
+    progress: { step: noop, complete: noop },
+    journal: { load: () => new Map(records), save: rows => { for (const [key, value] of rows) records.set(key, value); } }
+  };
+  const preview = () => planSwitch(env.raw, env.stored, opts, env.pending);
+  return { opts, hooks, records, preview, run: async () => runSwitch(await preview(), opts, hooks) };
+}
+
+test('原目录双向切换包括仅云端文件、空文件、二进制和大插件包，保留历史，手机可直接核对摘要', async () => {
+  const env = await fixture(false);
+  const { raw, stored, latest, history } = env;
+  const files = new Map([[note, data('只在云端')], ['空白.md', data('')],
+    ['目录/照片.png', Uint8Array.of(0, 255, 1).buffer], [plugin, data('x'.repeat(10000))]]);
+  for (const [path, bytes] of files) raw.put(path, bytes);
+  raw.put('.obsidian/app.json', data('{}'));
+  raw.put('.vault-s3-sync/probe-v1', data(''));
+  const first = migrationTest(env, true);
+  assert.deepEqual([...(await first.preview()).source.keys()], [...files.keys()]);
+  assert.equal(latest(headerKey), undefined);
+  const { id, count } = await first.run();
+  assert.equal(count, files.size);
+  assert.ok(latest(SWITCH_KEY).deleted);
+  assert.equal(text(latest('.obsidian/app.json').bytes), '{}');
+  assert.ok(latest(manifestKey).bytes);
+  const secure = await openRemote(raw, stored, id);
+  const list = await secure.list();
+  for (const [path, bytes] of files) {
+    assert.ok(latest(path).deleted);
+    assert.deepEqual(history.get(path)[1].bytes, bytes);
+    assert.deepEqual(await secure.get(path, list.get(path)), bytes);
+    if (path !== plugin) assert.equal(list.get(path).digest, await sha256(bytes));
+  }
+  env.pending = null;
+  const reverse = migrationTest(env, false, id);
+  assert.equal((await reverse.run()).count, files.size);
+  for (const [path, bytes] of files) {
+    assert.deepEqual(latest(path).bytes, bytes);
+    assert.ok(latest(secure.key(path)).deleted);
+  }
+  assert.ok(![...raw.listForMigration().keys()].some(k => k.startsWith(ENCRYPTED_PREFIX)));
+  assert.equal(await sha256(latest('.vault-s3-sync/retired-keys-v1/' + id).bytes), id);
+  env.pending = null;
+  assert.equal((await reverse.preview()).source.size, 0);
+});
+
+test('中断时拦截其他设备，重启后跳过完成项，回读已写但尚未校验的副本，不重复上传', async () => {
+  const env = await fixture(false);
+  const { raw, stored, history, latest, reads } = env;
+  raw.put('A.md', data('A'));
+  raw.put('B.md', data('B'));
+  const { hooks, run, opts, records } = migrationTest(env, true);
+  hooks.progress.step = ({ action, path }) => {
+    if (path === 'B.md' && action === 'verify') throw Error('断线');
+  };
+  await assert.rejects(run(), /断线/);
+  assert.ok(latest('A.md').deleted);
+  assert.deepEqual([...records.keys()], ['A.md']);
+  assert.equal(text(latest('B.md').bytes), 'B');
+  assert.ok(latest(SWITCH_KEY).bytes);
+  assert.ok(!JSON.stringify(env.pending).includes(pass));
+  await assert.rejects(openRemote(raw, stored, env.pending.id), /正在切换/);
+  await assert.rejects(planSwitch(raw, stored, opts), /发起设备/);
+  await assert.rejects(planSwitch(raw, stored, opts, { ...env.pending, token: crypto.randomUUID() }), /发起设备/);
+  opts.password = opts.confirmation = '';
+  hooks.progress.step = noop;
+  reads.length = 0;
+  const { id, count } = await run();
+  assert.equal(count, 2);
+  const secure = await openRemote(raw, stored, id);
+  assert.ok(!reads.includes(secure.key('A.md')));
+  assert.ok(reads.includes(secure.key('B.md')));
+  assert.equal(history.get(secure.key('B.md')).length, 1);
+  assert.ok(latest('B.md').deleted);
+  const list = await secure.list();
+  assert.equal(list.get('A.md').digest, await sha256(data('A')));
+  assert.equal(list.get('B.md').digest, await sha256(data('B')));
+});
+
+test('大小相同或不同的冲突都留到最后处理，跳过后保留双方和断点，一致项无需重传', async () => {
+  const env = await fixture();
+  const { raw, remote, latest, history } = env;
+  raw.put(note, data('a'));
+  await remote.put(note, data('b'));
+  raw.put('large.md', data('a longer note'));
+  await remote.put('large.md', data('b'));
+  raw.put('last.md', data('a'));
+  const { run, hooks } = migrationTest(env, true);
+  hooks.resolveConflicts = async ({ conflicts, readNote }) => {
+    assert.ok(latest('last.md').deleted);
+    assert.deepEqual(conflicts.map(r => r.path), [note, 'large.md']);
+    assert.deepEqual(await readNote(conflicts[0]), { plain: 'a', encrypted: 'b' });
+    return new Map([['large.md', { choice: 'both' }]]);
+  };
+  assert.deepEqual(await run(), { count: 2, remaining: 1 });
+  assert.ok(latest(SWITCH_KEY).bytes);
+  assert.ok(latest('large.md').deleted);
+  assert.ok(latest(remote.key('last.md')).bytes);
+  assert.equal(text(latest(note).bytes), 'a');
+  raw.put(note, data('b'), latest(note));
+  hooks.resolveConflicts = () => assert.fail('内容相同时直接继续');
+  assert.equal((await run()).count, 3);
+  assert.ok(latest(note).deleted);
+  assert.equal(history.get(remote.key(note)).length, 1);
+  assert.equal(history.get(remote.key('last.md')).length, 1);
+  const files = await remote.list();
+  assert.equal(files.get('large（明文副本）.md').digest, await sha256(data('a longer note')));
+  assert.equal(text(await remote.get('large.md', files.get('large.md'))), 'b');
+});
+
+test('解密副本回读内容错误时保留密文，已校验的目标被改写时禁止清理', async () => {
+  const env = await fixture();
+  const { raw, remote, latest } = env;
+  await remote.put(note, data('a'));
+  const { hooks, run, records } = migrationTest(env, false);
+  const get = raw.get;
+  raw.get = (key, item) => key === note ? data('b') : get(key, item);
+  await assert.rejects(run(), /内容不同/);
+  assert.ok(latest(remote.key(note)).bytes);
+  assert.equal(records.size, 0);
+  raw.get = get;
+  hooks.progress.step = ({ action }) => {
+    if (action === 'cleanup') raw.put(note, data('c'), latest(note));
+  };
+  await assert.rejects(run());
+  assert.equal(text(latest(note).bytes), 'c');
+  assert.ok(latest(remote.key(note)).bytes);
+  assert.ok(latest(headerKey).bytes);
+  assert.ok(latest(SWITCH_KEY).bytes);
+});
+
+test('断点必须可靠落盘，清理前源文件有新版本或断点后目标变化都会暂停', async () => {
+  const env = await fixture();
+  const { raw, remote, latest } = env;
+  raw.put(note, data('a'));
+  const { hooks, run } = migrationTest(env, true);
+  const save = hooks.journal.save;
+  hooks.journal.save = () => { throw Error('存储空间不足'); };
+  await assert.rejects(run(), /存储空间不足/);
+  assert.ok(latest(note).bytes);
+  hooks.journal.save = save;
+  hooks.progress.step = ({ action }) => {
+    if (action === 'cleanup') raw.put(note, data('b'), latest(note));
+  };
+  await assert.rejects(run());
+  assert.equal(text(latest(note).bytes), 'b');
+  raw.put(note, data('a'), latest(note));
+  hooks.progress.step = ({ action }) => { if (action === 'finish') throw Error('断电'); };
+  await assert.rejects(run(), /断电/);
+  assert.ok(latest(note).deleted);
+  await assert.rejects(remote.list(), /正在切换/);
+  await remote.put(note, data('c'), { ...latest(remote.key(note)), size: 1 });
+  await assert.rejects(run(), /已校验的目标发生变化/);
+});
+
+test('解密收尾在清理密钥后中断，先验证归档再解锁，无需重复传输', async () => {
+  const env = await fixture();
+  const { raw, remote, latest, history, id } = env;
+  await remote.put(note, data('内容'));
+  const { run } = migrationTest(env, false);
+  const remove = raw.remove;
+  raw.remove = (key, item, guard) => {
+    if (key === SWITCH_KEY) throw Error('断电');
+    return remove(key, item, guard);
+  };
+  await assert.rejects(run(), /断电/);
+  assert.ok(latest(headerKey).deleted);
+  assert.ok(latest(SWITCH_KEY).bytes);
+  const wrapped = new Uint8Array(latest('.vault-s3-sync/retired-keys-v1/' + id).bytes);
+  wrapped[0] ^= 1;
+  raw.remove = remove;
+  await assert.rejects(run(), /归档/);
+  assert.ok(latest(SWITCH_KEY).bytes);
+  wrapped[0] ^= 1;
+  await run();
+  assert.ok(latest(SWITCH_KEY).deleted);
+  assert.equal(history.get(note).length, 1);
+});
+
+test('超限文件、超长路径和不支持条件删除的服务在创建密钥前拦截，错误密码无法开始解密', async () => {
+  const env = await fixture(false);
+  env.raw.put(note, new ArrayBuffer(2 * 1024 * 1024 + 1));
+  await assert.rejects(migrationTest(env, true).run(), /传输上限/);
+  assert.equal(env.history.size, 1);
+  const long = await fixture(false);
+  long.raw.put('图'.repeat(300) + '.md', data('ok'));
+  await assert.rejects(migrationTest(long, true).run(), /1024/);
+  assert.equal(long.history.size, 1);
+  const incompatible = await fixture(false);
+  incompatible.raw.put(note, data('ok'));
+  incompatible.raw.prepareDelete = () => { throw Error('不支持条件删除'); };
+  await assert.rejects(migrationTest(incompatible, true).run(), /不支持条件删除/);
+  assert.equal(incompatible.history.size, 1);
+  assert.equal(incompatible.pending, undefined);
+  const secure = await fixture();
+  const decrypt = migrationTest(secure, false);
+  decrypt.opts.password = '不正确的密码';
+  await assert.rejects(decrypt.run(), /密码错误/);
+  assert.equal(secure.latest(SWITCH_KEY), undefined);
+});
+
+test('签名层分页迁移时锁定两种同步入口，回读后才按源版本删除，其他目录不变', async () => {
+  globalThis.DOMParser = DOMParser;
+  const values = new Map([['folder/A.md', data('a')], ['folder/B.md', data('b')], ['other/A.md', data('x')]]);
+  const calls = [];
+  const request = async ({ method, url, headers, body }) => {
+    const parsed = new URL(url);
+    const key = decodeURIComponent(parsed.pathname).slice('/notes/'.length);
+    const query = parsed.searchParams;
+    if (query.has('list-type')) {
+      const keys = [...values.keys()].filter(k => k.startsWith(query.get('prefix'))).sort();
+      const start = Number(query.get('continuation-token'));
+      const end = start + Math.min(2, Number(query.get('max-keys')));
+      const rows = keys.slice(start, end).map(k => '<Contents><Key>' + k + '</Key><Size>' +
+        values.get(k).byteLength + '</Size><ETag>"' + values.get(k).byteLength + '"</ETag></Contents>');
+      const next = end < keys.length ? '<IsTruncated>true</IsTruncated><NextContinuationToken>' +
+        end + '</NextContinuationToken>' : '';
+      return { status: 200, text: '<ListBucketResult>' + rows.join('') + next + '</ListBucketResult>' };
+    }
+    const bytes = values.get(key);
+    const etag = bytes && '"' + bytes.byteLength + '"';
+    calls.push([method, key, headers['if-match']]);
+    if ((headers['if-none-match'] === '*' && bytes) || (headers['if-match'] && headers['if-match'] !== etag)) return { status: 412 };
+    if (method === 'PUT') {
+      values.set(key, body);
+      return { status: 200, headers: { etag: '"' + body.byteLength + '"' } };
+    }
+    if (!bytes) return { status: 404 };
+    if (method === 'DELETE') {
+      assert.ok(headers['if-match']);
+      values.delete(key);
+      return { status: 204 };
+    }
+    return { status: 200, headers: { etag, 'content-length': String(bytes.byteLength) }, arrayBuffer: bytes };
+  };
+  const raw = new S3(settings, { accessKeyId: 'test', secretAccessKey: 'test' }, request);
+  const env = { raw, stored: secrets() };
+  const encrypt = migrationTest(env, true);
+  encrypt.hooks.progress.step = async ({ action }) => {
+    if (action !== 'cleanup') return;
+    await assert.rejects(raw.list(), /正在切换/);
+    await assert.rejects(raw.assertPlain(), /正在切换/);
+    await assert.rejects(openRemote(raw, env.stored, env.pending.id), /正在切换/);
+  };
+  const { id } = await encrypt.run();
+  const remote = await openRemote(raw, env.stored, id);
+  for (const path of ['A.md', 'B.md']) {
+    const copy = 'folder/' + remote.key(path);
+    const read = calls.findIndex(([m, k]) => m === 'GET' && k === copy);
+    const check = calls.findIndex(([m, k]) => m === 'HEAD' && k === copy);
+    const remove = calls.findIndex(([m, k, tag]) => m === 'DELETE' && k === 'folder/' + path && tag === '"1"');
+    assert.ok(read > 0 && read < check && check < remove);
+  }
+  env.pending = null;
+  await migrationTest(env, false, id).run();
+  await raw.assertPlain();
+  assert.equal(text(values.get('folder/A.md')), 'a');
+  assert.equal(text(values.get('folder/B.md')), 'b');
+  assert.equal(text(values.get('other/A.md')), 'x');
+  assert.ok(![...values.keys()].some(k => k.startsWith('folder/' + ENCRYPTED_PREFIX)));
+});
+
+test('批量保留、选版和合并均按目标模式备份，含加密摘要，插件副本不进入安装清单', async () => {
+  for (const encrypt of [true, false]) {
+    const env = await fixture();
+    const { raw, remote, latest } = env;
+    const decisions = new Map([
+      ['文件.md', { choice: 'both' }], ['甲.jpg', { choice: 'plain' }],
+      ['文档/乙.pdf', { choice: 'encrypted' }], [note, { choice: 'merge', text: '合并后的正文' }],
+      [plugin, { choice: 'both' }]
+    ]);
+    const original = encrypt ? '明文' : '加密', destination = encrypt ? '加密' : '明文';
+    for (const path of decisions.keys()) {
+      raw.put(path, data('明文版 ' + path));
+      await remote.put(path, data('加密版 ' + path));
+    }
+    const collision = '文件（' + original + '副本）.md';
+    await (encrypt ? remote : raw).put(collision, data('已有文件'));
+    const { run, hooks } = migrationTest(env, encrypt);
+    hooks.resolveConflicts = async ({ conflicts, readNote }) => {
+      assert.equal(conflicts.length, 5);
+      assert.deepEqual(await readNote(conflicts.find(r => r.path === note)),
+        { plain: '明文版 ' + note, encrypted: '加密版 ' + note });
+      assert.equal(conflicts.find(r => r.path === plugin).canMerge, false);
+      return decisions;
+    };
+    const result = await run();
+    assert.equal(result.count, 5);
+    assert.ok(latest(SWITCH_KEY).deleted);
+    const output = encrypt ? remote : raw;
+    const list = encrypt ? await remote.list() : raw.listForMigration();
+    const check = async (path, expected) => {
+      assert.ok(list.has(path), path);
+      assert.equal(text(await output.get(path, list.get(path))), expected);
+      if (encrypt && path !== plugin && path !== collision) assert.equal(list.get(path).digest, await sha256(data(expected)));
+    };
+    await check(collision, '已有文件');
+    await check('文件（' + original + '副本 2）.md', original + '版 文件.md');
+    await check('文件.md', destination + '版 文件.md');
+    await check('甲.jpg', '明文版 甲.jpg');
+    await check('云笺迁移备份/甲（加密副本）.jpg', '加密版 甲.jpg');
+    await check('文档/乙.pdf', '加密版 文档/乙.pdf');
+    await check('云笺迁移备份/文档/乙（明文副本）.pdf', '明文版 文档/乙.pdf');
+    await check(note, '合并后的正文');
+    for (const side of ['明文', '加密']) {
+      await check('云笺迁移备份/' + note.replace('.md', '（' + side + '副本）.md'), side + '版 ' + note);
+    }
+    await check(plugin, destination + '版 ' + plugin);
+    await check('云笺迁移备份/插件包/example-plugin（' + original + '副本）.json', original + '版 ' + plugin);
+    assert.equal([...list.keys()].filter(k => k.startsWith(PLUGIN_PREFIX)).length, 1);
+    if (encrypt) assert.ok([...raw.listForMigration().keys()].every(k => k.startsWith(ENCRYPTED_PREFIX)));
+    else assert.ok([...list.keys()].every(k => !k.startsWith(ENCRYPTED_PREFIX)));
+  }
+});
+
+test('关闭冲突面板保留原件和切换锁，重开时只展示未决项，确认后才撤锁', async () => {
+  const env = await fixture();
+  const { raw, remote, latest } = env;
+  raw.put(note, data('旧'));
+  await remote.put(note, data('加密版本'));
+  await remote.put('later.md', data('末项'));
+  const { run, hooks } = migrationTest(env, false);
+  hooks.resolveConflicts = () => undefined;
+  assert.deepEqual(await run(), { count: 1, remaining: 1 });
+  assert.ok(latest(SWITCH_KEY).bytes && latest(headerKey).bytes);
+  assert.ok(latest(remote.key(note)).bytes);
+  assert.equal(text(latest(note).bytes), '旧');
+  assert.equal(text(latest('later.md').bytes), '末项');
+  assert.equal(env.pending.remaining, 1);
+  hooks.resolveConflicts = ({ conflicts }) => {
+    assert.deepEqual(conflicts.map(c => c.path), [note]);
+    return new Map([[note, { choice: 'encrypted' }]]);
+  };
+  assert.equal((await run()).count, 2);
+  assert.equal(text(latest(note).bytes), '加密版本');
+  assert.ok(latest(headerKey).deleted && latest(SWITCH_KEY).deleted);
+});
+
+test('合并覆盖成功但应答丢失，重启从校验断点继续，不再写副本或要求重做合并', async () => {
+  const env = await fixture();
+  const { raw, remote, latest, history } = env;
+  raw.put(note, data('原始明文'));
+  await remote.put(note, data('加密版'));
+  const { run, hooks, records } = migrationTest(env, true);
+  hooks.resolveConflicts = () => new Map([[note, { choice: 'merge', text: '用户编辑结果' }]]);
+  const put = raw.put, key = remote.key(note);
+  raw.put = (k, bytes, prior) => {
+    const etag = put(k, bytes, prior);
+    if (k === key) throw Error('写入响应丢失');
+    return etag;
+  };
+  await assert.rejects(run(), /写入响应丢失/);
+  assert.equal(text(latest(note).bytes), '原始明文');
+  const record = records.get(note);
+  assert.equal(record.copies.length, 2);
+  assert.ok(!JSON.stringify(record).includes('用户编辑结果'));
+  raw.put = put;
+  hooks.resolveConflicts = () => assert.fail('不应再次询问已写入的合并结果');
+  await run();
+  assert.ok(latest(note).deleted);
+  assert.equal(history.get(key).length, 2);
+  const list = await remote.list();
+  assert.equal(text(await remote.get(note, list.get(note))), '用户编辑结果');
+  for (const copy of record.copies) assert.equal(history.get(remote.key(copy.path)).length, 1);
+});
+
+test('冲突副本回读失败时不覆盖目标，处理期间目标被外部修改时保留源', async () => {
+  const env = await fixture();
+  const { raw, remote, latest } = env;
+  raw.put(note, data('明文'));
+  await remote.put(note, data('加密版'));
+  const { run, hooks } = migrationTest(env, false);
+  hooks.resolveConflicts = () => new Map([[note, { choice: 'encrypted' }]]);
+  const get = raw.get;
+  raw.get = (key, item) => key.startsWith('云笺迁移备份/') ? data('错误') : get(key, item);
+  await assert.rejects(run(), /回读内容不同/);
+  assert.equal(text(latest(note).bytes), '明文');
+  assert.ok(latest(remote.key(note)).bytes);
+  raw.get = get;
+  hooks.resolveConflicts = () => {
+    raw.put(note, data('另一个版本'), latest(note));
+    return new Map([[note, { choice: 'encrypted' }]]);
+  };
+  await assert.rejects(run());
+  assert.equal(text(latest(note).bytes), '另一个版本');
+  assert.ok(latest(remote.key(note)).bytes);
+});
+
+test('同名版本超过上限时保留到最后，无冲突项先完成，调高上限后可继续', async () => {
+  const env = await fixture();
+  env.raw.put(note, new ArrayBuffer(2 * 1024 * 1024 + 1));
+  await env.remote.put(note, data('x'));
+  env.raw.put('小文件.md', data('继续'));
+  const { run, hooks, opts } = migrationTest(env, true);
+  let blocked;
+  hooks.resolveConflicts = ({ conflicts }) => {
+    blocked = conflicts[0].blocked;
+    return new Map([[note, { choice: 'both' }]]);
+  };
+  assert.equal((await run()).remaining, 1);
+  assert.equal(blocked, true);
+  assert.ok(env.latest('小文件.md').deleted);
+  opts.limitMiB = 3;
+  assert.equal((await run()).count, 2);
+  assert.equal(blocked, false);
+});
+
+test('保留两份时避开同名目录，副本写入后丢失回执，继续时先验证并复用该副本', async () => {
+  const env = await fixture();
+  const { raw, remote, latest, history } = env;
+  raw.put('原件.md', data('A'));
+  await remote.put('原件.md', data('BB'));
+  await remote.put('原件（明文副本）.md/目录内.md', data('已有目录'));
+  const { run, hooks, records } = migrationTest(env, true);
+  hooks.resolveConflicts = () => new Map([['原件.md', { choice: 'both' }]]);
+  const put = raw.put, backup = '原件（明文副本 2）.md', key = remote.key(backup);
+  raw.put = (k, bytes, prior) => {
+    const etag = put(k, bytes, prior);
+    if (k === key) throw Error('副本回执丢失');
+    return etag;
+  };
+  await assert.rejects(run(), /副本回执丢失/);
+  assert.equal(records.get('原件.md').writing.path, backup);
+  assert.ok(latest('原件.md').bytes);
+  raw.put = put;
+  await run();
+  assert.equal(history.get(key).length, 1);
+  const list = await remote.list();
+  assert.equal(list.size, 3);
+  assert.equal(text(await remote.get(backup, list.get(backup))), 'A');
+  assert.ok(latest('原件.md').deleted);
+});

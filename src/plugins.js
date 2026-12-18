@@ -6,6 +6,8 @@ const root = local => local.configDir + '/plugins';
 const objectKey = id => PLUGIN_PREFIX + id + '.json';
 const preferenceKey = scope => 'vault-s3-sync-plugins-v1-' + scope;
 const recordKey = (scope, id) => 'vault-s3-sync-package-v1-' + JSON.stringify([scope, id]);
+const infoKey = (scope, id) => 'vault-s3-sync-manifest-v1-' + JSON.stringify([scope, id]);
+const previews = new WeakMap();
 const limit = (settings, direction) => settings[direction + 'LimitMiB'] * MIB;
 
 function validId(id) {
@@ -39,7 +41,7 @@ async function cloudInfo(remote, id, entry) {
   return manifest(id, JSON.parse('{' + text.slice(start))['manifest.json']);
 }
 
-export async function pluginCatalog(local, remote, selected, downloadLimitMiB) {
+export async function pluginCatalog(local, remote, selected, downloadLimitMiB, app) {
   const { adapter } = local.vault;
   const dir = root(local);
   const items = new Map(selected.filter(validId).map(id => [id, { id }]));
@@ -65,18 +67,30 @@ export async function pluginCatalog(local, remote, selected, downloadLimitMiB) {
       const item = { id, ...items.get(id), cloud: true };
       items.set(id, item);
       cloudCount++;
-      if (!item.version && entry.size > 0 && entry.size <= downloadLimitMiB * MIB) pending.push({ item, entry });
+      if (entry.size > downloadLimitMiB * MIB) item.blocked = '超过下载上限';
+      else if (entry.size > 0 && remote.pluginTail) pending.push({ item, entry });
     }
     for (let i = 0; i < pending.length; i += 4) {
       await Promise.all(pending.slice(i, i + 4).map(async ({ item, entry }) => {
         try {
-          const info = await cloudInfo(remote, item.id, entry);
-          if (info) Object.assign(item, { name: info.name, cloudVersion: info.version, desktop: info.isDesktopOnly === true });
+          const key = infoKey(remote.scope, item.id);
+          const cached = app?.loadLocalStorage(key);
+          const hit = cached && cached.etag === entry.etag && cached.size === entry.size;
+          const info = hit ? cached : await cloudInfo(remote, item.id, entry);
+          if (!info) return;
+          item.name ||= info.name;
+          item.cloudVersion = info.version;
+          item.desktop = item.desktop === true || info.isDesktopOnly === true;
+          if (!hit) app?.saveLocalStorage(key, { etag: entry.etag, size: entry.size,
+            name: info.name, version: info.version, isDesktopOnly: info.isDesktopOnly === true });
         } catch { /* Still show the ID if range requests or metadata are unavailable. */ }
       }));
     }
-    if (!cloudCount) warnings.push('未找到云端插件，请核对两台设备的 Bucket 和远端目录是否一致。');
+    if (!cloudCount) warnings.push('云端还没有插件。先在装有插件的设备上勾选并上传，其他设备再打开此页。');
   } catch (error) { warnings.push('云端列表暂不可用 · ' + error.message); }
+  for (const item of items.values()) {
+    if (local.mobile && item.desktop) item.blocked = '仅支持桌面端';
+  }
   const missing = item => item.cloud && !item.version ? 1 : 0;
   return { items: [...items.values()].sort((a, b) => missing(b) - missing(a) || (a.name || a.id).localeCompare(b.name || b.id)),
     warning: warnings.join(' · '), cloudCount, prefix: remote.prefix || '/' };
@@ -126,9 +140,19 @@ async function cloudPackage(remote, id, entry, max) {
   return pack(id, JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)));
 }
 
+async function recheckPackage(remote, row, max) {
+  const cached = previews.get(row);
+  if (!cached) return cloudPackage(remote, row.id, row.entry, max);
+  // The validated files stay in memory for this preview only. A conditional
+  // HEAD must still confirm the version displayed to the user.
+  await remote.assertVersion(objectKey(row.id), row.entry);
+  return pack(row.id, cached);
+}
+
 export async function planPlugins(plugin, remote, entries, ids, active) {
   const { app, local, settings } = plugin;
   const rows = [];
+  let budget = 8 * MIB;
   const selected = [...new Set(ids.filter(validId))];
   for (const [done, id] of selected.entries()) {
     active();
@@ -153,11 +177,17 @@ export async function planPlugins(plugin, remote, entries, ids, active) {
       row.cloudHash = there?.hash;
       row.up = Boolean(here && here.bytes.byteLength <= limit(settings, 'upload'));
       row.down = Boolean(there);
+      if (there && remote.assertVersion && there.bytes.byteLength <= budget) {
+        budget -= there.bytes.byteLength;
+        previews.set(row, there.files);
+      }
       row.reason = '本机 ' + (here?.info.version || '未安装') + ' · 云端 ' + (there?.info.version || '无');
       if (here && !row.up) row.reason += ' · 超过上传上限';
       if (row.up && ((!entry && !base) || (entry && base?.etag === entry.etag))) row.choice = 'up';
-      else if (there && here && base?.hash === here.hash) row.reason += ' · 云端有更新';
-      else if (here && there) row.reason += ' · 内容不同，请选择版本';
+      else if (there && here && base?.hash === here.hash) {
+        row.cloudChanged = true;
+        row.reason += ' · 仅云端有改动';
+      } else if (here && there) row.reason += ' · 内容不同，请选择版本';
     } catch (error) { row.reason = '已跳过 · ' + error.message; }
     rows.push(row);
   }
@@ -226,6 +256,7 @@ export async function applyPlugins(plugin, remote, rows, active, record) {
   const { app, local, settings } = plugin;
   const allowed = readSelection(app, remote.scope);
   let up = 0, down = 0;
+  let verified = false;
   const work = rows.filter(row => row.choice !== 'skip');
   for (const [done, row] of work.entries()) {
     const { id, entry, choice } = row;
@@ -242,18 +273,18 @@ export async function applyPlugins(plugin, remote, rows, active, record) {
       if (choice === 'up') {
         if (here.bytes.byteLength > limit(settings, 'upload')) throw Error('超过上传上限');
         if (entry) {
-          const old = await cloudPackage(remote, id, entry, limit(settings, 'download'));
+          const old = await recheckPackage(remote, row, limit(settings, 'download'));
           if (old.hash !== row.cloudHash) throw Error('云端插件已变化，请重新预览');
           active();
           await writeFiles(local.vault.adapter, await backupDir(local, id), old.files);
         }
-        await remote.verifyWrites();
+        if (!verified) { await remote.verifyWrites(); verified = true; }
         active();
         etag = await remote.put(key, here.bytes, entry);
         hash = here.hash;
         up++;
       } else {
-        const there = await cloudPackage(remote, id, entry, limit(settings, 'download'));
+        const there = await recheckPackage(remote, row, limit(settings, 'download'));
         if (there.hash !== row.cloudHash || (local.mobile && there.info.isDesktopOnly)) throw Error('云端插件已变化或不兼容');
         active();
         await install(local, id, there, here, active);

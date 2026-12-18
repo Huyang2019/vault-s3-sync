@@ -2,6 +2,8 @@ import { Notice, Platform, Plugin, requestUrl, TFolder } from 'obsidian';
 import { isHistoryPath, isCanvas } from './history.js';
 import { noteText, commitNote } from './merge.js';
 import { S3, sha256, destination, PLUGIN_PREFIX } from './s3.js';
+import { openRemote, setupEncryption } from './encryption.js';
+import { planSwitch, runSwitch } from './migration.js';
 import { pluginCatalog, readSelection, saveSelection, planPlugins, applyPlugins } from './plugins.js';
 import { MIB, DEFAULT_LIMIT_MIB, DEFAULT_DELETE_BATCH_LIMIT, validLimitMiB, validDeleteBatchLimit, compileExclusions, pathIssue, planSync, applyPlan } from './sync.js';
 import { LocalVault } from './local.js';
@@ -10,12 +12,13 @@ import { DigestCache } from './digests.js';
 import { ScanSession } from './scan.js';
 import { readActivity, saveActivity, startActivity } from './activity.js';
 import { eligibleNote, restoreDeletedNote } from './recycle.js';
-import { SyncSettings, recyclePage, preview, historyPage, ActivityPage, NotePicker, CloudFilesPage, PluginPicker } from './ui.js';
+import { SyncSettings, recyclePage, preview, confirmSwitch, resolveSwitchConflicts, historyPage, ActivityPage, NotePicker, CloudFilesPage, PluginPicker } from './ui.js';
 import { CloudPlaceholders } from './placeholders.js';
 import { SyncScheduler } from './scheduler.js';
 import { ProgressPanel, SyncCancelled } from './progress.js';
 
 const NS = 'vault-s3-sync-';
+const switchKey = settings => NS + 'switch-' + destination({ ...settings, encryptionId: undefined }).scope;
 const keys = { accessKeyId: 'access-key', secretAccessKey: 'secret-key', sessionToken: 'session-token' };
 
 export default class VaultS3Sync extends Plugin {
@@ -123,22 +126,97 @@ export default class VaultS3Sync extends Plugin {
   saveOption(key, value) {
     if (this.stopped) throw Error('插件已停用。');
     if (this.busy) throw Error('云笺正在同步或保存设置，请稍后重试。');
+    if (key === 'pathStyle' && this.pendingSwitch()) throw Error('请先完成加密模式切换。');
     const next = { ...this.settings, [key]: value };
     this.app.saveLocalStorage(NS + 'settings', next);
     this.settings = next;
     if (key === 'pathStyle') this.placeholders?.restore();
     if (['autoOpen', 'autoFocus', 'idleSeconds', 'minutes'].includes(key)) this.scheduler.configure(next);
   }
-  async configure(draft, secrets) {
-    if (this.busy) throw Error('请先完成或取消当前同步预览。');
+  pendingSwitch(settings = this.settings) {
+    if (!settings.bucket) return;
+    try { return this.app.loadLocalStorage(switchKey(settings)); }
+    catch { return; }
+  }
+  async switchMode(raw, draft, encryption, pinned, pending) {
+    const options = { ...encryption, encrypt: encryption.enabled, pinned, configDir: this.local.configDir,
+      limitMiB: Math.min(draft.uploadLimitMiB, draft.downloadLimitMiB) };
+    const plan = await planSwitch(raw, this.app.secretStorage, options, pending);
+    if (this.stopped) throw Error('插件已停用。');
+    if (!pending && !plan.source.size && options.encrypt) {
+      if (encryption.cleanup) throw Error('未找到需要迁移的旧明文文件。');
+      return { id: plan.id || await setupEncryption(raw, this.app.secretStorage, encryption.password, encryption.confirmation) };
+    }
+    if (!await confirmSwitch(this, plan)) throw Error('已取消切换，云端文件未改动。');
+    const token = pending?.token || crypto.randomUUID();
+    const journal = await openIndex(this.vaultId, 'switch:' + token);
+    const active = () => {
+      if (this.stopped || this.progress?.job.cancelled) throw new SyncCancelled();
+    };
+    try {
+      active();
+      this.progress = new ProgressPanel(Notice, this.status, true);
+      const result = await runSwitch(plan, options, {
+        journal, token, progress: this.progress.job, active,
+        resolveConflicts: async details => {
+          active();
+          this.progress.hide();
+          this.status?.setText('云笺 · 待处理 ' + details.conflicts.length + ' 个冲突');
+          const choices = await resolveSwitchConflicts(this, details);
+          active();
+          if (choices?.size) this.progress.show();
+          return choices;
+        },
+        remember: task => {
+          this.app.saveLocalStorage(switchKey(draft), task);
+          if (this.pendingSwitch(draft)?.token !== task.token) throw Error('无法在本机保存切换进度。');
+        }
+      });
+      return { ...result, token };
+    } catch (error) {
+      if (error instanceof SyncCancelled) throw Error('已停止本轮切换。再次保存可继续，已校验并清理的文件无需重传。');
+      throw error;
+    } finally {
+      journal.close();
+      this.progress?.hide();
+      this.progress = null;
+      if (!this.stopped) this.status?.setText(this.summary || '云笺 · 待同步');
+    }
+  }
+  async configure(draft, secrets, encryption) {
+    if (this.busy || this.loadingPlugins) throw Error('请先完成或取消当前同步预览。');
     if (!validLimitMiB(draft.uploadLimitMiB)) throw Error('单文件上传上限须填写 MiB 正整数。');
     if (!validLimitMiB(draft.downloadLimitMiB)) throw Error('单文件下载上限须填写 MiB 正整数。');
     if (!validDeleteBatchLimit(draft.deleteBatchLimit)) throw Error('批量删除确认阈值须填写正整数。');
     const excluded = compileExclusions(draft);
-    this.client(draft, secrets);
+    const raw = this.client(draft, secrets);
     this.busy = true;
     this.scheduler.setBusy(true);
     try {
+      const pinned = this.settings.encryptionId;
+      const sameTarget = this.settings.bucket && switchKey(draft) === switchKey(this.settings);
+      const pending = this.pendingSwitch(draft);
+      let switched;
+      if (!sameTarget && this.pendingSwitch()) throw Error('请先在原目录完成加密模式切换。');
+      if (pending || encryption?.cleanup || (encryption?.enabled && (!pinned || !sameTarget)) ||
+          (pinned && sameTarget && encryption?.enabled === false)) {
+        switched = await this.switchMode(raw, draft, encryption, sameTarget ? pinned : undefined, pending);
+        if (switched.remaining) {
+          const message = '已完成 ' + switched.count + ' 个文件，剩余 ' + switched.remaining + ' 项待处理。请在本机点「继续切换」。';
+          new Notice(message, 10000);
+          return { pending: message };
+        }
+        if (encryption.enabled) draft.encryptionId = switched.id;
+        else delete draft.encryptionId;
+      } else if (encryption?.enabled && encryption.password) {
+        draft.encryptionId = await setupEncryption(raw, this.app.secretStorage, encryption.password, encryption.confirmation, pinned);
+      } else if (pinned && encryption?.enabled === false) {
+        await raw.assertPlain();
+        delete draft.encryptionId;
+      } else if (pinned) {
+        if (!sameTarget) throw Error('切换加密目标时，请输入目标的加密密码。');
+        draft.encryptionId = pinned;
+      }
       if (this.settings.excludedFolders !== draft.excludedFolders || this.settings.excludedExtensions !== draft.excludedExtensions) {
         const previous = compileExclusions(this.settings);
         // A path that changes scope has no trustworthy basis for propagating a deletion.
@@ -148,8 +226,36 @@ export default class VaultS3Sync extends Plugin {
       for (const [field, id] of Object.entries(keys)) {
         if (secrets[field] || this.app.secretStorage.getSecret(NS + id)) this.app.secretStorage.setSecret(NS + id, secrets[field] || '');
       }
+      if (switched?.token) {
+        // The previous mode may have been used months ago. Its deletion
+        // baselines must not be applied to newly converted cloud-only files.
+        const scope = destination(draft).scope;
+        this.app.saveLocalStorage(NS + 'ready-' + scope, false);
+        const index = await openIndex(this.vaultId, scope);
+        try { await index.clear(); } finally { index.close(); }
+        this.scan.reset();
+      }
       this.app.saveLocalStorage(NS + 'settings', draft);
       this.settings = { ...draft };
+      if (switched?.token) {
+        this.app.saveLocalStorage(switchKey(draft), null);
+        try {
+          const journal = await openIndex(this.vaultId, 'switch:' + switched.token);
+          try { await journal.clear(); } finally { journal.close(); }
+        } catch { new Notice('切换已完成，未能清空本机临时校验记录。'); }
+        new Notice('已切换到' + (draft.encryptionId ? '端到端加密' : '明文同步') + '，共核验 ' + switched.count + ' 个云端文件。');
+        if (switched.warning) new Notice(switched.warning, 10000);
+      }
+      if ((!pinned && draft.encryptionId) || (pinned && !draft.encryptionId && sameTarget)) {
+        // Carry over explicit choices only. Package baselines and ready flags
+        // must be rebuilt independently for the encrypted target.
+        const old = readSelection(this.app, destination({ ...draft, encryptionId: pinned }).scope);
+        const scope = destination(draft).scope;
+        if (old.ids.length && !readSelection(this.app, scope).ids.length) {
+          try { saveSelection(this.app, scope, old); }
+          catch { new Notice('设置已保存，请重新选择需要同步的插件。'); }
+        }
+      }
       this.excluded = excluded;
       this.placeholders?.restore();
       this.scheduler.configure(this.settings);
@@ -164,13 +270,14 @@ export default class VaultS3Sync extends Plugin {
     catch { return; } // Keep connection settings editable even if the saved target is invalid.
   }
   async pickPlugins(refresh) {
+    if (this.pendingSwitch()) return new Notice('请先在云笺设置中继续切换加密模式。');
     if (this.busy || this.loadingPlugins) return new Notice('云笺正在处理其他操作，请稍后重试。');
     this.loadingPlugins = true;
     const notice = new Notice('云笺 · 正在读取插件列表…', 0);
     try {
-      const remote = this.client();
+      const remote = await openRemote(this.client(), this.app.secretStorage, this.settings.encryptionId);
       const selection = readSelection(this.app, remote.scope);
-      const catalog = await pluginCatalog(this.local, remote, selection.ids, this.settings.downloadLimitMiB);
+      const catalog = await pluginCatalog(this.local, remote, selection.ids, this.settings.downloadLimitMiB, this.app);
       if (this.stopped) return;
       this.browserPage = new PluginPicker(this, selection, catalog, value => {
         if (this.busy || this.stopped) throw Error('请等待本轮同步结束。');
@@ -196,13 +303,14 @@ export default class VaultS3Sync extends Plugin {
   }
   async recycleBin() {
     if (this.stopped) return;
+    if (this.pendingSwitch()) return new Notice('请先在云笺设置中继续切换加密模式。');
     if (this.busy) return new Notice('请先完成当前同步。');
     this.busy = true;
     this.scheduler.setBusy(true);
     let index, activity, path;
     const active = () => { if (this.stopped) throw Error('插件已停用。'); };
     try {
-      const remote = this.client();
+      const remote = await openRemote(this.client(), this.app.secretStorage, this.settings.encryptionId);
       if (!remote.oss) throw Error('云端回收站需要使用阿里云 OSS。');
       const selection = await recyclePage(this, {
         list: async progress => (await remote.deletedNotes(progress))
@@ -218,7 +326,10 @@ export default class VaultS3Sync extends Plugin {
       active();
       activity = startActivity('restore');
       index = await openIndex(this.vaultId, remote.scope);
+      if (remote.encrypted) await remote.assertMode();
+      else await remote.assertPlain();
       await restoreDeletedNote(selection, this.local, remote, index, this.settings, this.excluded, active);
+      if (remote.digestWarning) new Notice(remote.digestWarning);
       activity.record('restore', { path });
       this.logActivity(activity, 'ok');
       new Notice('已恢复到本地和 OSS · ' + path);
@@ -233,6 +344,7 @@ export default class VaultS3Sync extends Plugin {
   }
   async history(file) {
     if (this.stopped) return;
+    if (this.pendingSwitch()) return new Notice('请先在云笺设置中继续切换加密模式。');
     if (this.busy) return new Notice('请先完成当前同步。');
     if (!file?.extension || !isHistoryPath(file.path)) return new Notice('请先打开 Markdown 笔记或 Canvas 白板。');
     const path = file.path;
@@ -247,7 +359,7 @@ export default class VaultS3Sync extends Plugin {
       if (this.stopped || file.path !== path || this.app.vault.getAbstractFileByPath(path) !== file) throw Error('笔记路径或插件状态已变化。');
     };
     try {
-      const remote = this.client();
+      const remote = await openRemote(this.client(), this.app.secretStorage, this.settings.encryptionId);
       if (!remote.oss) throw Error('历史版本需要阿里云 OSS 版本控制。');
       const size = file.stat.size, limit = this.settings.uploadLimitMiB * MIB;
       const readLimit = this.settings.downloadLimitMiB * MIB;
@@ -275,9 +387,14 @@ export default class VaultS3Sync extends Plugin {
       if (text === null) return;
       active();
       restore = startActivity('restore');
+      if (remote.encrypted) await remote.assertMode();
+      else await remote.assertPlain();
       const value = await commitNote({ path, text, hash, size, entry }, this.local, remote, index.archive, active, limit);
       restore.record('restore', { path });
-      await index.save(new Map([[path, value]]));
+      const changes = new Map([[path, value]]);
+      await index.save(changes);
+      await remote.publishDigests?.(changes, active);
+      if (remote.digestWarning) new Notice(remote.digestWarning);
       this.logActivity(restore, 'ok');
       new Notice('已更新本地和 OSS，原稿可在历史中查看。');
     } catch (error) {
@@ -296,19 +413,24 @@ export default class VaultS3Sync extends Plugin {
       else if (manual) new Notice('云笺正在保存设置或等待预览确认。');
       return;
     }
+    if (this.pendingSwitch()) {
+      if (manual) new Notice('加密模式切换未完成，请在云笺设置中点「继续切换」。');
+      return;
+    }
     this.busy = true;
     this.scheduler.setBusy(true);
     let index;
     const activity = startActivity(manual ? 'manual' : 'auto');
     const active = () => { if (this.stopped) throw Error('插件已停用。'); };
     try {
-      const remote = this.client();
-      const readyKey = NS + 'ready-' + remote.scope;
+      const raw = this.client();
+      const readyKey = NS + 'ready-' + raw.scope;
       const lastSync = this.app.loadLocalStorage(readyKey);
       if (!manual && !lastSync) return;
       const startedAt = activity.run.start;
       this.progress = new ProgressPanel(Notice, this.status, manual);
       this.status?.setText('云笺 · 正在比较');
+      const remote = await openRemote(raw, this.app.secretStorage, this.settings.encryptionId, !pluginsOnly);
       const selection = manual && readSelection(this.app, remote.scope);
       const ids = selection?.enabled ? selection.ids : [];
       if (pluginsOnly && !ids.length) throw Error('请先选择要同步的插件。');
@@ -342,12 +464,16 @@ export default class VaultS3Sync extends Plugin {
         this.progress.hide();
         this.progress = null;
         this.status?.setText('云笺 · 等待确认');
-        approval = await preview(this.app, rows, remote.root + '/' + remote.prefix, this,
-          { plugins, pluginsOnly, hits: cache.hits, reads: cache.reads, unchanged: cache.unchanged, verifiedByOssCrc64: verified.length });
+        approval = await preview(this.app, rows, (remote.encrypted ? '🔒 端到端加密 · ' : '') + remote.root + '/' + remote.prefix, this,
+          { plugins, pluginsOnly, hits: cache.hits, reads: cache.reads, unchanged: cache.unchanged, verifiedByOssCrc64: verified.length,
+            digestMatches: cache.digestMatches, digestWarning: remote.digestWarning });
         if (!approval) {
           this.scheduler.configure(this.settings);
           return;
         }
+        active();
+        if (remote.encrypted) await remote.assertMode();
+        else await remote.assertPlain?.();
         active();
         this.progress = new ProgressPanel(Notice, this.status, true);
       }
@@ -389,7 +515,9 @@ export default class VaultS3Sync extends Plugin {
         (n.review ? ' · 待核对 ' + n.review : '') + (n.missing ? ' · 单侧移除 ' + n.missing : '') +
         (n.skip ? ' · 跳过 ' + n.skip : '') + (n.excluded ? ' · 按规则排除 ' + n.excluded : '') +
         (verified.length ? ' · OSS 校验一致 ' + verified.length : '') +
-        (packageSummary ? ' · ' + packageSummary : '') + pending;
+        (cache.digestMatches ? ' · 加密摘要一致 ' + cache.digestMatches : '') +
+        (packageSummary ? ' · ' + packageSummary : '') + pending +
+        (remote.digestWarning ? ' · ' + remote.digestWarning : '');
       this.app.saveLocalStorage(NS + 'summary', this.summary);
       activity.run.skipped = (activity.run.skipped || 0) + n.skip + n.excluded;
       activity.run.pending = n.conflict + n.review + n.missing + n.pendingDelete + n.pendingTrash + n.pendingMove;

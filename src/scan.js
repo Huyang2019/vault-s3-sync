@@ -8,6 +8,7 @@ export class ScanSession {
 
   reset() {
     this.known = new Map();
+    this.digestManifest = null;
     this.complete = false;
     this.started = 0;
     this.revision = (this.revision || 0) + 1;
@@ -41,7 +42,8 @@ export class ScanSession {
   // changes must always go through the ordinary planner.
   match(path, entry, base) {
     const known = this.known.get(path);
-    if (!known || !entry || entry.etag !== known.row.entry.etag || entry.size !== known.row.entry.size) return;
+    if (!known || !entry || entry.etag !== known.row.entry.etag || entry.size !== known.row.entry.size ||
+        entry.digest !== known.row.entry.digest) return;
     const file = known.file;
     if (file && (file.ref.path !== path || file.ref.stat.size !== file.size ||
         file.ref.stat.mtime !== file.mtime || file.ref.stat.ctime !== file.ctime)) return;

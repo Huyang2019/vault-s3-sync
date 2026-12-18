@@ -4,7 +4,7 @@ import { setImmediate as settle } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { destination, sha256, PLUGIN_PREFIX } from '../src/s3.js';
+import { destination, sha256, PLUGIN_PREFIX, ENCRYPTED_PREFIX, SWITCH_KEY } from '../src/s3.js';
 import { saveSelection } from '../src/plugins.js';
 import { SyncProgress, SyncCancelled } from '../src/progress.js';
 
@@ -50,16 +50,17 @@ async function harness(settings, ready = true, mobile = false) {
   };
   const deps = {
     obsidian: { Plugin, normalizePath: path => path, TFile, TFolder: class {}, Platform: { isMobile: mobile }, Notice: class {} },
-    './s3.js': { destination, sha256, PLUGIN_PREFIX, S3: class { scope = 'test'; list() { calls.push('list'); return new Map(); } } },
-    './state.js': { openIndex: () => ({ load: () => new Map(app.baseline), loadDigests: () => new Map(), saveDigests() {}, save() {}, close() {} }) },
-    './ui.js': { SyncSettings: class {}, preview: (...args) => {
+    './s3.js': { destination, sha256, PLUGIN_PREFIX, ENCRYPTED_PREFIX, SWITCH_KEY, S3: class { scope = 'test'; list() { calls.push('list'); return new Map(); } } },
+    './state.js': { openIndex: () => ({ load: () => new Map(app.baseline), loadDigests: () => new Map(), saveDigests() {}, save() {}, clear() {}, close() {} }) },
+    './ui.js': { SyncSettings: class {}, confirmSwitch: () => Boolean(app.approveSwitch),
+      resolveSwitchConflicts: (_plugin, details) => app.resolveSwitch?.(details), preview: (...args) => {
       if (app.preview) return app.preview(...args);
       return app.cancelPreview ? null : new Promise(resolve => { app.confirm = resolve; });
     } },
-    './progress.js': { SyncCancelled, ProgressPanel: class { job = new SyncProgress(() => {}); hide() {} } }
+    './progress.js': { SyncCancelled, ProgressPanel: class { job = new SyncProgress(() => {}); hide() {} show() {} } }
   };
   const module = {};
-  runInNewContext(outputFiles[0].text, { module, require: id => deps[id], crypto, TextEncoder, TextDecoder, window, document });
+  runInNewContext(outputFiles[0].text, { module, require: id => deps[id], crypto, TextEncoder, TextDecoder, btoa, atob, window, document });
   const plugin = new module.exports.default();
   plugin.app = app;
   await plugin.onload();
@@ -297,7 +298,7 @@ test('仅同步所选插件不触碰笔记或首次同步标记，自动同步�
     read(path) { reads++; return files.get(path); }
   };
   plugin.client = () => ({
-    scope: 'test', list: () => new Map(), verifyWrites() {}, put(path) { uploaded.push(path); return 'ok'; }
+    scope: 'test', list: () => new Map(), assertPlain() {}, verifyWrites() {}, put(path) { uploaded.push(path); return 'ok'; }
   });
   app.preview = (_app, rows, _target, _plugin, stats) => { last = { rows, stats }; return null; };
   await plugin.run(true);
@@ -320,5 +321,120 @@ test('仅同步所选插件不触碰笔记或首次同步标记，自动同步�
   assert.equal(scans, beforePlugins + 1);
   assert.equal(reads, before);
   assert.deepEqual(uploaded, [key]);
+  plugin.unload();
+});
+
+test('加密设置只持久化标识，旧同步记录不触发上传，正确密码解锁后才允许同步', async () => {
+  const { plugin, app, file, data } = await harness({});
+  app.ready();
+  const secrets = new Map(), objects = new Map();
+  app.secretStorage = { getSecret: k => secrets.get(k), setSecret: (k, v) => secrets.set(k, v) };
+  const creds = { accessKeyId: 'id', secretAccessKey: 'secret' };
+  const listing = prefix => new Map([...objects].filter(([k]) => k.startsWith(prefix))
+    .map(([k, v]) => [k, { size: v.byteLength, etag: 'tag' }]));
+  plugin.client = (settings = plugin.settings) => ({
+    ...destination(settings), verifyWrites() {},
+    page: (token, limit, prefix) => ({ files: listing(prefix) }),
+    listForMigration: () => listing(''),
+    prepareDelete() {},
+    assertVersion: (key, item) => assert.equal(objects.get(key).byteLength, item.size),
+    assertMissing: key => assert.ok(!objects.has(key)),
+    async remove(key, item, guard) {
+      await guard();
+      if (app.offline) throw Error('连接中断');
+      this.assertVersion(key, item);
+      objects.delete(key);
+    },
+    list: (progress, prefix) => listing(prefix), get: key => objects.get(key),
+    put: (key, value) => { objects.set(key, value); return 'tag'; }
+  });
+  const password = 'do not persist this phrase';
+  const scope = destination(plugin.settings).scope;
+  app.saveLocalStorage('vault-s3-sync-ready-' + scope, 1);
+  saveSelection(app, scope, { enabled: false, ids: ['keep'] });
+  const start = (value, enabled = true) => plugin.configure({ ...plugin.settings }, creds,
+    { enabled, password: value, confirmation: value });
+  await start(password);
+  const saved = app.loadLocalStorage('vault-s3-sync-settings');
+  assert.match(saved.encryptionId, /^[a-f0-9]{64}$/);
+  assert.ok(!JSON.stringify(saved).includes(password));
+  assert.ok(![...secrets.values()].includes(password));
+  assert.notEqual(destination(saved).scope, scope);
+  assert.equal(plugin.pluginSelection().ids[0], 'keep');
+  Object.assign(file, { path: '秘密.md', stat: { size: data.byteLength, mtime: 1, ctime: 1 } });
+  app.vault.getFiles = () => [file];
+  await plugin.run(false);
+  assert.equal(objects.size, 1);
+  await assert.rejects(start('wrong'), /密码错误/);
+  await assert.rejects(start('', false), /取消切换/);
+  assert.equal(plugin.settings.encryptionId, saved.encryptionId);
+  app.preview = () => ({});
+  await plugin.run(true);
+  assert.equal(objects.size, 3, plugin.summary);
+  assert.ok(objects.has(ENCRYPTED_PREFIX + 'digests-v1'));
+  const phone = await harness(saved, false, true);
+  phone.app.secretStorage = app.secretStorage;
+  phone.app.ready();
+  Object.assign(phone.file, { path: file.path, stat: { ...file.stat } });
+  phone.app.vault.getFiles = () => [phone.file];
+  const requests = [];
+  phone.plugin.client = () => ({ ...plugin.client(), get(key) { requests.push(key); return objects.get(key); } });
+  let preview;
+  phone.app.preview = (_app, rows, _target, _plugin, stats) => {
+    preview = { action: rows[0].action, matches: stats.digestMatches };
+    return {};
+  };
+  await phone.plugin.run(true);
+  assert.deepEqual(preview, { action: 'same', matches: 1 });
+  assert.deepEqual(requests, [ENCRYPTED_PREFIX + '0-key', ENCRYPTED_PREFIX + 'digests-v1']);
+  assert.match(phone.plugin.summary, /加密摘要一致 1/);
+  phone.plugin.unload();
+  for (const [k, value] of objects) {
+    assert.ok(k.startsWith(ENCRYPTED_PREFIX) && !k.includes('秘密'));
+    assert.ok(value.byteLength > data.byteLength);
+  }
+  secrets.clear();
+  await plugin.run(false);
+  assert.match(plugin.summary, /缺少密钥/);
+  await start(password);
+  await plugin.run(false);
+  assert.match(plugin.summary, /↑0 ↓0/);
+  app.approveSwitch = true;
+  app.offline = true;
+  await assert.rejects(start('', false), /连接中断/);
+  assert.equal(plugin.settings.encryptionId, saved.encryptionId);
+  assert.equal(plugin.pendingSwitch().encrypt, false);
+  assert.ok(objects.has(SWITCH_KEY));
+  app.preview = () => assert.fail('未完成切换时不能进入常规同步');
+  await plugin.run(true);
+  await plugin.run(false);
+  await assert.rejects(start(password), /请先完成/);
+  app.offline = false;
+  await start('', false);
+  assert.equal(plugin.settings.encryptionId, undefined);
+  assert.deepEqual(new Uint8Array(objects.get(file.path)), new Uint8Array(data));
+  assert.equal(plugin.pendingSwitch(), null);
+  assert.equal(app.loadLocalStorage('vault-s3-sync-ready-' + scope), false);
+  await start(password);
+  assert.ok(plugin.settings.encryptionId && plugin.settings.encryptionId !== saved.encryptionId);
+  assert.equal(objects.has(file.path), false);
+  assert.ok(objects.has(ENCRYPTED_PREFIX + 'digests-v1'));
+  assert.ok(!objects.has(SWITCH_KEY));
+  const current = plugin.settings.encryptionId;
+  objects.set(file.path, new TextEncoder().encode('另一个版本').buffer);
+  const deferred = await start('', false);
+  assert.match(deferred.pending, /剩余 1 项/);
+  assert.equal(plugin.pendingSwitch().remaining, 1);
+  assert.equal(plugin.settings.encryptionId, current);
+  assert.ok(objects.has(SWITCH_KEY));
+  app.resolveSwitch = ({ conflicts }) => {
+    assert.equal(conflicts[0].path, file.path);
+    return new Map([[file.path, { choice: 'encrypted' }]]);
+  };
+  await start('', false);
+  assert.equal(plugin.settings.encryptionId, undefined);
+  assert.equal(plugin.pendingSwitch(), null);
+  assert.deepEqual(new Uint8Array(objects.get(file.path)), new Uint8Array(data));
+  assert.equal(new TextDecoder().decode(objects.get('云笺迁移备份/秘密（明文副本）.md')), '另一个版本');
   plugin.unload();
 });

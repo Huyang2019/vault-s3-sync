@@ -4,6 +4,9 @@ import SparkMD5 from 'spark-md5';
 import { parseCrc64 } from './crc64.js';
 
 const PROBE_DIR = '.vault-s3-sync/';
+export const ENCRYPTED_PREFIX = PROBE_DIR + 'e2ee-v1/';
+// Sort before 0-key so older clients also refuse to open a partial vault.
+export const SWITCH_KEY = ENCRYPTED_PREFIX + '-switch-v1';
 export const PLUGIN_PREFIX = PROBE_DIR + 'plugins-v1/';
 const WRITE_PROBE = PROBE_DIR + 'probe-v1';
 const PROBE_MISMATCH = '"vault-s3-sync-invalid-etag"';
@@ -27,11 +30,15 @@ export function destination(settings) {
   if (!settings.pathStyle) url.hostname = bucket + '.' + url.hostname;
   const root = url.href.replace(/\/+$/, '') + (settings.pathStyle ? '/' + bucket : '');
   const input = settings.prefix.trim();
-  if (input === '/') return { root, prefix: '', scope: JSON.stringify([root, '']) };
-  const dir = input.replace(/^\/+|\/+$/g, '');
+  const dir = input === '/' ? '' : input.replace(/^\/+|\/+$/g, '');
   // eslint-disable-next-line no-control-regex -- Reject control characters in user-supplied S3 prefixes.
-  if (!dir || dir.split('/').some(p => !p || p === '.' || p === '..' || /[\\\x00-\x1f]/.test(p))) throw Error('请为此库填写独立的远端目录，例如 obsidian/生活。');
-  return { root, prefix: dir + '/', scope: JSON.stringify([root, dir]) };
+  if (input !== '/' && dir.split('/').some(p => !p || p === '.' || p === '..' || p === '.vault-s3-sync' || /[\\\x00-\x1f]/.test(p))) throw Error('请为此库填写独立的远端目录，例如 obsidian/生活。');
+  const scope = [root, dir];
+  if (settings.encryptionId !== undefined) {
+    if (!/^[a-f0-9]{64}$/.test(settings.encryptionId)) throw Error('加密配置无效，请重新解锁。');
+    scope.push('e2ee-v1', settings.encryptionId);
+  }
+  return { root, prefix: dir ? dir + '/' : '', scope: JSON.stringify(scope) };
 }
 
 function xml(text) {
@@ -123,18 +130,36 @@ export class S3 {
   }
 
   async list(beforePage, subdir = '') {
+    return this.listPages(beforePage, subdir, !subdir);
+  }
+
+  async listForMigration(beforePage) {
+    return this.listPages(beforePage, '', false);
+  }
+
+  async listPages(beforePage, subdir, requirePlain) {
     const files = new Map();
     const seen = new Set();
     let token;
     do {
       if (beforePage) await beforePage(files.size);
       const page = await this.page(token, '1000', subdir);
-      for (const [path, item] of page.files) files.set(path, item);
+      for (const [path, item] of page.files) {
+        if (requirePlain && path === SWITCH_KEY) throw Error('此目录正在切换加密模式，请先在发起设备上继续切换。');
+        if (requirePlain && path.startsWith(ENCRYPTED_PREFIX)) throw Error('此目录已加密，请在端到端加密设置中解锁。');
+        files.set(path, item);
+      }
       token = page.next;
       if (token && seen.has(token)) throw Error('S3 返回了重复的分页标记。');
       seen.add(token);
     } while (token);
     return files;
+  }
+
+  async assertPlain() {
+    const page = await this.page(null, '1', ENCRYPTED_PREFIX);
+    if (page.files.has(SWITCH_KEY)) throw Error('此目录正在切换加密模式，请先在发起设备上继续切换。');
+    if (page.files.size || page.next) throw Error('此目录已加密，请在端到端加密设置中解锁。');
   }
 
   async get(path, item) {
@@ -146,8 +171,8 @@ export class S3 {
   }
 
   // The v1 package ends with manifest.json. Read only its tail for the picker.
-  async pluginTail(path, item) {
-    const start = Math.max(0, item.size - 8192);
+  async pluginTail(path, item, length = 8192) {
+    const start = Math.max(0, item.size - length);
     if (!start) return this.get(path, item);
     const res = await this.send('GET', path, { headers: {
       'if-match': item.etag, range: 'bytes=' + start + '-' + (item.size - 1)
@@ -253,14 +278,18 @@ export class S3 {
   async remove(path, item, beforeDelete = () => {}) {
     if (this.oss) return this.removeOssVersion(path, item, beforeDelete);
     const etag = deleteETag(item.etag);
-    if (!this.deleteVerified) {
-      const marker = await this.send('PUT', WRITE_PROBE, { headers: { 'if-none-match': '*' }, body: new ArrayBuffer(0) });
-      expected(marker, [200, 201, 204, 412]);
-      await this.verifyDeleteCondition(WRITE_PROBE);
-      this.deleteVerified = true;
-    }
+    await this.prepareDelete();
     await beforeDelete();
     await this.deleteMatching(path, etag);
+  }
+
+  async prepareDelete() {
+    if (this.oss) return this.checkOssVersioning();
+    if (this.deleteVerified) return;
+    const marker = await this.send('PUT', WRITE_PROBE, { headers: { 'if-none-match': '*' }, body: new ArrayBuffer(0) });
+    expected(marker, [200, 201, 204, 412]);
+    await this.verifyDeleteCondition(WRITE_PROBE);
+    this.deleteVerified = true;
   }
 
   async verifyDeleteCondition(path) {
@@ -347,11 +376,12 @@ export class S3 {
     }
   }
 
-  async deletedNotes(beforePage = () => {}) {
+  async deletedNotes(beforePage = () => {}, subdir = '', decode = path => path) {
     if (!this.oss) throw Error('云端回收站需要使用阿里云 OSS。');
     const notes = new Map(), seen = new Set();
     const query = { versions: '', 'max-keys': '1000' };
-    if (this.prefix) query.prefix = this.prefix;
+    const prefix = this.prefix + subdir;
+    if (prefix) query.prefix = prefix;
     for (;;) {
       beforePage(seen.size + 1);
       const res = await this.send('GET', null, { query });
@@ -359,15 +389,16 @@ export class S3 {
       expected(res, [200]);
       const root = xml(res.text);
       const truncated = field(root, 'IsTruncated');
-      if (root.localName !== 'ListVersionsResult' || field(root, 'Prefix') !== this.prefix ||
+      if (root.localName !== 'ListVersionsResult' || field(root, 'Prefix') !== prefix ||
           !['true', 'false'].includes(truncated)) throw Error('OSS 返回的版本列表与当前同步目录不符。');
       // A key can span pages. Only its current delete marker puts it in the bin.
       for (const node of root.getElementsByTagName('DeleteMarker')) {
         if (field(node, 'IsLatest') !== 'true') continue;
         const key = field(node, 'Key'), id = field(node, 'VersionId');
-        if (!key.startsWith(this.prefix) || !id) throw Error('OSS 删除标记不完整或超出同步目录。');
-        if (!isHistoryPath(key)) continue;
-        notes.set(key, { path: key.slice(this.prefix.length), marker: { id, deleted: true },
+        if (!key.startsWith(prefix) || !id) throw Error('OSS 删除标记不完整或超出同步目录。');
+        const path = decode(key.slice(this.prefix.length));
+        if (!isHistoryPath(path)) continue;
+        notes.set(key, { path, marker: { id, deleted: true },
           deletedAt: Date.parse(field(node, 'LastModified')), versions: [] });
       }
       for (const node of root.getElementsByTagName('Version')) {
@@ -382,7 +413,7 @@ export class S3 {
       if (truncated === 'false') break;
       const key = field(root, 'NextKeyMarker'), version = field(root, 'NextVersionIdMarker');
       const token = JSON.stringify([key, version]);
-      if (!key || !key.startsWith(this.prefix) || seen.has(token)) throw Error('OSS 回收站分页标记异常。');
+      if (!key || !key.startsWith(prefix) || seen.has(token)) throw Error('OSS 回收站分页标记异常。');
       seen.add(token);
       query['key-marker'] = key;
       if (version) query['version-id-marker'] = version;

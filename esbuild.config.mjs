@@ -4,6 +4,7 @@ import { build } from 'esbuild';
 const licenses = await Promise.all([
   readFile('LICENSE-aws4fetch.txt', 'utf8'),
   readFile('LICENSE-spark-md5.txt', 'utf8'),
+  readFile('node_modules/@noble/ciphers/LICENSE', 'utf8'),
 ]);
 // Obsidian downloads main.js directly, so the bundled dependencies' notices travel with it.
 const notices = licenses.map(license => license.trimEnd().split(/\r?\n/)

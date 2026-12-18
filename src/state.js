@@ -25,7 +25,7 @@ export async function forgetMatchingBaselines(vaultId, matches) {
     keys.onsuccess = () => {
       for (const key of keys.result) {
         const [group, path] = key;
-        if (group !== digestGroup && !group.startsWith('history:') && matches(path)) store.delete(key);
+        if (group !== digestGroup && !group.startsWith('history:') && !group.startsWith('switch:') && matches(path)) store.delete(key);
       }
     };
     await finish(tx);
@@ -34,10 +34,11 @@ export async function forgetMatchingBaselines(vaultId, matches) {
 
 export async function openIndex(vaultId, scope) {
   const db = await openDatabase(vaultId);
+  const groupRange = group => IDBKeyRange.bound([group, ''], [group, []]);
   async function load(group) {
     const tx = db.transaction('files');
     const store = tx.objectStore('files');
-    const range = IDBKeyRange.bound([group, ''], [group, []]);
+    const range = groupRange(group);
     const keys = store.getAllKeys(range);
     const values = store.getAll(range);
     await finish(tx);
@@ -56,6 +57,11 @@ export async function openIndex(vaultId, scope) {
   return {
     close: () => db.close(),
     load: () => load(scope),
+    async clear() {
+      const tx = db.transaction('files', 'readwrite');
+      tx.objectStore('files').delete(groupRange(scope));
+      await finish(tx);
+    },
     save: changes => save(scope, changes),
     history: path => load('history:' + JSON.stringify([scope, path])),
     archive: (path, snapshot) => save('history:' + JSON.stringify([scope, path]),

@@ -52,9 +52,18 @@ export function groupLocalMoves(rows, baseline, local, remote) {
   if (!local.move || !remote.assertVersion || !remote.assertMissing) return;
   if (!rows.some(row => localSource(row, baseline, local))) return;
   const sources = new Map(), targets = new Map();
+  const localKey = row => remote.encrypted ? row.hash : row.md5;
+  const unknownSizes = new Set();
   const crcKey = row => row.moveCrc == null ? null : 'crc:' + (row.entry?.size ?? row.localSize) + '/' + row.moveCrc;
   const renamed = new Set(Array.from(local.renames?.values() || [], file => file.path));
   for (const row of rows) {
+    if (remote.encrypted) {
+      indexUnique(sources, row.hash, row);
+      indexUnique(targets, row.entry?.digest, row);
+      if (row.entry && !row.entry.digest) unknownSizes.add(row.entry.size);
+      if (row.localSize && !row.hash) unknownSizes.add(row.localSize);
+      continue;
+    }
     const previous = digestTag(baseline.get(row.path)?.etag);
     indexUnique(sources, row.md5, row);
     if (previous !== row.md5) indexUnique(sources, previous, row);
@@ -62,11 +71,12 @@ export function groupLocalMoves(rows, baseline, local, remote) {
     indexUnique(row.entry ? targets : sources, crcKey(row), row);
   }
   for (const source of rows) {
-    if (!localSource(source, baseline, local) || renamed.has(source.path) || sources.get(source.md5) !== source) continue;
+    if (!localSource(source, baseline, local) || renamed.has(source.path) || unknownSizes.has(source.localSize) ||
+        sources.get(localKey(source)) !== source) continue;
     const base = baseline.get(source.path);
     const previous = digestTag(base?.etag);
-    const keys = [source.md5, crcKey(source)];
-    if (previous?.includes('-')) keys.push(previous);
+    const keys = [localKey(source), crcKey(source)];
+    if (!remote.encrypted && previous?.includes('-')) keys.push(previous);
     const matches = new Set();
     for (const key of keys) {
       if (!key || !targets.has(key)) continue;

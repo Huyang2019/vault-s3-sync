@@ -139,7 +139,7 @@ function protectRenames(rows, files, baseline, local, lastSync) {
   }
 }
 
-function groupMoves(rows, baseline, local) {
+function groupMoves(rows, baseline, local, encrypted) {
   const sources = new Map(), targets = new Map();
   const reserved = new Set();
   function add(index, hash, row) {
@@ -173,6 +173,11 @@ function groupMoves(rows, baseline, local) {
         continue;
       }
       const dest = matches[0];
+      if (dest.blocked?.up && !dest.entry && encrypted) {
+        old.action = 'skip';
+        old.reason = '加密移动需要重新上传，超过上限，保留原路径';
+        continue;
+      }
       paired.add(dest);
       dest.action = 'move';
       dest.source = old.path;
@@ -190,10 +195,12 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
   const downloadLimit = downloadLimitMiB * MIB;
   const excluded = compileExclusions(settings);
   const progress = settings.progress;
+  const scan = settings.scan;
+  const revision = scan?.begin(remote.scope, settings, local.configDir);
   const cloud = await remote.list(async done => {
     active();
     if (progress) await progress.step({ stage: 'list', done });
-  });
+  }, '', scan);
   // Plugin packages never enter the note index, rename matching or deletion logic.
   for (const [path, entry] of cloud) {
     if (!path.startsWith(PLUGIN_PREFIX)) continue;
@@ -201,9 +208,8 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
     cloud.delete(path);
   }
   active();
-  const scan = settings.scan;
-  const revision = scan?.begin(remote.scope, settings, local.configDir);
   cache.unchanged = 0;
+  cache.digestMatches = 0;
   const unchanged = scan?.unchanged(cloud, baseline);
   if (unchanged && !(settings.manual && local.mobile && local.emptyFolders?.().length)) {
     cache.unchanged = cloud.size;
@@ -267,7 +273,7 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
       continue;
     }
     const overBothLimits = Boolean(blocked.up && blocked.down);
-    const ossChecksumCandidate = remote.oss && file && entry && file.size > 0 &&
+    const ossChecksumCandidate = !remote.encrypted && remote.oss && file && entry && file.size > 0 &&
       file.size === entry.size && !/^"?[a-f0-9]{32}"?$/i.test(entry.etag);
     const canStreamComparison = ossChecksumCandidate && local.canStreamDigests;
     let digest, cloudCrc64;
@@ -300,11 +306,24 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
       if (!file && base) row.reason = '本地已移除，云端有改动';
     } else if (!digest) row.action = 'review';
     else if (base?.etag === entry.etag) row.action = base.hash === row.hash ? 'same' : 'up';
+    else if (remote.encrypted && entry.digest && file.size === entry.size && entry.digest === row.hash) {
+      row.action = 'same';
+      cache.digestMatches++;
+    }
     else if (crc64Match) {
       row.action = 'same';
       row.verifiedByOssCrc64 = true;
-    } else if (matchesListing(digest.md5, file.size, entry)) row.action = 'same';
-    else if (base && base.hash === row.hash) row.action = 'down';
+    } else if (!remote.encrypted && matchesListing(digest.md5, file.size, entry)) row.action = 'same';
+    else if (remote.encrypted && !base && file.size === entry.size) {
+      if (entry.digest) row.action = 'conflict';
+      else if (local.mobile || blocked.down) row.action = 'review';
+      else {
+        // Older encrypted targets can be bootstrapped from a desktop check.
+        const cloudHash = await sha256(await remote.get(path, entry));
+        active();
+        row.action = cloudHash === digest.hash ? 'same' : 'conflict';
+      }
+    } else if (base && base.hash === row.hash) row.action = 'down';
     else if (crc64Match === false || base || file.size !== entry.size) {
       row.action = 'conflict';
       if (crc64Match === false) row.reason = '两端 CRC-64 校验值不同';
@@ -323,7 +342,8 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
     if (row.action === 'up' && remote.oss && /\.md$/i.test(path)) row.mtime = file.mtime;
     if (row.action === 'review') {
       const multipart = /^"?[a-f0-9]{32}-\d+"?$/i.test(entry.etag);
-      const detail = multipart ? '云端为分片上传，内容尚未核对' : '内容尚未核对';
+      const detail = remote.encrypted && !entry.digest ? '暂无此版本的加密摘要，可先在原设备同步，或手动下载核对' :
+        multipart ? '云端为分片上传，内容尚未核对' : '内容尚未核对';
       row.reason = `两端均约 ${displayMiB(file.size)}，${detail}`;
     }
     if (row.blocked) {
@@ -344,7 +364,7 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
     }
   }
   protectRenames(rows, files, baseline, local, settings.lastSync);
-  if (remote.copy) groupMoves(rows, baseline, local);
+  if (remote.copy) groupMoves(rows, baseline, local, remote.encrypted);
   await prepareMoveChecksums(rows, baseline, local, remote, cache, active, progress);
   groupLocalMoves(rows, baseline, local, remote);
   // A missing listing alone is never proof of deletion. Resolve moves first.
@@ -362,6 +382,11 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
         row.action = 'trashLocal';
         row.marker = marker.id;
         row.reason = 'OSS 已删除，本地未改动，将移入库内 .trash';
+        if (remote.encrypted) {
+          // An OSS marker is server metadata, not an authenticated message.
+          row.manualTrash = true;
+          row.reason += ' · 加密模式仅手动处理';
+        }
       } catch (error) {
         row.reason = '未能核实云端删除，保留本地 · ' + error.message;
       }
@@ -404,7 +429,7 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
     if (row.action === 'deleteRemote' && row.blocked?.down) return 'skip';
     if (row.holdDelete && !manual) return 'pendingDelete';
     const action = row.choice || row.action;
-    if (action === 'trashLocal' && (manual ? batch && !batchApproved : batch || baseline.get(row.path)?.pendingTrash)) {
+    if (action === 'trashLocal' && (manual ? batch && !batchApproved : row.manualTrash || batch || baseline.get(row.path)?.pendingTrash)) {
       return 'pendingTrash';
     }
     if (action === 'move' || action === 'deleteRemote') {
@@ -514,14 +539,17 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
           record(path, value);
           record(row.source, null);
         } else if (action === 'move') {
-          const validateLocal = async () => {
+          const validateLocal = async (needBytes = false) => {
             await local.assertMissing(row.source);
-            if (row.stamp && !local.mobile ? await local.stamp(path, localSize) !== row.stamp :
-              await sha256(await local.read(path, localSize)) !== hash) throw Error('本地文件已变更，请重新预览。');
+            const bytes = needBytes || !row.stamp || local.mobile ? await local.read(path, localSize) : null;
+            if (bytes ? await sha256(bytes) !== hash : await local.stamp(path, localSize) !== row.stamp) {
+              throw Error('本地文件已变更，请重新预览。');
+            }
             active();
+            return bytes;
           };
-          await validateLocal();
-          const etag = entry?.etag ?? await remote.copy(row.source, row.sourceEntry, path);
+          const bytes = await validateLocal(remote.encrypted && !entry);
+          const etag = entry?.etag ?? await remote.copy(row.source, row.sourceEntry, path, bytes);
           await remote.remove(row.source, row.sourceEntry, async () => {
             await remote.assertVersion(path, { etag, size: localSize });
             await validateLocal();
@@ -568,6 +596,11 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
   if (emptyDirs.size && local.trashEmptyFolders) {
     if (progress) await progress.wait();
     counts.folders = await local.trashEmptyFolders(emptyDirs, compileExclusions({ excludedFolders }), active, onFile);
+  }
+  if (remote.publishDigests) {
+    if (progress) await progress.wait();
+    active();
+    await remote.publishDigests(baseline, active);
   }
   if (progress && state.total) progress.complete({ ...state });
   return counts;

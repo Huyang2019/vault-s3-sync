@@ -60,7 +60,7 @@ export class SyncProgress {
   }
 }
 
-const verbs = { verify: '核对内容', trashLocal: '移入废纸篓', merge: '合并', up: '上传', down: '下载', move: '云端移动', moveLocal: '本地移动', deleteRemote: '删除云端' };
+const verbs = { encrypt: '加密', decrypt: '解密', cleanup: '清理云端原件', verify: '核对内容', trashLocal: '移入废纸篓', merge: '合并', up: '上传', down: '下载', move: '云端移动', moveLocal: '本地移动', deleteRemote: '删除云端' };
 function size(n) {
   if (n < 1024) return n + ' B';
   if (n < 1048576) return (n / 1024).toFixed(1) + ' KiB';
@@ -70,7 +70,8 @@ function size(n) {
 export function progressText(info, state) {
   const { stage, done, total, bytes, totalBytes, path, source, action } = info;
   const label = { pausing: '当前项完成后暂停', paused: '已暂停', stopping: '正在结束', done: '已完成' }[state] ||
-    (stage === 'list' ? '读取云端清单' : stage === 'scan' ? '比较文件' : stage === 'plugins' ? '检查插件' : '同步中');
+    (stage === 'switch' ? (action === 'finish' ? '核对迁移结果' : action === 'resolve' ? '处理迁移冲突' : '切换加密模式') :
+      stage === 'list' ? '读取云端清单' : stage === 'scan' ? '比较文件' : stage === 'plugins' ? '检查插件' : '同步中');
   const count = stage === 'list' ? done + ' 项' : done + '/' + total;
   const detail = stage === 'scan' ? '复用 ' + info.hits + ' · 读取 ' + info.reads :
     stage === 'sync' && totalBytes ? size(bytes) + ' / ' + size(totalBytes) : '';
