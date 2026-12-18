@@ -290,6 +290,125 @@ test('OSS 删除标记本身不能触发加密库的自动本地移除', async (
   assert.equal(trashed, true);
 });
 
+test('电脑加密后删 24 篇，手机沿用明文记录并在批量确认后移入废纸篓，重启不回传', async () => {
+  const env = await fixture(false);
+  const { raw, stored } = env;
+  const files = new Map(), previousBaseline = new Map();
+  for (let i = 0; i < 144; i++) {
+    const path = '笔记/' + i + '.md', bytes = data('原稿' + i);
+    files.set(path, bytes);
+    previousBaseline.set(path, { etag: raw.put(path, bytes), hash: await sha256(bytes) });
+  }
+  const { id } = await migrationTest(env, true).run();
+  raw.scope = destination({ ...settings, encryptionId: id }).scope;
+  const desktop = await openRemote(raw, stored, id);
+  const computerFiles = new Map(files), computer = device(computerFiles);
+  const { baseline } = await sync(computer, desktop);
+  const removed = [...files.keys()].slice(0, 24);
+  for (const path of removed) computerFiles.delete(path);
+  const deletion = await planSync(computer, desktop, baseline);
+  const counts = await applyPlan(deletion, computer, desktop, baseline, noop, noop, { batchApproved: true });
+  assert.equal(counts.deleteRemote, 24);
+
+  const phone = device(files, true), trash = new Map();
+  for (let i = 0; i < 4; i++) files.set(i + '.mov', new ArrayBuffer(1024 * 1024 + 1));
+  phone.stamp = path => path;
+  phone.trash = (path, size, stamp) => {
+    assert.equal(stamp, path);
+    assert.equal(files.get(path).byteLength, size);
+    trash.set(path, files.get(path));
+    files.delete(path);
+  };
+  const mobile = await openRemote(raw, stored, id);
+  const options = { manual: true, uploadLimitMiB: 1 };
+  const inherited = new Map();
+  const rows = await planSync(phone, mobile, inherited, noop, undefined, { ...options, previousBaseline });
+  assert.equal(rows.filter(r => r.action === 'same').length, 120);
+  assert.equal(rows.filter(r => r.action === 'skip').length, 4);
+  assert.equal(rows.filter(r => r.action === 'trashLocal' && r.manualTrash).length, 24);
+  assert.equal(rows.filter(r => r.action === 'missing' || r.action === 'up').length, 0);
+  assert.equal((await applyPlan(rows, phone, mobile, inherited, noop)).pendingTrash, 24);
+  assert.equal(trash.size, 0);
+  // 1.0.24 already saved these hash-only records on phones that skipped the batch.
+  const saved = new Map(inherited);
+  assert.equal(saved.get(removed[0]).etag, null);
+  const again = await planSync(phone, mobile, saved, noop, undefined, options);
+  const done = await applyPlan(again, phone, mobile, saved, noop, noop, { batchApproved: true });
+  assert.deepEqual([done.trashLocal, done.up, done.down, done.missing], [24, 0, 0, 0]);
+  assert.deepEqual(new Set(trash.keys()), new Set(removed));
+  assert.equal(saved.size, 120);
+  assert.equal((await mobile.list()).size, 120);
+  assert.ok((await planSync(phone, mobile, saved, noop, undefined, options)).every(r => ['same', 'skip'].includes(r.action)));
+});
+
+test('跨模式接收删除须核验紧邻旧稿，手机改动、认证失败、超限或仅有标记均保留文件', async () => {
+  const { remote, history } = await fixture();
+  const bytes = data('v1');
+  const files = new Map([[note, bytes]]);
+  const local = device(files, true);
+  local.stamp = () => 'stable';
+  local.trash = assert.fail;
+  const base = new Map([[note, { hash: await sha256(bytes), etag: null }]]);
+  const plan = async (options = {}) => (await planSync(local, remote, base, noop, undefined,
+    { manual: true, ...options }))[0];
+  await remote.put(note, bytes);
+  await remote.put(note, data('v2'), (await remote.list()).get(note));
+  await remote.remove(note, (await remote.list()).get(note), noop);
+  const versions = history.get(remote.key(note));
+  const original = remote.readVersion.bind(remote);
+  let reads = 0;
+  remote.readVersion = (...args) => { reads++; return original(...args); };
+  assert.equal((await plan({ manual: false })).action, 'missing');
+  files.set(note, data('v3'));
+  assert.equal((await plan()).action, 'missing');
+  files.set(note, bytes);
+  assert.equal(reads, 0);
+  const mismatch = await plan();
+  assert.equal(mismatch.action, 'missing');
+  assert.match(mismatch.reason, /不同/);
+  assert.equal(reads, 1);
+  // The older v1 matches, but v2 is the only eligible version.
+  new Uint8Array(versions[1].bytes)[12] ^= 1;
+  const invalid = await plan();
+  assert.equal(invalid.action, 'missing');
+  assert.match(invalid.reason, /认证失败/);
+  assert.equal(reads, 2);
+  const large = new ArrayBuffer(1024 * 1024 + 1);
+  files.set(note, large);
+  base.get(note).hash = await sha256(large);
+  versions[1].size = large.byteLength + 36;
+  assert.equal((await plan({ downloadLimitMiB: 1 })).action, 'missing');
+  versions.length = 1;
+  assert.equal((await plan()).action, 'missing');
+  assert.equal(reads, 2);
+});
+
+test('已核验的加密删除仍须手动确认，跳过、标记或旧稿变动时不得移除手机副本', async () => {
+  const { remote, history } = await fixture();
+  const files = new Map([[note, data('memo')]]);
+  const local = device(files, true);
+  local.stamp = () => 'stable';
+  local.trash = assert.fail;
+  const { baseline } = await sync(local, remote);
+  baseline.get(note).pendingDelete = true;
+  await remote.remove(note, (await remote.list()).get(note), noop);
+  const rows = await planSync(local, remote, baseline, noop, undefined, { manual: true });
+  assert.equal(rows[0].action, 'trashLocal');
+  const apply = options => applyPlan(rows, local, remote, baseline, noop, noop, options);
+  assert.equal((await apply({ manual: false, deleteMode: 'scheduled' })).pendingTrash, 1);
+  rows[0].choice = 'skip';
+  assert.equal((await apply()).skip, 1);
+  rows[0].choice = '';
+  const versions = history.get(remote.key(note));
+  const prior = versions[1];
+  versions[1] = { ...prior, id: 'other' };
+  await assert.rejects(apply(), /删除状态已变化/);
+  versions[1] = prior;
+  versions[0].id = 'new marker';
+  await assert.rejects(apply(), /删除状态已变化/);
+  assert.ok(baseline.has(note));
+});
+
 test('加密改名不能绕过上传上限，也不能误删旧路径', async () => {
   const { remote } = await fixture();
   const bytes = new ArrayBuffer(1024 * 1024 + 1);
@@ -494,7 +613,7 @@ test('另一设备加密后又编辑、改名或移除，首次预览不重传�
   const local = device(files);
   local.stamp = () => 'stable';
   local.trash = assert.fail;
-  remote.ossVersions = assert.fail;
+  remote.ossVersions = async () => [{ deleted: true, id: 'marker-only' }];
   reads.length = 0;
   const rows = await planSync(local, remote, new Map(), noop, undefined, { manual: true, previousBaseline });
   assert.deepEqual(Object.fromEntries(rows.map(r => [r.path, r.action])),

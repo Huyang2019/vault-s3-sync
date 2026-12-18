@@ -392,13 +392,35 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
     for (const row of rows) {
       if (row.action !== 'missing' || row.entry || !row.stamp || !row.hash) continue;
       const base = baseline.get(row.path);
-      if (!base?.etag || row.hash !== base.hash || base.pendingDelete || base.renamedTo !== undefined) continue;
+      if (!base || row.hash !== base.hash || base.renamedTo !== undefined) continue;
+      // The first encrypted listing can arrive after another device deleted
+      // the file. A carried hash then has no ciphertext ETag. A migration
+      // can also leave a pending deletion until the first confirmed sync.
+      const verifyPrevious = !base.etag || base.pendingDelete;
+      if (verifyPrevious && !(remote.encrypted && settings.manual)) continue;
       active();
       if (progress) await progress.wait();
       active();
       try {
-        const [marker] = await remote.ossVersions(row.path);
+        const [marker, previous] = await remote.ossVersions(row.path);
         if (!marker?.deleted || !marker.id || marker.id === 'null') continue;
+        if (verifyPrevious) {
+          // Authenticate only the immediately preceding version at this
+          // encrypted path. Never search older drafts for a matching hash.
+          if (!previous?.id || previous.deleted || previous.id === 'null' || previous.id === marker.id ||
+              !previous.etag || previous.size !== row.localSize || previous.size > downloadLimit) {
+            row.reason = '无法核对云端删除前的版本，保留本地文件';
+            continue;
+          }
+          active();
+          const hash = await sha256(await remote.readVersion(row.path, previous));
+          active();
+          if (hash !== row.hash) {
+            row.reason = '本地内容与云端删除前的版本不同，保留本地文件';
+            continue;
+          }
+          row.deletedVersion = { id: previous.id, etag: previous.etag, size: previous.size };
+        }
         row.action = 'trashLocal';
         row.marker = marker.id;
         row.reason = 'OSS 已删除，本地未改动，将移入库内 .trash';
@@ -545,8 +567,11 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
             if (progress) state.done++;
             continue;
           }
-          const [marker] = await remote.ossVersions(path);
-          if (!row.marker || !marker?.deleted || marker.id !== row.marker || baseline.get(path)?.hash !== hash) {
+          const [marker, previous] = await remote.ossVersions(path);
+          const expected = row.deletedVersion;
+          if (!row.marker || !marker?.deleted || marker.id !== row.marker || baseline.get(path)?.hash !== hash ||
+              (expected && (previous?.id !== expected.id || previous.deleted ||
+                previous.etag !== expected.etag || previous.size !== expected.size))) {
             throw Error('云端删除状态已变化，已保留本地文件，请重新预览。');
           }
           active();

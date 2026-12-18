@@ -181,6 +181,26 @@ test('电脑删除并同步到 OSS，手机下次自动同步只移入库内废�
   assert.deepEqual(await plan(), []);
 });
 
+test('手机接收跨模式加密删除，确认前再次核对文件，只有未改动的副本进库内废纸篓', async () => {
+  const { local, remote, base, file, trashed } = await deletedOnComputer();
+  local.mobile = true;
+  remote.encrypted = true;
+  base.get(source).etag = null;
+  remote.ossVersions = async () => [{ deleted: true, id: 'marker' }, { id: 'before', etag: 'cipher', size }];
+  remote.readVersion = async () => data;
+  const rows = await sync.planSync(local, remote, base, undefined, undefined, { manual: true });
+  assert.equal(rows[0].action, 'trashLocal');
+  const apply = () => sync.applyPlan(rows, local, remote, base, () => {});
+  const read = local.vault.readBinary;
+  local.vault.readBinary = async () => new ArrayBuffer(size);
+  await assert.rejects(apply(), /已变更/);
+  assert.equal(trashed.length, 0);
+  local.vault.readBinary = read;
+  assert.equal((await apply()).trashLocal, 1);
+  assert.deepEqual(trashed, [file]);
+  assert.equal(base.size, 0);
+});
+
 test('手机有改动、OSS 缺少删除标记或版本查询失败，均保留副本', async () => {
   for (const change of [
     env => env.base.get(source).hash = 'edited',
