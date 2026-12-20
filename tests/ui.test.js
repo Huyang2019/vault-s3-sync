@@ -52,6 +52,7 @@ class PluginSettingTab {
 }
 class Setting {
   settingEl = new View();
+  descEl = new View();
   controlEl = { style: {} };
   fields = [];
   constructor(parent) { parent.children.push(this); }
@@ -526,6 +527,26 @@ test('历史恢复可按完整文件名搜索白板，预览节点和连线后�
   findControl(root, '恢复此版本')();
   findControl(root, '确认更新本地和 OSS')();
   assert.equal(await result, text);
+});
+
+test('顶栏分开展示存储位置和同步摘要，根目录只显示一个斜杠', () => {
+  const plugin = {
+    settings: { bucket: 'notes', prefix: '/' },
+    secrets: () => ({ accessKeyId: 'id', secretAccessKey: 'secret' }),
+    summary: '云笺 · 10:52 ↑0 ↓0 · 待确认删除 1',
+  };
+  const tab = new SyncSettings({}, plugin);
+  const header = () => {
+    tab.display();
+    return tab.page.children[0].descEl.children.map(summaryText);
+  };
+  assert.deepEqual(header(), ['notes /', '10:52 ↑0 ↓0 · 待确认删除 1']);
+  plugin.settings.prefix = 'obsidian/生活';
+  plugin.summary = '';
+  assert.deepEqual(header(), ['notes / obsidian/生活', '']);
+  plugin.settings.bucket = '';
+  plugin.summary = '旧目标';
+  assert.deepEqual(header(), ['请先填写存储连接与密钥', '']);
 });
 
 test('已配置时常用操作置顶，四组默认折叠并展示已保存状态，切换后实时更新', () => {

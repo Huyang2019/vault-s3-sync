@@ -81,17 +81,29 @@
   color: var(--yj-ink);
 }
 .yj-icon svg.svg-icon { width: 18px; height: 18px; stroke-width: 1.8; }
+.yj-settings .setting-item > .yj-icon { margin: 0; }
+.yj-settings .setting-item:is(.yj-overview, .yj-packages, .yj-footer) > * { align-self: center; }
 .yj-settings .yj-overview {
-  padding: 20px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  padding: 10px 14px;
   border-radius: 16px;
   border: 1px solid color-mix(in srgb, var(--yj-ink) 16%, transparent);
   background: linear-gradient(110deg, var(--yj-wash), transparent 90%),
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 480 110'%3E%3Ccircle cx='291' cy='39' r='22' fill='%23d29959' opacity='.21'/%3E%3Cg fill='%23389c8d'%3E%3Cpath opacity='.10' d='M0 110 Q90 55 168 81 T310 55 T480 16 V110Z'/%3E%3Cpath opacity='.13' d='M45 110 Q155 61 235 87 T382 69 T480 42 V110Z'/%3E%3Cpath opacity='.15' d='M171 110 Q267 80 321 92 T480 67 V110Z'/%3E%3C/g%3E%3C/svg%3E") right bottom / auto 100% no-repeat, var(--yj-wash);
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 480 110'%3E%3Ccircle cx='222' cy='39' r='22' fill='%23d29959' opacity='.21'/%3E%3Cg fill='%23389c8d'%3E%3Cpath opacity='.10' d='M0 110 Q90 55 168 81 T310 55 T480 16 V110Z'/%3E%3Cpath opacity='.13' d='M45 110 Q155 61 235 87 T382 69 T480 42 V110Z'/%3E%3Cpath opacity='.15' d='M171 110 Q267 80 321 92 T480 67 V110Z'/%3E%3C/g%3E%3C/svg%3E") right bottom / auto 100% no-repeat, var(--yj-wash);
 }
 .yj-overview > .yj-icon { width: 44px; height: 44px; border-radius: 14px; background: var(--yj-solid); color: white; }
 .yj-overview > .yj-icon svg.svg-icon { width: 27px; height: 27px; }
+.yj-settings .yj-overview .setting-item-info {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: center;
+  column-gap: 14px;
+}
 .yj-settings .yj-overview .setting-item-name { font-size: 21px; letter-spacing: .08em; font-weight: 650; }
-.yj-settings .yj-overview .setting-item-description { color: var(--text-normal); white-space: pre-line; text-wrap: pretty; }
+.yj-settings .yj-overview .setting-item-description { padding: 0; margin: 0; line-height: 1.45; }
+.yj-overview .yj-status { display: block; color: var(--text-normal); text-wrap: pretty; }
+.yj-overview .yj-status:empty { display: none; }
 .yj-settings .yj-overview button { min-height: 36px; padding-inline: 16px; }
 .yj-settings .yj-shortcuts { border: 0; padding: 10px 0 16px; }
 :is(.yj-shortcuts, .yj-actions) .setting-item-info { display: none; }
@@ -216,32 +228,107 @@ body:not(.is-mobile) .modal.yj-modal { width: min(720px, 92vw); max-width: 92vw;
 .yj-progress small:empty, .yj-progress div:empty { display: none; }
 .yj-progress button { border-radius: 7px; }
 
+/* Obsidian stacks non-toggle rows on phones. A fixed flex basis becomes blank height. */
+.is-phone .yj-settings .setting-item-info { flex-basis: auto; }
+@container yunjian (min-width: 561px) {
+  .is-phone .yj-settings .setting-item:is(.yj-packages, .yj-footer) {
+    flex-direction: row;
+    align-items: center;
+  }
+  .is-phone .yj-settings .setting-item:is(.yj-lock, .yj-packages, .yj-footer) .setting-item-control {
+    width: auto;
+    flex-wrap: nowrap;
+  }
+  .is-phone .yj-settings :is(.yj-lock, .yj-packages, .yj-footer) .setting-item-control button { width: auto; }
+}
 @container yunjian (max-width: 560px) {
   :is(.yj-settings, .yj-modal) .setting-item { flex-flow: row wrap; gap: 8px; }
-  :is(.yj-settings, .yj-modal) .setting-item-info { flex: 1 1 125px; }
+  .yj-modal .setting-item-info { flex: 1 1 125px; }
+  .yj-settings .setting-item-info { flex-basis: auto; }
+  .yj-settings .yj-group .mod-toggle { flex-wrap: nowrap; }
+  .yj-settings .yj-group .mod-toggle .setting-item-control { flex-shrink: 0; }
   .yj-settings :is(.yj-keys, .yj-group) .setting-item-control:has(input:is([type=text], [type=password]), textarea),
   .yj-modal .setting-item-control:has(input[type=text]) { width: 100%; justify-content: flex-start; }
   .yj-modal .setting-item-control input[type=text] { min-width: 0; flex: 1 1 135px; }
-  .yj-settings .yj-overview { padding: 15px; gap: 11px; }
-  .yj-settings .yj-shortcuts button { flex-direction: column; padding: 10px 2px; font-size: var(--font-ui-small); gap: 5px; }
-  .yj-settings :is(.yj-group, .yj-lock, .yj-packages) { padding-inline: 12px; }
-  .yj-settings .yj-group > summary { gap: 9px; }
+  .yj-settings .setting-item.yj-overview { padding: 10px 12px; gap: 9px; }
+  .yj-settings .yj-overview .setting-item-info { column-gap: 8px; }
+  .yj-settings .yj-overview .setting-item-name { font-size: 18px; }
+  .yj-settings .yj-overview > .yj-icon { width: 36px; height: 36px; border-radius: 11px; }
+  .yj-settings .yj-overview > .yj-icon svg.svg-icon { width: 22px; height: 22px; }
+  .yj-settings .yj-overview .setting-item-control button { padding-inline: 12px; }
+  .yj-settings .yj-shortcuts { padding: 8px 0 0; }
+  .yj-settings .yj-shortcuts .setting-item-control button {
+    flex-direction: column;
+    padding: 8px 2px;
+    font-size: var(--font-ui-smaller);
+    text-wrap: balance;
+    gap: 4px;
+  }
+  .yj-settings .yj-group { padding-inline: 12px; }
+  .yj-settings .yj-group > summary { gap: 9px; padding: 9px 0; }
+  .yj-settings .setting-item-description, .yj-settings .yj-group summary span:not(.yj-icon) {
+    font-size: .875em;
+    line-height: 1.4;
+    text-wrap: pretty;
+    padding-top: 0;
+    margin-top: 2px;
+  }
+  .yj-settings .setting-item:is(.yj-lock, .yj-packages) {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    align-items: center;
+    gap: 2px 9px;
+    margin: 8px 0;
+    padding: 9px 12px;
+    background: var(--background-primary);
+    border: 1px solid var(--yj-line);
+    border-radius: var(--yj-radius);
+  }
+  .yj-settings :is(.yj-lock, .yj-packages) .setting-item-info,
+  .yj-settings .yj-lock .setting-item-control { display: contents; }
+  .yj-settings :is(.yj-lock, .yj-packages) .setting-item-description { grid-column: 2 / -1; margin: 0; }
+  .yj-settings .yj-lock .checkbox-container { grid-area: 1 / 4; }
+  .yj-settings .yj-lock button { grid-area: 1 / 3; }
+  .yj-settings .yj-packages .setting-item-name { grid-column: 2 / -1; }
+  .yj-settings .yj-packages .setting-item-control {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    margin-top: 6px;
+  }
+  .yj-settings .setting-item.yj-footer {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 12px;
+    align-items: center;
+    padding: 4px 2px;
+  }
+  .yj-settings :is(.yj-lock, .yj-packages, .yj-footer) .setting-item-control button {
+    padding: 6px 10px;
+    border: 1px solid var(--yj-line);
+    background: var(--background-secondary);
+    color: var(--yj-ink);
+    font-size: var(--font-ui-small);
+    box-shadow: none;
+  }
+  .yj-settings .yj-footer.is-dirty .setting-item-control button { background: var(--yj-solid); color: white; }
   .yj-modal .setting-item-control { margin-inline-start: auto; }
 }
 @container yunjian (max-width: 450px) {
-  .yj-settings .yj-packages .setting-item-control { width: 100%; }
-  .yj-settings .yj-packages button { flex: 1; }
-  .yj-settings .yj-lock .setting-item-control { margin-inline-start: auto; }
+  .yj-settings .yj-overview .setting-item-info { display: block; }
+  .yj-settings .yj-overview .setting-item-name { display: inline; margin-inline-end: 8px; }
+  .yj-settings .yj-overview .setting-item-description { display: contents; }
   .yj-settings .yj-group .setting-item-control:has(select) { justify-content: flex-end; margin-inline-start: auto; }
   .yj-settings .yj-group .setting-item-control select { width: 100%; }
 }
 @container yunjian (max-width: 380px) {
-  .yj-settings .yj-overview .setting-item-control, .yj-settings .yj-overview button { width: 100%; }
   .yj-settings .yj-shortcuts .setting-item-control { gap: 5px; }
-  .yj-settings .yj-shortcuts button { font-size: var(--font-ui-smaller); }
-  .yj-settings .yj-lock .setting-item-control { width: 100%; }
   .yj-modal .yj-actions .setting-item-control { gap: 5px; }
   .yj-modal .yj-actions button { padding-inline: 8px; }
+}
+@container yunjian (max-width: 330px) {
+  .yj-settings .setting-item:is(.yj-lock, .yj-overview) { column-gap: 6px; padding-inline: 9px; }
+  .yj-settings :is(.yj-lock, .yj-overview) .setting-item-control button { padding-inline: 6px; }
 }
 .is-mobile :is(.yj-settings, .yj-modal) button { min-height: 38px; }
 

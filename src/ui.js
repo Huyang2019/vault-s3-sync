@@ -627,6 +627,8 @@ export class SyncSettings extends PluginSettingTab {
       });
     };
     const overview = decorate(new Setting(el).setName('云笺'), 'yj-overview', 'cloud');
+    const target = overview.descEl.createEl('span', { cls: 'yj-target' });
+    const syncStatus = overview.descEl.createEl('span', { cls: 'yj-status' });
     overview.addButton(b => b.setCta().setButtonText('保存并预览').onClick(() => save(b, true)));
     const previewFeedback = el.createDiv({ cls: 'yj-feedback', attr: { 'aria-live': 'polite' } });
     const history = decorate(new Setting(el), 'yj-shortcuts');
@@ -772,9 +774,9 @@ export class SyncSettings extends PluginSettingTab {
     const refresh = () => {
       const { bucket, prefix } = plugin.settings;
       const configured = bucket && savedSecrets.accessKeyId && savedSecrets.secretAccessKey;
-      const target = configured ? [bucket, prefix].filter(Boolean).join(' / ') : '请先填写存储连接与密钥';
-      const summary = bindCounts((plugin.summary || '').replace(/^云笺 · /, ''));
-      overview.setDesc(configured && summary ? target + '\n' + summary : target);
+      const path = prefix === '/' ? bucket + ' /' : [bucket, prefix].filter(Boolean).join(' / ');
+      target.setText(configured ? path : '请先填写存储连接与密钥');
+      syncStatus.setText(configured ? bindCounts((plugin.summary || '').replace(/^云笺 · /, '')) : '');
       summaries.forEach(update => update());
       refreshPlugins();
     };
@@ -790,7 +792,7 @@ export class SyncSettings extends PluginSettingTab {
       (s.excludedFolders || s.excludedExtensions ? '已设置排除规则' : '无排除规则'), limitsRequested);
     const deletion = section('删除保护', 'shield-check', s =>
       (s.deleteMode === 'scheduled' ? '允许自动删除云端文件' : '云端删除仅手动确认') +
-      ' · ' + s.deleteBatchLimit + ' 项起确认批量移除');
+      ' · 满 ' + s.deleteBatchLimit + ' 项需确认');
     const storage = first || connection();
     refresh();
 
