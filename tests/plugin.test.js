@@ -53,11 +53,12 @@ async function harness(settings, ready = true, mobile = false) {
   };
   const store = new Map([['vault-s3-sync-settings', { bucket: 'notes', ...settings }], ['vault-s3-sync-ready-test', ready]]);
   const app = {
-    vault, workspace: { on, getLeavesOfType: () => [], onLayoutReady(fn) { app.ready = fn; } }, secretStorage: { getSecret: () => 'test' },
+    notices: [], vault, workspace: { on, getLeavesOfType: () => [], onLayoutReady(fn) { app.ready = fn; } }, secretStorage: { getSecret: () => 'test' },
     loadLocalStorage: k => store.get(k), saveLocalStorage: (k, v) => store.set(k, v)
   };
   const deps = {
-    obsidian: { Plugin, normalizePath: path => path, TFile, TFolder: class {}, Platform: { isMobile: mobile }, Notice: class {} },
+    obsidian: { Plugin, normalizePath: path => path, TFile, TFolder: class {}, Platform: { isMobile: mobile },
+      Notice: class { constructor(text) { app.notices.push(text); } } },
     './s3.js': { destination, sha256, PLUGIN_PREFIX, ENCRYPTED_PREFIX, SWITCH_KEY, PLAIN_KEY, headerKey, headerSize, S3: class { scope = 'test'; list() { calls.push('list'); return new Map(); } } },
     './state.js': { openIndex: (_, scope) => {
       if (app.indexes && !app.indexes.has(scope)) app.indexes.set(scope, new Map());
@@ -213,20 +214,35 @@ test('部分同步失败按实际结果记录文件、时间和错误，不把�
   assert.equal(plugin.busy, false);
 });
 
-test('连续空检查合并，记录保存失败不改变同步结果', async () => {
+test('空检查不写入历史，无有效记录时不弹出历史页', async () => {
   const { plugin, app } = await harness({});
   app.ready();
   await plugin.run(false);
   await plugin.run(false);
-  assert.equal(app.loadLocalStorage('vault-s3-sync-activity-v1').length, 1);
+  assert.equal(app.loadLocalStorage('vault-s3-sync-activity-v1'), undefined);
+  app.saveLocalStorage('vault-s3-sync-activity-v1', [{ total: 0, files: [], status: 'failed' }]);
+  plugin.commands.get('sync-history')();
+  assert.ok(!plugin.browserPage);
+  assert.match(plugin.summary, /↑0 ↓0/);
+});
+
+test('非空记录保存失败不改变同步结果', async () => {
+  const { plugin, app, data } = await harness({});
+  app.ready();
+  plugin.client = () => ({
+    scope: 'test', list: async () => new Map([['a.md', { size: 2, etag: 'tag' }]]), get: async () => data
+  });
+  plugin.local.write = async () => {};
+  let attempted = false;
   const save = app.saveLocalStorage;
   app.saveLocalStorage = (key, value) => {
-    if (key.endsWith('activity-v1')) throw Error('quota');
+    if (key.endsWith('activity-v1')) { attempted = true; throw Error('quota'); }
     save(key, value);
   };
   await plugin.run(false);
+  assert.ok(attempted);
   assert.equal(plugin.busy, false);
-  assert.match(plugin.summary, /↑0 ↓0/);
+  assert.match(plugin.summary, /↑0 ↓1/);
 });
 
 test('仅手机缓存云端超限占位，取消预览不传输，切换目标、改名和本地补齐时更新', async () => {
@@ -301,6 +317,88 @@ test('增量检查监听编辑，完整检查命令可立即绕过本轮缓存',
   app.cancelPreview = true;
   await plugin.commands.get('full-preview-sync')();
   assert.equal(checks, 3);
+  plugin.unload();
+});
+
+test('保存并预览仅在两端一致时跳过预览，支持空库、首次核对和增量检查', async () => {
+  const { app, plugin, file, data } = await harness({}, false, true);
+  app.ready();
+  const events = [];
+  app.preview = (_app, rows) => { events.push(rows[0]?.action); return null; };
+  const check = () => plugin.run(true, false, () => events.push('close'));
+  await check();
+  const path = '笔记.md', etag = '0cb988d042a7f28dd5fe2b55b3f5ac7a';
+  Object.assign(file, { path, stat: { size: 2, mtime: 100, ctime: 50 } });
+  let scans = 0;
+  app.vault.getFiles = () => { scans++; return [file]; };
+  const entry = { size: 2, etag };
+  plugin.client = () => ({ scope: 'test', list: () => new Map([[path, entry]]) });
+  await check();
+  assert.equal(app.loadLocalStorage('vault-s3-sync-ready-test'), false);
+  app.baseline = [[path, { hash: await sha256(data), etag }]];
+  await check();
+  assert.equal(scans, 1);
+  assert.deepEqual(events, []);
+  assert.deepEqual(app.notices, Array(3).fill('两端文件内容一致。'));
+  assert.equal(app.loadLocalStorage('vault-s3-sync-activity-v1'), undefined);
+  assert.equal(plugin.busy, false);
+  assert.equal(plugin.progress, null);
+  entry.etag = 'changed';
+  await check();
+  app.baseline = [];
+  await check();
+  assert.deepEqual(events, ['close', 'down', 'close', 'review']);
+  assert.equal(app.notices.length, 3);
+  plugin.unload();
+});
+
+test('所选插件全部一致只提示，有差异或读取失败时仍预览，普通笔记预览不受影响', async () => {
+  const { app, plugin } = await harness({}, false, true);
+  app.ready();
+  const id = 'demo', key = PLUGIN_PREFIX + id + '.json';
+  const files = { 'manifest.json': '{"id":"demo","version":"1","name":"示例"}', 'main.js': '// source' };
+  const entry = { size: 100, etag: 'same' };
+  const events = [];
+  plugin.local.configDir = '.custom';
+  app.vault.adapter = {
+    exists: path => path === '.custom/plugins/demo',
+    stat: path => files[path.split('/').at(-1)] && { type: 'file', size: 50 },
+    read: path => files[path.split('/').at(-1)]
+  };
+  plugin.client = () => ({
+    scope: 'test', assertPlain() {}, list: () => new Map([[key, entry]]),
+    get() {
+      if (entry.etag === 'error') throw Error('读取失败');
+      const cloud = entry.etag === 'same' ? files : { ...files, 'main.js': '// different' };
+      return new TextEncoder().encode(JSON.stringify(cloud)).buffer;
+    }
+  });
+  app.preview = (_app, rows, target, plugin, stats) => { events.push(stats); return null; };
+  saveSelection(app, 'test', { enabled: true, ids: [id] });
+  const check = () => plugin.run(true, true, () => events.push('close'));
+  await check();
+  await check(); // cached match
+  assert.deepEqual(events, []);
+  assert.deepEqual(app.notices, ['所选插件已一致。', '所选插件已一致。']);
+  assert.equal(plugin.busy, false);
+  assert.equal(plugin.progress, null);
+  assert.equal(app.loadLocalStorage('vault-s3-sync-activity-v1'), undefined);
+  assert.equal(app.loadLocalStorage('vault-s3-sync-ready-test'), false);
+  await plugin.run(true);
+  assert.equal(events.pop().pluginsOnly, false);
+  await plugin.run(true, false, () => events.push('close'));
+  assert.deepEqual(events, []);
+  assert.equal(app.notices.pop(), '两端文件内容一致。');
+  for (const etag of ['changed', 'error']) {
+    entry.etag = etag;
+    for (const pluginsOnly of [true, false]) {
+      await plugin.run(true, pluginsOnly, () => events.push('close'));
+      assert.equal(events.shift(), 'close');
+      const [row] = events.shift().plugins;
+      assert.match(row.reason, etag === 'error' ? /读取失败/ : /仅云端有改动/);
+    }
+  }
+  assert.equal(app.notices.length, 2);
   plugin.unload();
 });
 

@@ -1,7 +1,7 @@
 {
   "id": "yunjian-vault-sync",
   "name": "Yunjian S3 Sync",
-  "version": "1.0.27",
+  "version": "1.0.28",
   "minAppVersion": "1.11.4",
   "description": "通过 S3 兼容对象存储双向同步笔记和附件，支持端到端加密、批量同步插件、同步预览和冲突处理。",
   "author": "云笺",

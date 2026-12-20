@@ -331,7 +331,9 @@ export default class VaultS3Sync extends Plugin {
     finally { notice.hide(); this.loadingPlugins = false; }
   }
   showActivity() {
-    this.browserPage = new ActivityPage(this, readActivity(this.app));
+    const runs = readActivity(this.app);
+    if (!runs.length) return new Notice('云笺 · 暂无同步记录');
+    this.browserPage = new ActivityPage(this, runs);
     this.browserPage.open();
   }
   pickHistory() {
@@ -447,7 +449,7 @@ export default class VaultS3Sync extends Plugin {
       this.scheduler.setBusy(false);
     }
   }
-  async run(manual, pluginsOnly = false) {
+  async run(manual, pluginsOnly = false, beforePreview) {
     if (this.stopped) return;
     if (this.busy) {
       if (manual && this.progress) this.progress.show();
@@ -470,6 +472,8 @@ export default class VaultS3Sync extends Plugin {
       if (!manual && !lastSync) return;
       const startedAt = activity.run.start;
       this.progress = new ProgressPanel(Notice, this.status, manual);
+      // The settings button shows progress during this check instead of a second notice.
+      if (beforePreview) this.progress.hide();
       this.status?.setText('云笺 · 正在比较');
       const remote = await openRemote(raw, this.app.secretStorage, this.settings.encryptionId, !pluginsOnly);
       const selection = manual && readSelection(this.app, remote.scope);
@@ -508,10 +512,21 @@ export default class VaultS3Sync extends Plugin {
       if (verified.length) await applyPlan(verified, local, remote, baseline, checkpoint, active);
       await progress.wait();
       active();
+      if (pluginsOnly && !plugins.length) {
+        new Notice('所选插件已一致。');
+        return;
+      }
+      // A settings check is not a confirmed first sync. 'forget' only refers
+      // to an old index entry whose file is absent on both sides.
+      if (beforePreview && !plugins.length && rows.every(row => row.action === 'same' || row.action === 'forget')) {
+        new Notice('两端文件内容一致。' + (remote.digestWarning || ''));
+        return;
+      }
       let approval;
       if (manual) {
         this.progress.hide();
         this.progress = null;
+        beforePreview?.();
         this.status?.setText('云笺 · 等待确认');
         approval = await preview(this.app, rows, (remote.encrypted ? '🔒 端到端加密 · ' : '') + remote.root + '/' + remote.prefix, this,
           { plugins, pluginsOnly, hits: cache.hits, reads: cache.reads, unchanged: cache.unchanged, verifiedByOssCrc64: verified.length,
@@ -538,7 +553,7 @@ export default class VaultS3Sync extends Plugin {
       }
       if (pluginsOnly) {
         this.logActivity(activity, 'ok');
-        new Notice(packageSummary || '所选插件已一致。');
+        new Notice(packageSummary);
         return;
       }
       active();

@@ -82,7 +82,7 @@
 }
 .yj-icon svg.svg-icon { width: 18px; height: 18px; stroke-width: 1.8; }
 .yj-settings .setting-item > .yj-icon { margin: 0; }
-.yj-settings .setting-item:is(.yj-overview, .yj-packages, .yj-footer) > * { align-self: center; }
+.yj-settings .setting-item:is(.yj-overview, .yj-packages) > * { align-self: center; }
 .yj-settings .yj-overview {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
@@ -151,8 +151,6 @@
 .yj-settings :is(.yj-keys, .yj-group) .setting-item-control:has(input:is([type=text], [type=password]), textarea) { width: 48%; }
 .yj-settings input[type=number] { width: 92px; text-align: right; }
 .yj-settings textarea { resize: vertical; line-height: 1.5; }
-.yj-settings .yj-footer { border: none; padding: 9px 2px; }
-.yj-settings .yj-footer.is-dirty button { background: var(--yj-solid); color: white; }
 .yj-feedback:not(:empty), .yj-alert:not(:empty), :is(.yj-settings, .yj-modal) .yj-review {
   padding: 10px 14px;
   margin: 8px 0;
@@ -220,9 +218,21 @@ body:not(.is-mobile) .modal.yj-modal { width: min(720px, 92vw); max-width: 92vw;
 .yj-badge:is([data-action=review], [data-action=missing]) { color: var(--text-warning, var(--color-orange)); }
 .yj-badge:is([data-action=skip], [data-action=excluded]) { color: var(--text-muted); }
 .yj-modal pre { background: var(--background-secondary); border-radius: 10px; padding: 14px; font-size: var(--font-ui-small); line-height: 1.7; }
-.yj-modal .yj-run > summary { font-weight: 550; }
-.yj-modal .yj-run > summary::marker { color: var(--yj-ink); }
-.yj-modal .yj-run[data-status=failed] > summary { color: var(--text-error); }
+.yj-modal .yj-file .setting-item-description { white-space: pre-line; }
+.yj-modal .yj-run > summary {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-weight: 550;
+  list-style: none;
+}
+.yj-run > summary::-webkit-details-marker { display: none; }
+.yj-run[open] > summary .yj-icon { transform: rotate(90deg); }
+.yj-run > summary small { margin-inline-start: 12px; font-size: var(--font-ui-small); font-weight: 400; color: var(--text-muted); }
+.yj-run > summary .yj-badge { margin-inline-start: auto; }
+.yj-run[data-status=failed] > summary .yj-badge { color: var(--text-error); }
+.yj-run[data-status=cancelled] > summary .yj-badge { color: var(--text-muted); }
+.yj-modal .yj-run[open] > summary { border-bottom: 1px solid var(--yj-line); }
 .yj-progress progress { accent-color: var(--yj-ink); height: 6px; }
 .yj-progress small { font-variant-numeric: tabular-nums; opacity: .85; }
 .yj-progress small:empty, .yj-progress div:empty { display: none; }
@@ -231,19 +241,18 @@ body:not(.is-mobile) .modal.yj-modal { width: min(720px, 92vw); max-width: 92vw;
 /* Obsidian stacks non-toggle rows on phones. A fixed flex basis becomes blank height. */
 .is-phone .yj-settings .setting-item-info { flex-basis: auto; }
 @container yunjian (min-width: 561px) {
-  .is-phone .yj-settings .setting-item:is(.yj-packages, .yj-footer) {
+  .is-phone .yj-settings .setting-item.yj-packages {
     flex-direction: row;
     align-items: center;
   }
-  .is-phone .yj-settings .setting-item:is(.yj-lock, .yj-packages, .yj-footer) .setting-item-control {
+  .is-phone .yj-settings .setting-item:is(.yj-lock, .yj-packages) .setting-item-control {
     width: auto;
     flex-wrap: nowrap;
   }
-  .is-phone .yj-settings :is(.yj-lock, .yj-packages, .yj-footer) .setting-item-control button { width: auto; }
+  .is-phone .yj-settings :is(.yj-lock, .yj-packages) .setting-item-control button { width: auto; }
 }
 @container yunjian (max-width: 560px) {
   :is(.yj-settings, .yj-modal) .setting-item { flex-flow: row wrap; gap: 8px; }
-  .yj-modal .setting-item-info { flex: 1 1 125px; }
   .yj-settings .setting-item-info { flex-basis: auto; }
   .yj-settings .yj-group .mod-toggle { flex-wrap: nowrap; }
   .yj-settings .yj-group .mod-toggle .setting-item-control { flex-shrink: 0; }
@@ -296,14 +305,7 @@ body:not(.is-mobile) .modal.yj-modal { width: min(720px, 92vw); max-width: 92vw;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     margin-top: 6px;
   }
-  .yj-settings .setting-item.yj-footer {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: 12px;
-    align-items: center;
-    padding: 4px 2px;
-  }
-  .yj-settings :is(.yj-lock, .yj-packages, .yj-footer) .setting-item-control button {
+  .yj-settings :is(.yj-lock, .yj-packages) .setting-item-control button {
     padding: 6px 10px;
     border: 1px solid var(--yj-line);
     background: var(--background-secondary);
@@ -311,8 +313,6 @@ body:not(.is-mobile) .modal.yj-modal { width: min(720px, 92vw); max-width: 92vw;
     font-size: var(--font-ui-small);
     box-shadow: none;
   }
-  .yj-settings .yj-footer.is-dirty .setting-item-control button { background: var(--yj-solid); color: white; }
-  .yj-modal .setting-item-control { margin-inline-start: auto; }
 }
 @container yunjian (max-width: 450px) {
   .yj-settings .yj-overview .setting-item-info { display: block; }
@@ -346,7 +346,7 @@ body:not(.is-mobile) .modal.yj-modal { width: min(720px, 92vw); max-width: 92vw;
   flex: 0 1 auto;
 }
 .yj-modal .yj-search .setting-item-control { flex: 1 1 260px; }
-.yj-modal .yj-search .setting-item-info { flex: 0 1 108px; }
+.yj-modal .yj-search .setting-item-info { flex: 0 1 10em; }
 .yj-modal .yj-search input[type=text] { flex: 1 1 125px; min-width: 0; width: 130px; }
 .yj-modal .yj-summary { word-break: keep-all; text-wrap: balance; }
 .yj-modal .vault-s3-plan .setting-item { gap: 10px; border-top: 1px solid var(--yj-line); }
@@ -354,20 +354,64 @@ body:not(.is-mobile) .modal.yj-modal { width: min(720px, 92vw); max-width: 92vw;
 .yj-modal .vault-s3-plan .setting-item-control:empty { display: none; }
 .yj-modal .vault-s3-plan .yj-badge { width: 6em; text-align: center; padding-inline: 2px; }
 .yj-modal .vault-s3-plan .setting-item-name { font-weight: 500; }
-@container yunjian (max-width: 440px) {
-  .yj-modal .yj-search .setting-item-info { display: flex; align-items: center; gap: 8px; flex-basis: 100%; }
-  .yj-modal .yj-search .setting-item-description { margin-top: 0; }
-  .yj-modal .yj-actions .setting-item-control,
-  .yj-modal .yj-search .setting-item-control:has(input + button:last-child) {
+
+/* Phone modals force column flow even in landscape. Do not use a width as a height. */
+.is-phone .yj-modal .modal-content > * { flex-shrink: 0; }
+@container yunjian (width > 560px) {
+  .is-phone .modal.yj-modal .setting-item { flex-direction: row; align-items: center; gap: 10px; }
+  .is-phone .modal.yj-modal .setting-item .setting-item-control,
+  .is-phone .modal.yj-modal .setting-item-control :is(button, select) { width: auto; }
+}
+@container yunjian (max-width: 560px) {
+  .modal.yj-modal .setting-item {
     display: grid;
-    grid-template-columns: max-content minmax(0, 1fr);
-    width: 100%;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 7px;
+    padding-block: 9px;
   }
-  .yj-modal .yj-search .setting-item-control:has(input + button:last-child) {
-    grid-template-columns: minmax(0, 1fr) max-content;
+  .modal.yj-modal .setting-item-info { align-self: center; }
+  .yj-modal .setting-item-info:has(> .setting-item-name:empty):has(> .setting-item-description:empty),
+  .yj-modal .setting-item-description:empty, .yj-modal .setting-item-control:empty { display: none; }
+  .yj-modal .setting-item-description, .yj-modal .modal-content p, .yj-run > summary small {
+    font-size: .875em;
+    line-height: 1.4;
+    padding-top: 0;
   }
-  .yj-modal .yj-actions .setting-item-control button,
-  .yj-modal .yj-search .setting-item-control input[type=text] { width: 100%; }
-  .yj-modal .vault-s3-plan .setting-item-control { width: auto; }
-  .yj-modal .vault-s3-plan .setting-item-control select { max-width: 100%; }
+  .yj-modal .setting-item-control { margin: 0; align-self: center; }
+  .yj-modal .setting-item-control :is(select, input, button) { min-width: 0; }
+  .yj-modal .setting-item-control button:not(.mod-cta) {
+    color: var(--yj-ink);
+    background: var(--yj-wash);
+    box-shadow: none;
+  }
+  .yj-modal .setting-item-control button { font-size: var(--font-ui-small); padding: 7px 10px; }
+  .yj-modal .setting-item:is(.mod-toggle, .yj-file),
+  .yj-modal .setting-item:has(> .setting-item-control > button:only-child) {
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 10px;
+  }
+  .yj-modal .yj-file { border-top: 1px solid var(--yj-line); }
+  .yj-modal .yj-file .setting-item-name { font-weight: 600; }
+  .yj-modal .yj-file .setting-item-description { text-wrap: pretty; }
+  .yj-modal .yj-run .yj-list { padding-bottom: 9px; }
+  .yj-modal .yj-run { padding-inline: 11px; }
+  .yj-modal .yj-run > summary { padding: 9px 0; }
+  .yj-run > summary small { display: block; margin: 1px 0 0; }
+  .modal.yj-modal .yj-search { padding: 4px 0 12px; }
+  .yj-modal .yj-search .setting-item-info { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; }
+  .yj-modal .yj-search .setting-item-description { margin-top: 0; }
+  .yj-modal .setting-item-control:has(> :nth-child(2)) {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .yj-modal .setting-item-control:has(> button:nth-child(3):last-child) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .yj-modal .yj-actions .setting-item-control { grid-template-columns: auto minmax(0, 1fr); }
+  .yj-modal .yj-search .setting-item-control:has(> input + :last-child) { grid-template-columns: minmax(0, 1fr) auto; }
+  .yj-modal .yj-search .setting-item-control > :is(select, button) { min-height: var(--input-height); }
+  .yj-modal .yj-search .setting-item-control, .yj-modal .yj-actions .setting-item-control,
+  .yj-modal .setting-item .setting-item-control :is(button, input[type=text], select) { width: 100%; }
+  .yj-modal .vault-s3-plan .setting-item:has(> .yj-badge) { grid-template-columns: auto minmax(0, 1fr); }
+  .yj-modal .vault-s3-plan .yj-badge { margin: 0; width: auto; padding-inline: 6px; }
+  .yj-modal .vault-s3-plan .setting-item-control { grid-column: 1 / -1; }
 }

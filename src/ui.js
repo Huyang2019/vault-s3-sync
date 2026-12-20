@@ -369,8 +369,9 @@ class SwitchMerge extends SyncModal {
     Object.assign(this, { path, versions, draft, apply });
   }
   onOpen() {
-    this.setTitle('手动合并 · ' + this.path);
+    this.setTitle('手动合并');
     const el = this.contentEl;
+    el.createEl('p', { cls: 'yj-target', text: this.path });
     const panes = el.createDiv();
     Object.assign(panes.style, { display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(min(100%, 210px),1fr))', gap: '12px' });
     for (const [key, label] of [['plain', '明文版本'], ['encrypted', '加密版本']]) {
@@ -425,7 +426,7 @@ class SwitchConflictPanel extends SyncModal {
           this.close();
         });
       });
-    const search = new Setting(el).setName('筛选冲突').addText(t => t.setPlaceholder('文件名或路径').onChange(value => {
+    const search = decorate(new Setting(el), 'yj-search').setName('筛选冲突').addText(t => t.setPlaceholder('文件名或路径').onChange(value => {
       query = fold(value.trim());
       show();
     }));
@@ -610,20 +611,25 @@ export class SyncSettings extends PluginSettingTab {
     const draft = { ...plugin.settings };
     const secrets = plugin.secrets();
     let savedSecrets = { ...secrets };
+    let optionNotice;
     const autoSave = (control, key, initial, parse = value => value) => {
       let saved = initial;
       control.setValue(initial).onChange(value => {
+        if (value === saved) return;
         const next = parse(value);
+        optionNotice?.hide();
         try {
           plugin.saveOption(key, next);
-          draft[key] = next;
-          saved = value;
-          if (key === 'pathStyle') { clearPasswords(); refreshLock(); edited(true); }
-          refresh();
         } catch (error) {
           control.setValue(saved);
-          new Notice('未能自动保存 · ' + error.message);
+          optionNotice = new Notice('未能自动保存 · ' + error.message);
+          return;
         }
+        draft[key] = next;
+        saved = value;
+        if (key === 'pathStyle') { clearPasswords(); refreshLock(); edited(true); }
+        refresh();
+        optionNotice = new Notice('此项已自动保存。', 1800);
       });
     };
     const overview = decorate(new Setting(el).setName('云笺'), 'yj-overview', 'cloud');
@@ -734,16 +740,24 @@ export class SyncSettings extends PluginSettingTab {
       Boolean(encryption.password || encryption.confirmation) ||
       Object.keys(draft).some(k => draft[k] !== plugin.settings[k]) ||
       Object.keys(secrets).some(k => secrets[k] !== savedSecrets[k]);
+    const closeForPreview = () => {
+      if (this.page === el && !dirty()) this.app.setting?.close();
+    };
     const packages = new Setting(el).setName('插件同步')
       .addButton(b => b.setButtonText('选择插件').onClick(() => {
-        if (pending || dirty()) return new Notice(pending ? '请先完成加密模式切换。' : '请先保存设置。');
+        if (pending || dirty()) return new Notice(pending ? '请先完成加密模式切换。' : '请先点顶部的「保存并预览」。');
         plugin.pickPlugins(refreshPlugins);
       }))
       .addButton(b => {
-        quickPreview = b.setButtonText('同步已选插件').onClick(() => {
-          if (pending || dirty()) return new Notice(pending ? '请先完成加密模式切换。' : '请先保存设置。');
-          this.app.setting?.close();
-          plugin.run(true, true);
+        quickPreview = b.setButtonText('同步已选插件').onClick(async () => {
+          if (pending || dirty()) return new Notice(pending ? '请先完成加密模式切换。' : '请先点顶部的「保存并预览」。');
+          b.setDisabled(true).setButtonText('正在检查…');
+          try {
+            await plugin.run(true, true, closeForPreview);
+          } finally {
+            b.setButtonText('同步已选插件');
+            if (this.page === el) refreshPlugins();
+          }
         });
       });
     decorate(packages, 'yj-packages', 'blocks');
@@ -898,28 +912,21 @@ export class SyncSettings extends PluginSettingTab {
         } catch (err) { if (revision === testRevision) diagnosis.setText('连接失败 · ' + err.message); }
         finally { b.setDisabled(false); }
       }));
-    const saveHint = '自动同步和删除策略即时保存。修改连接、加密或传输规则后请保存。';
-    const footer = decorate(new Setting(el).setDesc(saveHint)
-      .addButton(b => b.setButtonText('保存设置').onClick(() => save(b, false))), 'yj-footer');
-    const feedback = el.createDiv({ cls: 'yj-feedback', attr: { 'aria-live': 'polite' } });
     const edited = (connectionChanged = false) => {
       if (connectionChanged) {
         testRevision++;
         diagnosis.empty();
       }
-      previewFeedback.setText('');
-      feedback.setText('');
-      const changed = dirty();
-      footer.settingEl.classList.toggle('is-dirty', changed);
-      footer.setDesc(changed ? '有未保存的修改，离开前请保存。' : saveHint);
+      previewFeedback.classList.toggle('is-error', false);
+      previewFeedback.setText(dirty() ? '有未保存的修改，请点「保存并预览」。' : '');
     };
     let saving = false;
     const save = async (button, withPreview, cleanup = false) => {
       if (saving) return;
       saving = true;
       el.inert = true;
-      const message = button === switchButton ? migrationFeedback : withPreview ? previewFeedback : feedback;
-      for (const area of [previewFeedback, migrationFeedback, feedback]) area.setText('');
+      const message = withPreview ? previewFeedback : migrationFeedback;
+      for (const area of [previewFeedback, migrationFeedback]) area.setText('');
       button.setDisabled(true);
       const saveCheck = this.legacyCheck = {};
       message.classList.toggle('is-error', false);
@@ -939,14 +946,15 @@ export class SyncSettings extends PluginSettingTab {
         edited();
         refresh();
         if (withPreview) {
-          this.app.setting?.close();
-          plugin.run(true);
+          button.setButtonText('正在检查…');
+          await plugin.run(true, false, closeForPreview);
         } else message.setText('已保存。');
       } catch (err) { message.classList.toggle('is-error', true); message.setText(err.message); }
       finally {
         saving = false;
         el.inert = false;
         refreshLock();
+        if (withPreview) button.setButtonText('保存并预览');
         button.setDisabled(false);
         if (this.legacyCheck === saveCheck) checkMigration();
       }
@@ -1021,7 +1029,8 @@ class MergePage extends SyncModal {
     this.applyChoices = apply;
   }
   onOpen() {
-    this.setTitle('合并预览 · ' + this.row.path);
+    this.setTitle('合并预览');
+    this.contentEl.createEl('p', { cls: 'yj-target', text: this.row.path });
     const plan = structuredClone(this.row.plan);
     showChoices(this.contentEl, plan);
     button(this.contentEl, '采用此结果并返回预览', () => {
@@ -1039,7 +1048,7 @@ class HistoryPage extends SyncModal {
     this.finishHistory = finish;
   }
   onOpen() {
-    this.setTitle((isCanvas(this.context.path) ? '历史版本恢复 · ' : '历史版本与合并 · ') + this.context.path);
+    this.setTitle(isCanvas(this.context.path) ? '历史版本恢复' : '历史版本与合并');
     this.showHistory();
   }
   onClose() {
@@ -1057,6 +1066,7 @@ class HistoryPage extends SyncModal {
   showHistory() {
     const root = this.contentEl, ctx = this.context;
     root.empty();
+    root.createEl('p', { cls: 'yj-target', text: ctx.path });
     root.createEl('p', { text: '恢复会先在本机保存当前原稿，再写入 OSS 新版本并更新本地笔记。' });
     for (const snapshot of ctx.snapshots) {
       const item = new Setting(root).setName('本机原稿 · ' + date(snapshot.time));
@@ -1087,6 +1097,7 @@ class HistoryPage extends SyncModal {
     const root = this.contentEl;
     root.empty();
     button(root, '返回历史', () => this.showHistory());
+    root.createEl('p', { cls: 'yj-target', text: this.context.path });
     if (plan) showChoices(root, plan);
     else versionPreview(root, this.context.path, text);
     if (stale) { root.createEl('p', { text: '当前笔记已有后续改动，不能直接覆盖。' }); return; }
@@ -1124,6 +1135,13 @@ function pagedList(root, items, render) {
   show();
 }
 
+function fileRow(list, path, detail) {
+  const split = path.lastIndexOf('/');
+  const row = decorate(new Setting(list), 'yj-file').setName(path.slice(split + 1));
+  const directory = split < 0 ? '' : path.slice(0, split);
+  return row.setDesc([directory, detail].filter(Boolean).join('\n'));
+}
+
 class HistoryBrowser extends SyncModal {
   constructor(plugin) {
     super(plugin.app);
@@ -1154,7 +1172,7 @@ export class CloudFilesPage extends SyncModal {
     }
     const limit = this.plugin.settings.downloadLimitMiB;
     root.createEl('p', { text: '文件超过本机 ' + limit + ' MiB 下载上限。这里只显示上次比对的结果，未下载文件内容。' });
-    const search = this.files.length > 1 && new Setting(root).setName('搜索路径');
+    const search = this.files.length > 1 && decorate(new Setting(root), 'yj-search').setName('搜索路径');
     const results = root.createDiv();
     const show = value => {
       results.empty();
@@ -1162,8 +1180,7 @@ export class CloudFilesPage extends SyncModal {
       const matches = this.files.filter(file => fold(file.path).includes(query));
       if (!matches.length) results.createEl('p', { text: '没有匹配的文件。' });
       pagedList(results, matches, (list, file) => {
-        const row = new Setting(list).setName(file.path).setDesc((file.size / MIB).toFixed(2) + ' MiB · 未同步');
-        row.settingEl.style.overflowWrap = 'anywhere';
+        fileRow(list, file.path, (file.size / MIB).toFixed(2) + ' MiB · 未同步');
       });
     };
     if (search) search.addText(t => t.setPlaceholder('文件名或目录').onChange(show));
@@ -1188,7 +1205,7 @@ export class NotePicker extends HistoryBrowser {
     const files = app.vault.getFiles().filter(file => isHistoryPath(file.path) &&
       !pathIssue(file.path, local.configDir) && !excluded(file.path) && local.normal(file.path) === file.path);
     files.sort((a, b) => Number(b === current) - Number(a === current) || b.stat.mtime - a.stat.mtime);
-    const search = new Setting(this.contentEl).setName('查找笔记或白板');
+    const search = decorate(new Setting(this.contentEl), 'yj-search').setName('查找笔记或白板');
     const results = this.contentEl.createDiv();
     const show = value => {
       results.empty();
@@ -1196,8 +1213,7 @@ export class NotePicker extends HistoryBrowser {
       const matches = files.filter(file => fold(file.path).includes(query));
       if (!matches.length) results.createEl('p', { text: '没有匹配的笔记或白板。' });
       pagedList(results, matches, (list, file) => {
-        const item = new Setting(list).setName(file.path);
-        if (file === current) item.setDesc('当前文件');
+        const item = fileRow(list, file.path, file === current ? '当前文件' : '');
         item.addButton(b => b.setButtonText('查看版本').onClick(() => this.viewNote(file)));
       });
     };
@@ -1218,12 +1234,8 @@ export class ActivityPage extends HistoryBrowser {
   onOpen() {
     this.setTitle('同步历史记录');
     const root = this.contentEl;
-    root.createEl('p', { text: '仅保存在本机，最多显示最近 30 次记录。' });
-    if (!this.runs.length) {
-      root.createEl('p', { text: '暂无记录。下次同步后可在这里查看。' });
-      return;
-    }
-    const search = new Setting(root).setName('搜索记录');
+    root.createEl('p', { text: '仅保存在本机，最多保留最近 30 次记录。' });
+    const search = decorate(new Setting(root), 'yj-search').setName('搜索记录');
     const results = root.createDiv();
     let query = '', failures = false;
     const show = () => {
@@ -1234,7 +1246,11 @@ export class ActivityPage extends HistoryBrowser {
         if (!files.length && query && !fold(run.reason).includes(query)) continue;
         const item = results.createEl('details', { cls: 'yj-run', attr: { 'data-status': run.status } });
         item.open = !!query || run.status === 'failed' || run === this.runs[0];
-        item.createEl('summary', { text: date(run.end) + ' · ' + modes[run.kind] + ' · ' + states[run.status] + ' · ' + run.total + ' 项' });
+        const summary = item.createEl('summary');
+        icon(summary, 'chevron-right');
+        const title = summary.createDiv({ text: modes[run.kind] + ' · ' + run.total + ' 项' });
+        title.createEl('small', { text: date(run.end) });
+        summary.createEl('span', { cls: 'yj-badge', text: states[run.status] });
         const info = ['开始于 ' + date(run.start)];
         if (run.skipped) info.push('跳过或排除 ' + run.skipped);
         if (run.pending) info.push('待处理 ' + run.pending);
@@ -1245,7 +1261,7 @@ export class ActivityPage extends HistoryBrowser {
           if (!item.open) return;
           item.ontoggle = null;
           pagedList(item, files.reverse(), (list, f) => {
-            const row = new Setting(list).setName(f.path).setDesc(actionNames[f.action] + ' · ' + date(f.time) +
+            const row = fileRow(list, f.path, actionNames[f.action] + ' · ' + date(f.time) +
               (f.source ? ' · 原位置 ' + f.source : ''));
             if (isHistoryPath(f.path)) {
               const file = this.plugin.app.vault.getAbstractFileByPath(f.path);
@@ -1256,7 +1272,6 @@ export class ActivityPage extends HistoryBrowser {
       }
       if (!results.children.length) results.createEl('p', { text: '没有匹配的记录。' });
     };
-    search.controlEl.style.flexWrap = 'wrap';
     search.addText(t => t.setPlaceholder('路径或失败原因').onChange(value => { query = fold(value.trim()); show(); }))
       .addDropdown(d => d.addOption('all', '全部').addOption('failed', '仅失败')
         .onChange(value => { failures = value === 'failed'; show(); }));
@@ -1300,8 +1315,7 @@ class RecyclePage extends SyncModal {
   showList() {
     const root = this.contentEl;
     root.empty();
-    const bar = new Setting(root).setName('已删除笔记和白板 · ' + this.notes.length);
-    bar.controlEl.style.flexWrap = 'wrap';
+    const bar = decorate(new Setting(root), 'yj-search').setName('已删除笔记和白板 · ' + this.notes.length);
     const results = root.createDiv();
     const show = () => {
       results.empty();
@@ -1309,12 +1323,9 @@ class RecyclePage extends SyncModal {
       const notes = this.notes.filter(note => fold(note.path).includes(query));
       if (!notes.length) results.createEl('p', { text: query ? '没有匹配的笔记或白板。' : '当前同步目录没有已删除的笔记或白板。' });
       pagedList(results, notes, (list, note) => {
-        const item = new Setting(list).setName(note.path);
-        item.settingEl.style.overflowWrap = 'anywhere';
-        const description = '删除于 ' + date(note.deletedAt) + ' · ';
-        if (!note.versions.length) item.setDesc(description + '没有可恢复的历史版本');
-        else item.setDesc(description + note.versions.length + ' 个版本')
-          .addButton(b => b.setButtonText('预览').onClick(() => this.previewNote(note)));
+        const versions = note.versions.length ? note.versions.length + ' 个版本' : '没有可恢复的历史版本';
+        const item = fileRow(list, note.path, '删除于 ' + date(note.deletedAt) + ' · ' + versions);
+        if (note.versions.length) item.addButton(b => b.setButtonText('预览').onClick(() => this.previewNote(note)));
       });
     };
     bar.addText(t => t.setPlaceholder('搜索文件名或原路径').setValue(this.query)

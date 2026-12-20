@@ -50,6 +50,11 @@ class PluginSettingTab {
   containerEl = new View();
   constructor(app) { this.app = app; }
 }
+class Notice {
+  static messages = [];
+  constructor(text) { this.text = text; Notice.messages.push(this); }
+  hide() { this.hidden = true; }
+}
 class Setting {
   settingEl = new View();
   descEl = new View();
@@ -78,7 +83,7 @@ for (const kind of ['Text', 'TextArea', 'Dropdown', 'Toggle', 'Button', 'ExtraBu
 }
 const { code } = await transform(await readFile(new URL('../src/ui.js', import.meta.url)), { format: 'cjs' });
 const module = {};
-const deps = { './history.js': history, './merge.js': merge, obsidian: { setIcon() {}, Modal, PluginSettingTab, Setting, Notice: class {} }, './sync.js': sync };
+const deps = { './history.js': history, './merge.js': merge, obsidian: { setIcon() {}, Modal, PluginSettingTab, Setting, Notice }, './sync.js': sync };
 runInNewContext(code, { module, structuredClone, require: id => deps[id] });
 const { preview, SyncSettings } = module.exports;
 const summaryText = summary => summary.text.replaceAll('\u00a0', ' ');
@@ -296,12 +301,14 @@ test('移动筛选合并两个方向，搜索新旧路径，云端移动参与�
   assert.equal(await approval, null);
 });
 
-test('开库、前台和编辑后同步默认关闭，设置后按布尔值和秒数保存', async () => {
+test('自动保存成功后只保留最新提示，失败时回退选项，其他编辑仍需手动保存', async () => {
+  Notice.messages = [];
   const plugin = {
     settings: { endpoint: 'old', pathStyle: true, minutes: 0, deleteMode: 'manual' },
     secrets: () => ({}),
     saveOption(key, value) { this.settings[key] = value; },
-    async configure(settings) { this.saved = settings; }
+    async configure(settings) { this.settings = { ...settings }; },
+    run() { this.ran = true; }
   };
   const tab = new SyncSettings({}, plugin);
   tab.display();
@@ -310,20 +317,44 @@ test('开库、前台和编辑后同步默认关闭，设置后按布尔值和�
   const open = field('打开笔记库时同步'), focus = field('切回前台时同步'), idle = field('停止编辑后同步');
   assert.deepEqual([open.value, focus.value, idle.value], [false, false, '0']);
   field('Endpoint').change('unfinished');
+  assert.equal(Notice.messages.length, 0);
   field('路径式访问').change(false);
   field('定时同步').change('15');
   field('云端删除策略').change('scheduled');
   open.change(true);
   focus.change(true);
   idle.change('30');
+  idle.change('30');
+  assert.deepEqual(Notice.messages.map(n => n.text), Array(6).fill('此项已自动保存。'));
+  assert.equal(Notice.messages.filter(n => !n.hidden).length, 1);
+  assert.match(tab.page.children[1].text, /未保存/);
+  assert.equal(plugin.ran, undefined);
   assert.deepEqual(plugin.settings, {
     endpoint: 'old', pathStyle: false, minutes: 15, deleteMode: 'scheduled', autoOpen: true, autoFocus: true, idleSeconds: 30
   });
   plugin.saveOption = () => { throw Error('busy'); };
   idle.change('60');
   assert.equal(idle.value, '30');
-  await controls.flatMap(c => c.fields || []).find(f => f.text === '保存设置').click();
-  assert.deepEqual([plugin.saved.autoOpen, plugin.saved.autoFocus, plugin.saved.idleSeconds], [true, true, 30]);
+  assert.deepEqual(Notice.messages.filter(n => !n.hidden).map(n => n.text), ['未能自动保存 · busy']);
+  await findControl(tab.page, '保存并预览')();
+  assert.equal(plugin.ran, true);
+  assert.equal(tab.page.children[1].text, '');
+  assert.deepEqual([plugin.settings.endpoint, plugin.settings.autoOpen, plugin.settings.autoFocus, plugin.settings.idleSeconds],
+    ['unfinished', true, true, 30]);
+});
+
+test('加密目标的路径式访问和删除阈值保留为草稿，不提示自动保存', () => {
+  Notice.messages = [];
+  const tab = new SyncSettings({}, {
+    settings: { bucket: 'notes', encryptionId: 'stored', pathStyle: true, deleteBatchLimit: 10 },
+    secrets: () => ({})
+  });
+  tab.display();
+  const rows = tab.page.children.filter(c => c.tag === 'details').flatMap(c => c.children);
+  rows.find(c => c.name === '路径式访问').fields[0].change(false);
+  rows.find(c => c.name === '批量删除确认阈值').fields[0].change('12');
+  assert.equal(Notice.messages.length, 0);
+  assert.match(tab.page.children[1].text, /未保存.*保存并预览/);
 });
 
 test('保存并预览使用当前目标和密钥，保存失败时留在原页且不发起同步', async () => {
@@ -336,7 +367,10 @@ test('保存并预览使用当前目标和密钥，保存失败时留在原页�
       this.settings = settings;
       events.push(secrets.secretAccessKey);
     },
-    run(manual) { events.push([manual, this.settings.endpoint]); }
+    run(manual, pluginsOnly, beforePreview) {
+      events.push([manual, pluginsOnly, this.settings.endpoint]);
+      beforePreview();
+    }
   };
   const tab = new SyncSettings({ setting: { close: () => events.push('close') } }, plugin);
   tab.display();
@@ -352,7 +386,43 @@ test('保存并预览使用当前目标和密钥，保存失败时留在原页�
   assert.equal(button.disabled, false);
   change('Secret Access Key', 'example-key');
   await button.click();
-  assert.deepEqual(events, ['example-key', 'close', [true, 'https://new.example']]);
+  assert.deepEqual(events, ['example-key', [true, false, 'https://new.example'], 'close']);
+});
+
+test('保存并预览在原页等待检查，一致时恢复按钮，切换页面后不误关新页', async () => {
+  let closed = 0, saved = 0, preview, finish;
+  const tab = new SyncSettings({ setting: { close() { closed++; } } }, {
+    settings: { bucket: 'notes' }, secrets: () => ({}),
+    configure() { saved++; },
+    run(manual, pluginsOnly, beforePreview) {
+      preview = beforePreview;
+      return new Promise(resolve => { finish = resolve; });
+    }
+  });
+  tab.display();
+  const root = tab.page, button = root.children[0].fields[0];
+  const check = button.click();
+  await Promise.resolve();
+  assert.equal(button.text, '正在检查…');
+  assert.equal(button.disabled, true);
+  await button.click();
+  assert.equal(saved, 1);
+  assert.equal(closed, 0);
+  finish();
+  await check;
+  assert.equal(tab.page, root);
+  assert.equal(root.inert, false);
+  assert.equal(button.text, '保存并预览');
+  assert.equal(button.disabled, false);
+  assert.equal(closed, 0);
+  const next = button.click();
+  await Promise.resolve();
+  tab.hide();
+  tab.display();
+  preview();
+  finish();
+  await next;
+  assert.equal(closed, 0);
 });
 
 function findControl(view, text) {
@@ -453,6 +523,9 @@ test('设置页可搜索笔记查看历史，排除目录不出现在候选中',
   picker.open();
   const root = picker.contentEl;
   assert.equal(root.children[1].children[0].children.length, 2);
+  const first = root.children[1].children[0].children[0];
+  assert.equal(first.name, '今日.md');
+  assert.equal(first.desc, '日记\n当前文件');
   root.children[0].fields[0].change('昨日');
   findControl(root, '查看版本')();
   assert.equal(plugin.selected, files[1]);
@@ -462,7 +535,7 @@ test('同步历史按失败原因和移动前路径查找，并可跳转笔记�
   const note = { path: '新.md', extension: 'md' };
   const plugin = { app: { vault: { getAbstractFileByPath: () => note } }, history(file) { this.selected = file; } };
   const runs = [
-    { start: 1, end: 2, kind: 'auto', status: 'failed', reason: '403 拒绝访问', files: [], total: 0 },
+    { start: 1, end: 2, kind: 'auto', status: 'failed', reason: '403 拒绝访问', files: [{ path: '已传.md', time: 1, action: 'up' }], total: 1 },
     { start: 3, end: 4, kind: 'manual', status: 'ok', reason: '', files: [{ path: '新.md', source: '旧.md', time: 4, action: 'moveLocal' }], total: 1 }
   ];
   const page = new module.exports.ActivityPage(plugin, runs);
@@ -472,7 +545,7 @@ test('同步历史按失败原因和移动前路径查找，并可跳转笔记�
   search.fields[1].change('failed');
   assert.equal(list.children.length, 1);
   search.fields[0].change('拒绝');
-  assert.match(list.children[0].children[0].text, /失败/);
+  assert.equal(list.children[0].children[0].children.at(-1).text, '失败');
   search.fields[1].change('all');
   search.fields[0].change('旧.md');
   assert.equal(list.children.length, 1);
@@ -594,7 +667,8 @@ test('云端占位详情按路径搜索，显示大小与限制，点击调整�
   search.fields[0].change('MOV');
   const rows = list.children[0].children;
   assert.equal(rows.length, 1);
-  assert.equal(rows[0].name, '素材/视频.mov');
+  assert.equal(rows[0].name, '视频.mov');
+  assert.match(rows[0].desc, /^素材\n/);
   assert.match(rows[0].desc, /10.00 MiB · 未同步/);
   findControl(page.contentEl, '调整传输上限')();
   assert.deepEqual(opened, ['open', 'sync']);
@@ -730,7 +804,8 @@ test('加密密码独立于连接设置，关闭或成功保存后清空，预�
   pwd.change(secret);
   repeat.change(secret);
   assert.equal(pwd.inputEl.type, 'password');
-  await findControl(root, '保存设置')();
+  await findControl(root, '保存并预览')();
+  assert.deepEqual(ran.slice(0, 2), [true, false]);
   assert.equal(saved.encryption.password, secret);
   assert.ok(!JSON.stringify([saved.draft, saved.credentials]).includes(secret));
   assert.equal(pwd.value + repeat.value, '');
@@ -744,8 +819,43 @@ test('加密密码独立于连接设置，关闭或成功保存后清空，预�
   assert.equal(group().style.display, 'none');
   tab.display();
   assert.equal(group().style.display, 'none');
-  findControl(root, '同步已选插件')();
-  assert.deepEqual(ran, [true, true]);
+  await findControl(tab.page, '同步已选插件')();
+  assert.deepEqual(ran.slice(0, 2), [true, true]);
+});
+
+test('同步已选插件比对期间留在设置页，只在需要预览时关闭原页面', async () => {
+  let closed = 0, preview, finish;
+  const tab = new SyncSettings({ setting: { close() { closed++; } } }, {
+    settings: { bucket: 'notes' }, secrets: () => ({}),
+    pluginSelection: () => ({ enabled: true, ids: ['demo'] }),
+    run: (manual, only, beforePreview) => {
+      preview = beforePreview;
+      return new Promise(resolve => { finish = resolve; });
+    }
+  });
+  tab.display();
+  const root = tab.page;
+  const button = root.children.find(c => c.name === '插件同步').fields[1];
+  const same = button.click();
+  assert.equal(closed, 0);
+  assert.equal(button.disabled, true);
+  finish();
+  await same;
+  assert.equal(tab.page, root);
+  assert.equal(button.disabled, false);
+  assert.equal(button.text, '同步已选插件');
+  assert.equal(closed, 0);
+  const changed = button.click();
+  preview();
+  assert.equal(closed, 1);
+  finish();
+  await changed;
+  const left = button.click();
+  tab.hide();
+  preview();
+  finish();
+  await left;
+  assert.equal(closed, 1);
 });
 
 test('模式切换列出目标和待处理文件，关闭窗口不会同意迁移，恢复时锁定方向', async () => {
@@ -917,16 +1027,17 @@ test('保存期间阻止重复提交，离开设置后不关闭新页面或弹�
   const tab = new SyncSettings({ setting: { close() { closed = true; } } }, plugin);
   tab.display();
   const root = tab.containerEl.children[0];
-  const footer = root.children.find(c => c.settingEl?.classes.has('yj-footer'));
+  assert.equal(findControl(root, '保存设置'), undefined);
+  const feedback = root.children[1];
   const storage = root.children.find(c => c.children?.some(row => row.name === 'Bucket'));
   const bucket = storage.children.find(c => c.name === 'Bucket').fields[0];
   bucket.change('new');
-  assert.match(footer.desc, /未保存/);
+  assert.match(feedback.text, /未保存.*保存并预览/);
   bucket.change('notes');
-  assert.doesNotMatch(footer.desc, /未保存/);
+  assert.equal(feedback.text, '');
   const save = findControl(root, '保存并预览')();
   assert.equal(root.inert, true);
-  await findControl(root, '保存设置')();
+  await findControl(root, '保存并预览')();
   assert.equal(calls, 1);
   tab.hide();
   finish();

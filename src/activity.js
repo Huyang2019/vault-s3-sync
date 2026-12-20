@@ -4,7 +4,8 @@ const maxRuns = 30, maxFiles = 3000, maxChars = 400000;
 
 export function readActivity(app) {
   const rows = app.loadLocalStorage(key);
-  return Array.isArray(rows) ? rows : [];
+  // Ignore old empty runs. Nonempty runs can have their file details trimmed.
+  return Array.isArray(rows) ? rows.filter(run => run?.total > 0) : [];
 }
 
 export function startActivity(kind) {
@@ -19,15 +20,12 @@ export function startActivity(kind) {
 
 export function saveActivity(app, activity, status, reason = '') {
   const run = activity.run;
+  if (!run.total) return;
   run.end = Date.now();
   run.status = status;
   run.reason = String(reason).replace(/https?:\/\/\S+/gi, '[地址]')
     .replace(/(?:authorization|accesskeyid|secretaccesskey|sessiontoken|signature)\s*[:=].*/gi, '[凭据]').slice(0, 500);
-  const previous = readActivity(app);
-  // Frequent automatic checks with no changes should not bury real transfers.
-  const idle = item => item?.kind === 'auto' && item.status === 'ok' && !item.total && !item.pending;
-  if (idle(run) && idle(previous[0])) previous.shift();
-  const recent = [run, ...previous].slice(0, maxRuns);
+  const recent = [run, ...readActivity(app)].slice(0, maxRuns);
   let remaining = maxChars, files = maxFiles;
   for (const item of recent) {
     let count = 0;
