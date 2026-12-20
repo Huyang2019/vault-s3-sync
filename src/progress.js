@@ -92,6 +92,7 @@ export class ProgressPanel {
     if (!this.root?.isConnected) {
       const fragment = document.createDocumentFragment();
       const root = this.root = document.createElement('div');
+      root.className = "yj-progress";
       Object.assign(root.style, { display: 'grid', gap: '6px', overflowWrap: 'anywhere' });
       root.onclick = event => event.stopPropagation();
       const add = tag => root.appendChild(document.createElement(tag));

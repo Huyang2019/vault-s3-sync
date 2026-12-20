@@ -1,0 +1,286 @@
+/* Shared tokens stay inside the plugin. Obsidian supplies typography and surfaces. */
+.yj-settings, .yj-modal, .yj-progress {
+  --yj-ink: #19695f;
+  --yj-solid: #17695f;
+  --yj-line: var(--background-modifier-border);
+  --yj-wash: color-mix(in srgb, var(--yj-ink) 8%, var(--background-primary));
+  --yj-warn: color-mix(in srgb, var(--text-warning, var(--color-orange)) 11%, var(--background-primary));
+  --yj-radius: 12px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.theme-dark :is(.yj-settings, .yj-modal, .yj-progress) {
+  --yj-ink: #82d5c2;
+  --yj-solid: #217469;
+}
+.yj-settings, .yj-modal .modal-content { container: yunjian / inline-size; }
+.yj-settings { max-width: 820px; margin: 0 auto; padding-bottom: 12px; }
+:is(.yj-settings, .yj-modal) .setting-item {
+  gap: 12px;
+  margin: 0;
+  background: transparent;
+  border-radius: 0;
+  padding: 12px 0;
+  align-items: center;
+  border-color: var(--yj-line);
+}
+:is(.yj-settings, .yj-modal) .setting-item-info {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  flex: 1 1 140px;
+}
+:is(.yj-settings, .yj-modal) .setting-item-name, .yj-settings summary strong {
+  font-size: var(--font-ui-medium);
+  font-weight: 550;
+  color: var(--text-normal);
+  line-height: 1.45;
+}
+:is(.yj-settings, .yj-modal) .setting-item-description, .yj-group summary span:not(.yj-icon) {
+  display: block;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+  line-height: 1.55;
+  margin-top: 3px;
+}
+:is(.yj-settings, .yj-modal) .setting-item-control {
+  flex: 0 1 auto;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+:is(.yj-settings, .yj-modal) :is(input, textarea, select, button) {
+  max-width: 100%;
+  border-radius: 8px;
+}
+:is(.yj-settings, .yj-modal) button {
+  height: auto;
+  min-height: 32px;
+  white-space: normal;
+  line-height: 1.4;
+  padding: 6px 12px;
+}
+:is(.yj-settings, .yj-modal) button.mod-cta {
+  background: var(--yj-solid);
+  color: white;
+  box-shadow: none;
+  font-weight: 550;
+}
+:is(.yj-settings, .yj-modal) button.mod-cta:hover:not(:disabled) { filter: brightness(1.12); }
+:is(.yj-settings, .yj-modal) .checkbox-container.is-enabled { background-color: var(--yj-solid); }
+:is(.yj-settings, .yj-modal) :is(button, summary, select):focus-visible {
+  outline: 2px solid var(--yj-ink);
+  outline-offset: 2px;
+}
+.yj-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  color: var(--yj-ink);
+}
+.yj-icon svg.svg-icon { width: 18px; height: 18px; stroke-width: 1.8; }
+.yj-settings .yj-overview {
+  padding: 20px;
+  border-radius: 16px;
+  border: 1px solid color-mix(in srgb, var(--yj-ink) 16%, transparent);
+  background: linear-gradient(110deg, var(--yj-wash), transparent 90%),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 480 110'%3E%3Ccircle cx='291' cy='39' r='22' fill='%23d29959' opacity='.21'/%3E%3Cg fill='%23389c8d'%3E%3Cpath opacity='.10' d='M0 110 Q90 55 168 81 T310 55 T480 16 V110Z'/%3E%3Cpath opacity='.13' d='M45 110 Q155 61 235 87 T382 69 T480 42 V110Z'/%3E%3Cpath opacity='.15' d='M171 110 Q267 80 321 92 T480 67 V110Z'/%3E%3C/g%3E%3C/svg%3E") right bottom / auto 100% no-repeat, var(--yj-wash);
+}
+.yj-overview > .yj-icon { width: 44px; height: 44px; border-radius: 14px; background: var(--yj-solid); color: white; }
+.yj-overview > .yj-icon svg.svg-icon { width: 27px; height: 27px; }
+.yj-settings .yj-overview .setting-item-name { font-size: 21px; letter-spacing: .08em; font-weight: 650; }
+.yj-settings .yj-overview .setting-item-description { color: var(--text-normal); white-space: pre-line; text-wrap: pretty; }
+.yj-settings .yj-overview button { min-height: 36px; padding-inline: 16px; }
+.yj-settings .yj-shortcuts { border: 0; padding: 10px 0 16px; }
+:is(.yj-shortcuts, .yj-actions) .setting-item-info { display: none; }
+.yj-settings .yj-shortcuts .setting-item-control { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); width: 100%; }
+.yj-settings .yj-shortcuts button {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 44px;
+  box-shadow: none;
+  border: 1px solid var(--yj-line);
+  border-radius: 10px;
+  background: var(--background-primary);
+}
+.yj-settings .yj-shortcuts button:hover { background: var(--yj-wash); }
+.yj-settings :is(.yj-lock, .yj-packages) { padding-inline: 14px; }
+.yj-settings .yj-lock { border-top: none; }
+.yj-settings :is(.yj-group, .yj-keys) select.dropdown { min-width: 134px; }
+.yj-settings .setting-item-control:has(.checkbox-container) { width: auto; justify-content: flex-end; }
+.yj-settings .setting-item-control input:not([type=checkbox]) { min-width: 0; }
+.yj-settings .yj-group .setting-item { border-top: 1px solid var(--yj-line); }
+.yj-settings .yj-packages { border-top: 1px solid var(--yj-line); margin-bottom: 8px; }
+.yj-settings .yj-keys { padding: 0 16px; background: var(--background-secondary); border-radius: var(--yj-radius); }
+.yj-settings .yj-group, .yj-modal .yj-run {
+  margin: 8px 0;
+  border: 1px solid var(--yj-line);
+  border-radius: var(--yj-radius);
+  padding: 0 16px;
+  background: var(--background-primary);
+}
+.yj-settings .yj-group > summary, .yj-modal .yj-run > summary {
+  cursor: pointer;
+  padding: 12px 0;
+  font-size: var(--font-ui-medium);
+  line-height: 1.5;
+}
+.yj-settings .yj-group > summary { display: flex; align-items: center; gap: 12px; list-style: none; }
+.yj-group > summary::-webkit-details-marker { display: none; }
+.yj-group > summary > div { flex: 1; min-width: 0; }
+.yj-group > summary > .yj-icon:last-child { color: var(--text-faint); }
+.yj-group[open] > summary > .yj-icon:last-child { transform: rotate(90deg); }
+.yj-settings .yj-group:is([open], :hover) { border-color: color-mix(in srgb, var(--yj-ink) 38%, var(--yj-line)); }
+.yj-settings .yj-group[open] summary strong { color: var(--yj-ink); }
+.yj-settings :is(.yj-keys, .yj-group) :is(input:is([type=text], [type=password]), textarea) { width: 230px; flex: 1 1 0; }
+.yj-settings :is(.yj-keys, .yj-group) .setting-item-control:has(input:is([type=text], [type=password]), textarea) { width: 48%; }
+.yj-settings input[type=number] { width: 92px; text-align: right; }
+.yj-settings textarea { resize: vertical; line-height: 1.5; }
+.yj-settings .yj-footer { border: none; padding: 9px 2px; }
+.yj-settings .yj-footer.is-dirty button { background: var(--yj-solid); color: white; }
+.yj-feedback:not(:empty), .yj-alert:not(:empty), :is(.yj-settings, .yj-modal) .yj-review {
+  padding: 10px 14px;
+  margin: 8px 0;
+  border: 0;
+  border-radius: 10px;
+  background: var(--yj-warn);
+  color: var(--text-normal);
+  font-size: var(--font-ui-small);
+  line-height: 1.6;
+}
+.yj-feedback:not(:empty) { background: var(--yj-wash); }
+.yj-feedback.is-error:not(:empty) { color: var(--text-error); background: color-mix(in srgb, var(--text-error) 7%, transparent); }
+
+/* Preview, history, migration, recovery and plugin picker. */
+body:not(.is-mobile) .modal.yj-modal { width: min(720px, 92vw); max-width: 92vw; }
+.yj-modal .modal-title { font-weight: 650; line-height: 1.45; white-space: normal; }
+.yj-modal .modal-content { line-height: 1.6; }
+.yj-modal .modal-content p { font-size: var(--font-ui-small); margin: 8px 0; color: var(--text-muted); }
+.yj-modal .modal-content .yj-target { margin: 0; user-select: text; }
+.yj-modal .modal-content .yj-summary {
+  padding: 12px 14px;
+  border-radius: var(--yj-radius);
+  color: var(--yj-ink);
+  font-size: var(--font-ui-medium);
+  font-weight: 600;
+  background: var(--yj-wash);
+}
+.yj-modal .yj-actions {
+  position: sticky;
+  z-index: 2;
+  top: 0;
+  background: var(--background-primary);
+  border: 0;
+  border-bottom: 1px solid var(--yj-line);
+  padding: 9px 0;
+  justify-content: flex-end;
+}
+.yj-modal button.yj-destructive.mod-cta { background: #ad3838; color: white; }
+.yj-modal .yj-filters { display: flex; flex-wrap: wrap; gap: 6px; margin: 14px 0 8px; }
+.yj-modal .yj-filters button {
+  border-radius: 20px;
+  box-shadow: none;
+  font-size: var(--font-ui-small);
+  padding: 5px 11px;
+  min-height: 29px;
+}
+.yj-modal .yj-filters button:not(.mod-cta) { background: var(--background-secondary); color: var(--text-muted); }
+.yj-modal .yj-filters button:not(.mod-cta):hover { color: var(--yj-ink); background: var(--yj-wash); }
+.yj-modal .yj-search { border: none; }
+.yj-modal .yj-list, .yj-modal .vault-s3-plan { scroll-margin-top: 64px; }
+.yj-modal :is(.yj-list, .vault-s3-plan) .setting-item { padding: 11px 0; }
+.yj-modal :is(.yj-list, .vault-s3-plan) .setting-item-name { font-size: var(--font-ui-small); user-select: text; }
+.yj-modal .yj-badge {
+  flex: 0 0 auto;
+  font-size: var(--font-ui-smaller);
+  font-weight: 550;
+  line-height: 1.55;
+  color: var(--yj-ink);
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  border-radius: 6px;
+  padding: 3px 7px;
+}
+.yj-badge[data-action=down] { color: var(--text-accent); }
+.yj-badge:is([data-action=deleteRemote], [data-action=trashLocal], [data-action=conflict]) { color: var(--text-error); }
+.yj-badge:is([data-action=review], [data-action=missing]) { color: var(--text-warning, var(--color-orange)); }
+.yj-badge:is([data-action=skip], [data-action=excluded]) { color: var(--text-muted); }
+.yj-modal pre { background: var(--background-secondary); border-radius: 10px; padding: 14px; font-size: var(--font-ui-small); line-height: 1.7; }
+.yj-modal .yj-run > summary { font-weight: 550; }
+.yj-modal .yj-run > summary::marker { color: var(--yj-ink); }
+.yj-modal .yj-run[data-status=failed] > summary { color: var(--text-error); }
+.yj-progress progress { accent-color: var(--yj-ink); height: 6px; }
+.yj-progress small { font-variant-numeric: tabular-nums; opacity: .85; }
+.yj-progress small:empty, .yj-progress div:empty { display: none; }
+.yj-progress button { border-radius: 7px; }
+
+@container yunjian (max-width: 560px) {
+  :is(.yj-settings, .yj-modal) .setting-item { flex-flow: row wrap; gap: 8px; }
+  :is(.yj-settings, .yj-modal) .setting-item-info { flex: 1 1 125px; }
+  .yj-settings :is(.yj-keys, .yj-group) .setting-item-control:has(input:is([type=text], [type=password]), textarea),
+  .yj-modal .setting-item-control:has(input[type=text]) { width: 100%; justify-content: flex-start; }
+  .yj-modal .setting-item-control input[type=text] { min-width: 0; flex: 1 1 135px; }
+  .yj-settings .yj-overview { padding: 15px; gap: 11px; }
+  .yj-settings .yj-shortcuts button { flex-direction: column; padding: 10px 2px; font-size: var(--font-ui-small); gap: 5px; }
+  .yj-settings :is(.yj-group, .yj-lock, .yj-packages) { padding-inline: 12px; }
+  .yj-settings .yj-group > summary { gap: 9px; }
+  .yj-modal .setting-item-control { margin-inline-start: auto; }
+}
+@container yunjian (max-width: 450px) {
+  .yj-settings .yj-packages .setting-item-control { width: 100%; }
+  .yj-settings .yj-packages button { flex: 1; }
+  .yj-settings .yj-lock .setting-item-control { margin-inline-start: auto; }
+  .yj-settings .yj-group .setting-item-control:has(select) { justify-content: flex-end; margin-inline-start: auto; }
+  .yj-settings .yj-group .setting-item-control select { width: 100%; }
+}
+@container yunjian (max-width: 380px) {
+  .yj-settings .yj-overview .setting-item-control, .yj-settings .yj-overview button { width: 100%; }
+  .yj-settings .yj-shortcuts .setting-item-control { gap: 5px; }
+  .yj-settings .yj-shortcuts button { font-size: var(--font-ui-smaller); }
+  .yj-settings .yj-lock .setting-item-control { width: 100%; }
+  .yj-modal .yj-actions .setting-item-control { gap: 5px; }
+  .yj-modal .yj-actions button { padding-inline: 8px; }
+}
+.is-mobile :is(.yj-settings, .yj-modal) button { min-height: 38px; }
+
+.yj-modal .yj-actions .setting-item-info:has(.setting-item-name:not(:empty)) { display: block; }
+.yj-modal .yj-actions .setting-item-name { color: var(--text-error); font-size: var(--font-ui-small); }
+
+/* Override the host's narrow-pane button stacks where a compact row fits. */
+.yj-modal :is(.yj-actions, .yj-search) .setting-item-control {
+  flex-direction: row;
+  justify-content: flex-end;
+  width: auto;
+}
+.yj-modal :is(.yj-actions, .yj-search) .setting-item-control button {
+  width: auto;
+  flex: 0 1 auto;
+}
+.yj-modal .yj-search .setting-item-control { flex: 1 1 260px; }
+.yj-modal .yj-search .setting-item-info { flex: 0 1 108px; }
+.yj-modal .yj-search input[type=text] { flex: 1 1 125px; min-width: 0; width: 130px; }
+.yj-modal .yj-summary { word-break: keep-all; text-wrap: balance; }
+.yj-modal .vault-s3-plan .setting-item { gap: 10px; border-top: 1px solid var(--yj-line); }
+.yj-modal .vault-s3-plan .setting-item-info { padding: 0; margin: 0; }
+.yj-modal .vault-s3-plan .setting-item-control:empty { display: none; }
+.yj-modal .vault-s3-plan .yj-badge { width: 6em; text-align: center; padding-inline: 2px; }
+.yj-modal .vault-s3-plan .setting-item-name { font-weight: 500; }
+@container yunjian (max-width: 440px) {
+  .yj-modal .yj-search .setting-item-info { display: flex; align-items: center; gap: 8px; flex-basis: 100%; }
+  .yj-modal .yj-search .setting-item-description { margin-top: 0; }
+  .yj-modal .yj-actions .setting-item-control,
+  .yj-modal .yj-search .setting-item-control:has(input + button:last-child) {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    width: 100%;
+  }
+  .yj-modal .yj-search .setting-item-control:has(input + button:last-child) {
+    grid-template-columns: minmax(0, 1fr) max-content;
+  }
+  .yj-modal .yj-actions .setting-item-control button,
+  .yj-modal .yj-search .setting-item-control input[type=text] { width: 100%; }
+  .yj-modal .vault-s3-plan .setting-item-control { width: auto; }
+  .yj-modal .vault-s3-plan .setting-item-control select { max-width: 100%; }
+}

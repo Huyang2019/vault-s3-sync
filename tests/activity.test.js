@@ -16,3 +16,14 @@ test('保留最近 30 轮和最多 3000 项，只记录路径与操作，不保�
   assert.equal(list[0].files.at(-1).path, '3009.md');
   assert.doesNotMatch(JSON.stringify(list), /secret-/);
 });
+
+test('无变化的自动检查合并显示，保留待确认记录', () => {
+  let saved;
+  const app = { loadLocalStorage: () => structuredClone(saved), saveLocalStorage: (_, data) => { saved = data; } };
+  const pending = startActivity('auto');
+  pending.run.pending = 3;
+  saveActivity(app, pending, 'ok');
+  for (let i = 0; i < 4; i++) saveActivity(app, startActivity('auto'), 'ok');
+  assert.equal(saved.length, 2);
+  assert.equal(saved[1].pending, 3);
+});

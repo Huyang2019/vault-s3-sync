@@ -25,8 +25,8 @@ export function saveActivity(app, activity, status, reason = '') {
     .replace(/(?:authorization|accesskeyid|secretaccesskey|sessiontoken|signature)\s*[:=].*/gi, '[凭据]').slice(0, 500);
   const previous = readActivity(app);
   // Frequent automatic checks with no changes should not bury real transfers.
-  if (run.kind === 'auto' && status === 'ok' && !run.total &&
-      previous[0]?.kind === 'auto' && previous[0].status === 'ok' && !previous[0].total) previous.shift();
+  const idle = item => item?.kind === 'auto' && item.status === 'ok' && !item.total && !item.pending;
+  if (idle(run) && idle(previous[0])) previous.shift();
   const recent = [run, ...previous].slice(0, maxRuns);
   let remaining = maxChars, files = maxFiles;
   for (const item of recent) {

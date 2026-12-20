@@ -1,4 +1,5 @@
 import { Notice, Platform, Plugin, requestUrl, TFolder } from 'obsidian';
+import styles from './styles.css';
 import { isHistoryPath, isCanvas } from './history.js';
 import { noteText, commitNote } from './merge.js';
 import { S3, sha256, destination, PLUGIN_PREFIX } from './s3.js';
@@ -23,6 +24,9 @@ const keys = { accessKeyId: 'access-key', secretAccessKey: 'secret-key', session
 
 export default class VaultS3Sync extends Plugin {
   async onload() {
+    // Keep the two-file distribution and remove scoped styles on hot reload.
+    const style = document.head.createEl('style', { text: styles });
+    this.register(() => style.remove());
     const saved = this.app.loadLocalStorage(NS + 'settings');
     this.settings = { region: 'us-east-1', bucket: '', prefix: 'obsidian/' + this.app.vault.getName(),
       endpoint: '', pathStyle: true, minutes: 0, autoOpen: false, autoFocus: false, idleSeconds: 0,
@@ -130,8 +134,16 @@ export default class VaultS3Sync extends Plugin {
     const next = { ...this.settings, [key]: value };
     this.app.saveLocalStorage(NS + 'settings', next);
     this.settings = next;
-    if (key === 'pathStyle') this.placeholders?.restore();
+    if (key === 'pathStyle') {
+      this.resetSummary();
+      this.placeholders?.restore();
+    }
     if (['autoOpen', 'autoFocus', 'idleSeconds', 'minutes'].includes(key)) this.scheduler.configure(next);
+  }
+  resetSummary() {
+    this.summary = '';
+    this.status?.setText('云笺 · 待同步');
+    this.app.saveLocalStorage(NS + 'summary', '');
   }
   pendingSwitch(settings = this.settings) {
     if (!settings.bucket) return;
@@ -263,6 +275,7 @@ export default class VaultS3Sync extends Plugin {
       }
       this.app.saveLocalStorage(NS + 'settings', draft);
       this.settings = { ...draft };
+      if (!sameTarget || pinned !== draft.encryptionId) this.resetSummary();
       if (switched?.token) {
         this.app.saveLocalStorage(switchKey(draft), null);
         try {

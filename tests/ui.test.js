@@ -11,7 +11,11 @@ import * as sync from '../src/sync.js';
 class View {
   children = [];
   style = {};
-  classList = { toggle() {} };
+  classes = new Set();
+  addClass(name) { this.classes.add(name); }
+  classList = { toggle: (name, on) => on ? this.classes.add(name) : this.classes.delete(name) };
+  prepend(child) { this.children = [child, ...this.children.filter(c => c !== child)]; }
+  scrollIntoView() { this.scrolled = true; }
   setAttribute(name, value) { this[name] = value; }
   empty() { this.children = []; }
   setText(text) { this.text = text; }
@@ -22,15 +26,18 @@ class View {
   createEl(tag, props) {
     const child = new View();
     child.tag = tag;
+    if (props?.cls) child.addClass(props.cls);
+    Object.assign(child, props?.attr);
     child.setText(props?.text);
     this.children.push(child);
     return child;
   }
-  createDiv() { return this.createEl('div'); }
+  createDiv(props) { return this.createEl('div', props); }
 }
 class Modal {
   scope = {};
   originalScope = this.scope;
+  modalEl = new View();
   contentEl = new View();
   setTitle() {}
   open() { this.onOpen(); }
@@ -44,7 +51,7 @@ class PluginSettingTab {
   constructor(app) { this.app = app; }
 }
 class Setting {
-  settingEl = { style: {} };
+  settingEl = new View();
   controlEl = { style: {} };
   fields = [];
   constructor(parent) { parent.children.push(this); }
@@ -54,7 +61,7 @@ class Setting {
 for (const kind of ['Text', 'TextArea', 'Dropdown', 'Toggle', 'Button', 'ExtraButton']) {
   Setting.prototype['add' + kind] = function (init) {
     const field = {
-      inputEl: {}, buttonEl: { style: {} }, extraSettingsEl: { setAttribute() {} },
+      inputEl: {}, buttonEl: new View(), extraSettingsEl: { setAttribute() {} },
       setPlaceholder() { return this; }, setCta() { return this; }, setIcon() { return this; },
       setTooltip() { return this; }, options: [], addOption(value, label) { this.options.push(value); return this; },
       setButtonText(text) { this.text = text; return this; },
@@ -70,9 +77,10 @@ for (const kind of ['Text', 'TextArea', 'Dropdown', 'Toggle', 'Button', 'ExtraBu
 }
 const { code } = await transform(await readFile(new URL('../src/ui.js', import.meta.url)), { format: 'cjs' });
 const module = {};
-const deps = { './history.js': history, './merge.js': merge, obsidian: { Modal, PluginSettingTab, Setting, Notice: class {} }, './sync.js': sync };
+const deps = { './history.js': history, './merge.js': merge, obsidian: { setIcon() {}, Modal, PluginSettingTab, Setting, Notice: class {} }, './sync.js': sync };
 runInNewContext(code, { module, structuredClone, require: id => deps[id] });
 const { preview, SyncSettings } = module.exports;
+const summaryText = summary => summary.text.replaceAll('\u00a0', ' ');
 
 test('两端一致时取消和确认都能关闭预览', async () => {
   const plugin = { settings: { deleteBatchLimit: 10 } };
@@ -143,7 +151,7 @@ test('加密与明文预览批量选版跨页，按分类和路径生效，允�
     choose('采用本地');
     assert.ok(rows.slice(0, 43).every(row => row.choice === 'up'));
     assert.deepEqual(rows.slice(43).map(row => row.choice), ['skip', undefined, '', undefined]);
-    assert.match(summary.text, /上传 43/);
+    assert.match(summaryText(summary), /上传 43/);
     filters.get('review').onclick();
     list.children.at(-1).fields[1].click();
     choose('采用云端');
@@ -173,19 +181,19 @@ test('批量删除跳过、恢复或重新选择后仍须确认，预览和按�
   choices[0].change('skip');
   assert.equal(deleteReview.settingEl.style.display, '');
   assert.match(deleteReview.desc, /已选 9/);
-  assert.match(summary.text, /跳过 1 · 待确认删除 9 · 本次删除 0/);
+  assert.match(summaryText(summary), /跳过 1 · 待确认删除 9 · 本次删除 0/);
   assert.match(execute.text, /不删除/);
   batchToggle.change(true);
   assert.match(execute.text, /删除云端 9/);
   choices[1].change('down');
   assert.equal(batchToggle.value, false);
-  assert.match(summary.text, /下载 1 · 待确认删除 8/);
+  assert.match(summaryText(summary), /下载 1 · 待确认删除 8/);
   for (const choice of choices.slice(2)) choice.change('skip');
   assert.equal(deleteReview.settingEl.style.display, 'none');
   assert.equal(execute.text, '执行同步');
   choices[0].change('');
   assert.equal(deleteReview.settingEl.style.display, '');
-  assert.match(summary.text, /待确认删除 1/);
+  assert.match(summaryText(summary), /待确认删除 1/);
   execute.click();
   assert.equal((await approval).batchApproved, false);
 });
@@ -201,15 +209,15 @@ test('手动预览默认删除旧文件，批量调整跨页并保留下载限�
   const { list, summary, batchToggle, contentEl } = plugin.dialog;
   const buttons = contentEl.children.find(c => c.name === '批量调整').fields;
   assert.equal(list.children[0].fields[0].value, '');
-  assert.match(summary.text, /待确认删除 58/);
+  assert.match(summaryText(summary), /待确认删除 58/);
   batchToggle.change(true);
   buttons[1].click();
   assert.equal(batchToggle.value, false);
-  assert.equal(summary.text, '跳过 59');
+  assert.equal(summaryText(summary), '跳过 59');
   buttons[2].click();
-  assert.equal(summary.text, '下载 57 · 跳过 2');
+  assert.equal(summaryText(summary), '下载 57 · 跳过 2');
   buttons[0].click();
-  assert.match(summary.text, /跳过 1 · 待确认删除 58/);
+  assert.match(summaryText(summary), /跳过 1 · 待确认删除 58/);
   plugin.dialog.close();
   assert.equal(await approval, null);
 });
@@ -228,6 +236,7 @@ test('预览分类和路径筛选叠加，批量调整只影响筛选内各页�
   assert.equal(search.desc, '匹配 42 / 44 项');
   list.children.at(-1).fields[1].click();
   assert.equal(list.children[0].name, '资料/PDF/40');
+  assert.equal(list.scrolled, true);
   batchToggle.change(true);
   bulk.fields[1].click();
   assert.equal(batchToggle.value, false);
@@ -235,7 +244,7 @@ test('预览分类和路径筛选叠加，批量调整只影响筛选内各页�
   assert.equal(rows[42].choice, '');
   assert.equal(deleteReview.settingEl.style.display, '');
   assert.match(filterNotice.text, /完整清单.*筛选外另有 1 项/);
-  assert.match(summary.text, /跳过 42.*待确认删除 1/);
+  assert.match(summaryText(summary), /跳过 42.*待确认删除 1/);
   filters.get('conflict').onclick();
   assert.equal(list.children.length, 1);
   assert.equal(bulk.settingEl.style.display, 'none');
@@ -247,6 +256,7 @@ test('预览分类和路径筛选叠加，批量调整只影响筛选内各页�
   assert.equal(input.value, '');
   assert.equal(list.children[0].fields[0].value, 'skip');
   assert.equal(rows[43].choice, 'down');
+  assert.equal(list.children[0].settingEl.children[0].text, '跳过');
   assert.equal(filterNotice.text, '');
   execute.click();
   assert.equal((await approval).batchApproved, false);
@@ -270,7 +280,7 @@ test('移动筛选合并两个方向，搜索新旧路径，云端移动参与�
   assert.equal(list.children[0].name, '新图.jpg');
   assert.match(list.children[0].desc, /旧图.jpg/);
   assert.match(deleteReview.desc, /删除 1 项，云端移动 1 项/);
-  assert.match(summary.text, /待确认云端移动 1/);
+  assert.match(summaryText(summary), /待确认云端移动 1/);
   batchToggle.change(true);
   list.children[0].fields[0].change('skip');
   assert.equal(batchToggle.value, true);
@@ -280,7 +290,7 @@ test('移动筛选合并两个方向，搜索新旧路径，云端移动参与�
   input.change('原位置/旧');
   list.children[0].fields[0].change('skip');
   assert.equal(batchToggle.value, false);
-  assert.match(summary.text, /待确认删除 1/);
+  assert.match(summaryText(summary), /待确认删除 1/);
   plugin.dialog.close();
   assert.equal(await approval, null);
 });
@@ -294,7 +304,7 @@ test('开库、前台和编辑后同步默认关闭，设置后按布尔值和�
   };
   const tab = new SyncSettings({}, plugin);
   tab.display();
-  const controls = tab.containerEl.children.flatMap(child => child.tag === 'details' ? child.children : [child]);
+  const controls = tab.containerEl.children[0].children.flatMap(child => child.tag === 'details' ? child.children : [child]);
   const field = name => controls.find(c => c.name === name).fields[0];
   const open = field('打开笔记库时同步'), focus = field('切回前台时同步'), idle = field('停止编辑后同步');
   assert.deepEqual([open.value, focus.value, idle.value], [false, false, '0']);
@@ -329,9 +339,9 @@ test('保存并预览使用当前目标和密钥，保存失败时留在原页�
   };
   const tab = new SyncSettings({ setting: { close: () => events.push('close') } }, plugin);
   tab.display();
-  const controls = tab.containerEl.children.flatMap(child => child.tag === 'details' ? child.children : [child]);
+  const controls = tab.containerEl.children[0].children.flatMap(child => child.tag === 'details' ? child.children : [child]);
   const change = (name, value) => controls.find(c => c.name === name).fields[0].change(value);
-  assert.equal(controls[0].name, '手动同步');
+  assert.equal(controls[0].name, '云笺');
   const button = controls[0].fields[0];
   assert.equal(button.text, '保存并预览');
   change('Endpoint', 'https://new.example');
@@ -526,27 +536,27 @@ test('已配置时常用操作置顶，四组默认折叠并展示已保存状�
   };
   const tab = new SyncSettings({}, plugin);
   tab.display();
-  const children = tab.containerEl.children;
+  const children = tab.containerEl.children[0].children;
   const groups = children.filter(c => c.tag === 'details');
-  assert.equal(children[0].name, '手动同步');
-  assert.equal(children[2].name, '历史记录');
-  assert.deepEqual(groups.map(g => g.children[0].text), ['自动同步', '传输与排除', '删除保护', '存储连接与密钥']);
+  assert.equal(children[0].name, '云笺');
+  assert.deepEqual(children[2].fields.map(b => b.text), ['同步历史记录', '历史版本恢复', '云端回收站']);
+  assert.deepEqual(groups.map(g => g.children[0].children[1].children[0].text), ['自动同步', '传输与排除', '删除保护', '存储连接与密钥']);
   assert.ok(groups.every(g => !g.open));
-  assert.match(groups[1].children[0].children[0].text, /下载 5 MiB/);
+  assert.match(groups[1].children[0].children[1].children[1].text, /下载 5 MiB/);
   assert.ok(groups[2].children.some(c => c.name === '批量删除确认阈值'));
   assert.ok(findControl(groups[3], '测试连接'));
   assert.ok(findControl(tab.containerEl, '云端回收站'));
-  assert.equal(groups[0].children[0].children[0].text, '已关闭');
+  assert.equal(groups[0].children[0].children[1].children[1].text, '已关闭');
   groups[0].children.find(c => c.name === '定时同步').fields[0].change('15');
-  assert.equal(groups[0].children[0].children[0].text, '每 15 分钟');
+  assert.equal(groups[0].children[0].children[1].children[1].text, '每 15 分钟');
   plugin.openLimits = true;
   tab.display();
-  assert.deepEqual(tab.containerEl.children.filter(c => c.open).map(c => c.children[0].text), ['传输与排除']);
+  assert.deepEqual(tab.containerEl.children[0].children.filter(c => c.open).map(c => c.children[0].children[1].children[0].text), ['传输与排除']);
   assert.equal(plugin.openLimits, false);
   plugin.secrets = () => ({});
   tab.display();
-  const first = tab.containerEl.children.find(c => c.tag === 'details');
-  assert.equal(first.children[0].text, '存储连接与密钥');
+  const first = tab.containerEl.children[0].children.find(c => c.tag === 'details');
+  assert.equal(first.children[0].children[1].children[0].text, '存储连接与密钥');
   assert.equal(first.open, true);
 });
 
@@ -602,10 +612,10 @@ test('插件预览安装须手动选择，和笔记的上传、删除选项独�
   const row = { id: 'demo', down: true, choice: 'skip', reason: '云端 1.0' };
   const result = preview({}, [], 'test', plugin, { pluginsOnly: true, plugins: [row] });
   const dialog = plugin.dialog;
-  assert.match(dialog.summary.text, /插件跳过 1/);
+  assert.match(summaryText(dialog.summary), /插件跳过 1/);
   findControl(dialog.contentEl, '安装到本机')();
   assert.equal(dialog.execute.text, '确认安装并同步');
-  assert.match(dialog.summary.text, /插件下载 1/);
+  assert.match(summaryText(dialog.summary), /插件下载 1/);
   findControl(dialog.contentEl, '已选安装 · 取消')();
   assert.equal(row.choice, 'skip');
   findControl(dialog.contentEl, '安装到本机')();
@@ -666,7 +676,7 @@ test('插件批量操作相互独立，排除无法安装项和冲突并保留�
   findControl(contentEl, '采用云端改动 1')();
   findControl(contentEl, '上传本机改动 1')();
   assert.deepEqual(rows.map(p => p.choice), ['down', 'down', 'down', 'skip', 'skip', 'up']);
-  assert.match(summary.text, /插件上传 1.*插件下载 3.*插件跳过 2/);
+  assert.match(summaryText(summary), /插件上传 1.*插件下载 3.*插件跳过 2/);
   assert.equal(execute.text, '确认安装并同步');
   assert.equal(contentEl.children.find(c => c.name === 'id-2').fields[0].value, 'down');
   plugin.dialog.close();
@@ -684,7 +694,7 @@ test('加密密码独立于连接设置，关闭或成功保存后清空，预�
     }, run: (...args) => { ran = args; } };
   const tab = new SyncSettings({}, plugin);
   tab.display();
-  const root = tab.containerEl;
+  const root = tab.containerEl.children[0];
   const fields = root.children.flatMap(c => c.tag === 'div' ? c.children : [c]);
   const get = name => fields.find(c => c.name === name).fields[0];
   const group = () => root.children.find(c => c.children?.some(row => row.name === '加密密码'));
@@ -748,9 +758,9 @@ test('模式切换列出目标和待处理文件，关闭窗口不会同意迁�
   };
   const tab = new SyncSettings({}, plugin);
   tab.display();
-  const toggle = tab.containerEl.children.find(c => c.name === '端到端加密').fields[0];
+  const toggle = tab.containerEl.children[0].children.find(c => c.name === '端到端加密').fields[0];
   assert.ok(toggle.value && toggle.disabled);
-  const migration = tab.containerEl.children.find(c => c.name === '切换未完成');
+  const migration = tab.containerEl.children[0].children.find(c => c.name === '切换未完成');
   assert.equal(migration.settingEl.style.display, '');
   await findControl(tab.containerEl, '继续切换')();
   assert.ok(called.enabled && !called.cleanup);
@@ -770,8 +780,8 @@ test('旧明文入口仅在当前已加密目标查到遗留文件时显示', as
     hasLegacyPlaintext: () => new Promise(resolve => { finish = resolve; }) };
   const tab = new SyncSettings({}, plugin);
   tab.display();
-  const migration = tab.containerEl.children.find(c => c.name === '旧明文文件');
-  const toggle = tab.containerEl.children.find(c => c.name === '端到端加密').fields[0];
+  const migration = tab.containerEl.children[0].children.find(c => c.name === '旧明文文件');
+  const toggle = tab.containerEl.children[0].children.find(c => c.name === '端到端加密').fields[0];
   assert.equal(migration.settingEl.style.display, 'none');
   toggle.change(false);
   finish(true);
@@ -780,7 +790,7 @@ test('旧明文入口仅在当前已加密目标查到遗留文件时显示', as
   toggle.change(true);
   assert.equal(migration.settingEl.style.display, '');
   tab.display();
-  const current = tab.containerEl.children.find(c => c.name === '旧明文文件');
+  const current = tab.containerEl.children[0].children.find(c => c.name === '旧明文文件');
   finish(false);
   await new Promise(setImmediate);
   assert.equal(current.settingEl.style.display, 'none');
@@ -844,11 +854,93 @@ test('冲突尚未处理完时保存并预览保持设置页和原模式，不�
     } };
   const tab = new SyncSettings({ setting: { close: () => { closed = true; } } }, plugin);
   tab.display();
-  const root = tab.containerEl;
+  const root = tab.containerEl.children[0];
   root.children.find(c => c.name === '端到端加密').fields[0].change(true);
   await findControl(root, '保存并预览')();
   assert.equal(root.children[1].text, '剩余 2 项待处理');
   assert.equal(closed, false);
   assert.ok(findControl(root, '继续切换'));
   assert.equal(plugin.settings.encryptionId, undefined);
+});
+
+test('修改目标后丢弃临时密码和旧诊断，重试不会沿用之前的输入', async () => {
+  let finish;
+  const plugin = {
+    settings: { bucket: 'notes', encryptionId: 'stored' }, secrets: () => ({}),
+    client: () => ({ diagnose: () => new Promise(resolve => { finish = resolve; }) })
+  };
+  const tab = new SyncSettings({}, plugin);
+  tab.display();
+  const root = tab.containerEl.children[0];
+  const storage = root.children.find(c => c.children?.some(row => row.name === 'Bucket'));
+  const bucket = storage.children.find(c => c.name === 'Bucket').fields[0];
+  const key = root.children.find(c => c.children?.some(row => row.name === '加密密码'));
+  const pwd = key.children[0].fields[0];
+  const check = findControl(storage, '测试连接')();
+  bucket.change('other');
+  pwd.change('password-for-other');
+  bucket.change('notes');
+  assert.equal(pwd.value, '');
+  assert.equal(key.style.display, 'none');
+  finish([{ name: '旧连接', status: 'ok' }]);
+  await check;
+  const diagnosis = storage.children.find(c => c.classes?.has('yj-feedback'));
+  assert.equal(diagnosis.children.length, 0);
+});
+
+test('保存期间阻止重复提交，离开设置后不关闭新页面或弹出预览', async () => {
+  let finish, calls = 0, closed = false, ran = false;
+  const plugin = { settings: { bucket: 'notes' }, secrets: () => ({}),
+    configure() { calls++; return new Promise(resolve => { finish = resolve; }); },
+    run() { ran = true; } };
+  const tab = new SyncSettings({ setting: { close() { closed = true; } } }, plugin);
+  tab.display();
+  const root = tab.containerEl.children[0];
+  const footer = root.children.find(c => c.settingEl?.classes.has('yj-footer'));
+  const storage = root.children.find(c => c.children?.some(row => row.name === 'Bucket'));
+  const bucket = storage.children.find(c => c.name === 'Bucket').fields[0];
+  bucket.change('new');
+  assert.match(footer.desc, /未保存/);
+  bucket.change('notes');
+  assert.doesNotMatch(footer.desc, /未保存/);
+  const save = findControl(root, '保存并预览')();
+  assert.equal(root.inert, true);
+  await findControl(root, '保存设置')();
+  assert.equal(calls, 1);
+  tab.hide();
+  finish();
+  await save;
+  assert.deepEqual([root.inert, ran, closed], [false, false, false]);
+});
+
+test('已失效插件可取消，但不能再次误选', () => {
+  const picker = new module.exports.PluginPicker({ app: {} }, { ids: ['old'], enabled: true },
+    { items: [{ id: 'old' }], prefix: '/', cloudCount: 0 }, () => {});
+  picker.open();
+  const field = () => picker.contentEl.children.at(-1).children[0].children[0].fields[0];
+  assert.equal(field().disabled, false);
+  field().change(false);
+  assert.equal(field().disabled, true);
+  assert.equal(picker.preview.disabled, true);
+});
+
+test('筛选外移除保留醒目提示，单项操作标记随选择更新', async () => {
+  const plugin = { settings: { deleteBatchLimit: 10 } };
+  const result = preview({}, [{ action: 'deleteRemote', path: '外部.md', entry: {} },
+    { action: 'conflict', path: '笔记.md' }], 'notes', plugin, { hits: 1, reads: 1 });
+  const page = plugin.dialog;
+  page.filters.get('conflict').onclick();
+  assert.match(page.actions.name, /筛选外的 1 项/);
+  assert.match(page.summary.text, /删除云端\u00a01/);
+  const row = page.list.children[0];
+  const badge = row.settingEl.children[0];
+  assert.equal(badge.text, '两端冲突');
+  row.fields[0].change('down');
+  assert.equal(badge.text, '下载');
+  page.filters.get('').onclick();
+  assert.equal(page.actions.name, '');
+  page.list.children[0].fields[0].change('skip');
+  assert.equal(page.execute.buttonEl.classes.has('yj-destructive'), false);
+  page.close();
+  assert.equal(await result, null);
 });

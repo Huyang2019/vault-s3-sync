@@ -10,13 +10,20 @@ import { SyncProgress, SyncCancelled } from '../src/progress.js';
 
 // Run the plugin, scheduler and vault adapter together, without touching disk or S3.
 const { outputFiles } = await build({
+  loader: { '.css': 'text' },
   entryPoints: [fileURLToPath(new URL('../src/plugin.js', import.meta.url))],
   bundle: true, write: false, format: 'cjs', platform: 'node',
   external: ['obsidian', './s3.js', './state.js', './ui.js', './progress.js']
 });
 
 async function harness(settings, ready = true, mobile = false) {
-  const events = new Map(), timers = new Map(), calls = [], document = { hidden: false };
+  const events = new Map(), timers = new Map(), calls = [], document = { hidden: false, head: {
+    createEl(tag, { text }) {
+      assert.equal(tag, 'style');
+      document.styles = text;
+      return { remove() { document.styles = null; } };
+    }
+  } };
   const window = { setTimeout(fn, ms) { timers.set(fn, ms); return fn; }, clearTimeout: fn => timers.delete(fn) };
   window.requestAnimationFrame = fn => window.setTimeout(fn, 16);
   window.cancelAnimationFrame = window.clearTimeout;
@@ -28,6 +35,7 @@ async function harness(settings, ready = true, mobile = false) {
   };
   class Plugin {
     cleanup = [];
+    register(fn) { this.cleanup.push(fn); }
     registerEvent(off) { this.cleanup.push(off); }
     registerDomEvent(target, name, fn) { this.registerEvent(on(name, fn)); }
     unload() { this.onunload(); this.cleanup.forEach(off => off()); }
@@ -97,7 +105,9 @@ test('布局就绪后开库同步，后台不触发，卸载清理监听与定�
   emit('focus');
   await fire(1000);
   assert.equal(calls.length, 2);
+  assert.match(document.styles, /\.yj-settings/);
   plugin.unload();
+  assert.equal(document.styles, null);
   app.ready();
   assert.deepEqual([timers.size, events.size], [0, 0]);
 });
@@ -556,4 +566,18 @@ test('迁移遗留明文时保留已有加密记录，已完成首次同步的�
   await plugin.run(true);
   assert.equal(actions['仅云端.md'], 'down');
   plugin.unload();
+});
+
+test('同一目标保留同步摘要，切换存储目标后不再显示旧结果', async () => {
+  const { plugin, app } = await harness({});
+  app.ready();
+  app.secretStorage.setSecret = () => {};
+  const summary = '云笺 · 10:00 ↑2 ↓3';
+  plugin.summary = summary;
+  app.saveLocalStorage('vault-s3-sync-summary', summary);
+  await plugin.configure({ ...plugin.settings, uploadLimitMiB: 25 }, plugin.secrets(), {});
+  assert.equal(plugin.summary, summary);
+  await plugin.configure({ ...plugin.settings, prefix: 'other' }, plugin.secrets(), {});
+  assert.equal(plugin.summary, '');
+  assert.equal(app.loadLocalStorage('vault-s3-sync-summary'), '');
 });

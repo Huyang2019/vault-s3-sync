@@ -11,6 +11,7 @@ const notices = licenses.map(license => license.trimEnd().split(/\r?\n/)
   .map(line => `// ${line}`).join('\n')).join('\n\n');
 
 await build({
+  loader: { '.css': 'text' },
   entryPoints: ['src/plugin.js'],
   bundle: true,
   platform: 'browser',
