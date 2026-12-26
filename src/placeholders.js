@@ -114,10 +114,8 @@ export class CloudPlaceholders {
       Object.assign(button.style, { width: '100%', minHeight: '34px', justifyContent: 'flex-start',
         gap: '6px', color: 'var(--text-muted)', fontSize: 'var(--nav-item-size)', boxShadow: 'none' });
       button.createEl('span', { text: '☁', attr: { 'aria-hidden': 'true' } });
-      const title = button.createEl('span', { text: name });
-      Object.assign(title.style, { overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' });
-      const status = button.createEl('span', { text: label });
-      Object.assign(status.style, { marginInlineStart: 'auto', flexShrink: '0', fontSize: 'var(--font-ui-smaller)' });
+      Object.assign(button.createEl('span', { text: name }).style, { overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' });
+      Object.assign(button.createEl('span', { text: label }).style, { marginInlineStart: 'auto', flexShrink: '0', fontSize: 'var(--font-ui-smaller)' });
       button.onclick = event => { event.stopPropagation(); this.open(items); };
     };
     for (const file of files.slice(0, 3)) {

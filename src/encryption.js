@@ -328,8 +328,7 @@ class EncryptedRemote {
   async pluginTail(path, entry) {
     if (!splitTail(path, entry.size)) return this.get(path, entry);
     const key = this.key(path);
-    const bytes = await this.raw.pluginTail(key, physical(path, entry), tailWire);
-    return unseal(this.keys.content, key + '/tail', new Uint8Array(bytes));
+    return unseal(this.keys.content, key + '/tail', new Uint8Array(await this.raw.pluginTail(key, physical(path, entry), tailWire)));
   }
   readVersion(path, entry) { return this.read(path, entry, true); }
   async versionPage(path, cursor, limit) {
@@ -338,8 +337,8 @@ class EncryptedRemote {
   }
   async ossVersions(path) { return (await this.versionPage(path, null, 2)).versions; }
   async deletedNotes(progress) {
-    const result = await this.raw.deletedNotes(progress, notes, key => this.path(key));
-    return result.map(note => ({ ...note, versions: note.versions.map(v => logical(v)) }));
+    return (await this.raw.deletedNotes(progress, notes, key => this.path(key)))
+      .map(note => ({ ...note, versions: note.versions.map(v => logical(v)) }));
   }
   async copy(source, item, path, bytes) {
     // Re-encrypt the locally rechecked bytes for the new path. The source

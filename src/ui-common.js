@@ -2,7 +2,6 @@ import { Modal, Setting, setIcon } from 'obsidian';
 import { mergedText } from './merge.js';
 
 export const labels = { verify: '只核对内容', trashLocal: '移入废纸篓', merge: '合并', move: '云端移动', moveLocal: '本地移动', up: '上传', down: '下载', deleteRemote: '删除云端', conflict: '两端冲突', review: '待核对', missing: '单侧移除', skip: '跳过', excluded: '按规则排除' };
-// Keep an operation and its count together when a narrow pane wraps.
 export const bindCounts = text => text.replace(/ (\d+)/g, '\u00a0$1');
 
 export class SyncModal extends Modal {
@@ -65,4 +64,24 @@ export function showChoices(parent, plan) {
   };
   render();
   parent.appendChild(result);
+}
+
+export function pagedList(root, items, render, size = 30) {
+  const list = root.createDiv({ cls: 'yj-list' });
+  let page = 0;
+  const show = () => {
+    list.empty();
+    for (const item of items.slice(page * size, (page + 1) * size)) render(list, item);
+    if (items.length > size) new Setting(list).setName((page + 1) + ' / ' + Math.ceil(items.length / size))
+      .addButton(b => b.setButtonText('上一页').setDisabled(page === 0).onClick(() => { page--; show(); list.scrollIntoView({ block: 'start' }); }))
+      .addButton(b => b.setButtonText('下一页').setDisabled((page + 1) * size >= items.length).onClick(() => { page++; show(); list.scrollIntoView({ block: 'start' }); }));
+  };
+  show();
+  return list;
+}
+
+export function fileRow(list, path, detail) {
+  const split = path.lastIndexOf('/');
+  const row = decorate(new Setting(list), 'yj-file').setName(path.slice(split + 1));
+  return row.setDesc([split < 0 ? '' : path.slice(0, split), detail].filter(Boolean).join('\n'));
 }

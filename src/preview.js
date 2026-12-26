@@ -9,15 +9,8 @@ const category = row => row.action === 'moveLocal' ? 'move' : row.action;
 class Preview extends SyncModal {
   constructor(app, rows, target, stats, deleteBatchLimit, resolve) {
     super(app);
-    this.items = rows.filter(row => labels[row.action]);
-    this.target = target;
-    this.stats = stats;
-    this.deleteBatch = isDeleteBatch(rows, deleteBatchLimit);
-    this.resolve = resolve;
-    this.category = '';
-    this.query = '';
-    this.filters = new Map();
-    this.batchApproved = false;
+    Object.assign(this, { items: rows.filter(row => labels[row.action]), target, stats,
+      deleteBatch: isDeleteBatch(rows, deleteBatchLimit), resolve, category: '', query: '', filters: new Map(), batchApproved: false });
   }
   onOpen() {
     this.setTitle(this.stats.pluginsOnly ? '插件同步预览' : '同步预览');
@@ -25,67 +18,17 @@ class Preview extends SyncModal {
     this.summary = this.contentEl.createEl('p', { cls: 'yj-summary', attr: { 'aria-live': 'polite' } });
     this.filterNotice = this.contentEl.createDiv({ cls: 'yj-alert', attr: { 'aria-live': 'polite' } });
     this.deleteReview = new Setting(this.contentEl).setName('确认批量移除').addToggle(toggle => {
-      this.batchToggle = toggle.setValue(false).onChange(approved => {
-        this.batchApproved = approved;
-        this.updateDeleteReview();
-      });
+      this.batchToggle = toggle.setValue(false).onChange(approved => { this.batchApproved = approved; this.updateDeleteReview(); });
     });
     const controls = new Setting(this.contentEl).addButton(b => b.setButtonText('取消').onClick(() => this.close()))
-      .addButton(b => {
-        this.execute = b.setCta().onClick(() => { this.approved = true; this.close(); });
-      });
+      .addButton(b => { this.execute = b.setCta().onClick(() => { this.approved = true; this.close(); }); });
     decorate(this.deleteReview, 'yj-review');
     this.actions = decorate(controls, 'yj-actions');
     const unchanged = this.stats.unchanged ? '跳过未变化文件 ' + this.stats.unchanged + ' 个，' : '';
     if (!this.stats.pluginsOnly) this.contentEl.createEl('p', { text: unchanged + '复用本地校验结果 ' + this.stats.hits + ' 个，本次读取 ' + this.stats.reads + ' 个文件。' });
-    if (this.stats.digestMatches) this.contentEl.createEl('p', {
-      text: `加密摘要核对一致，已免下载 ${this.stats.digestMatches} 个文件。`
-    });
+    if (this.stats.digestMatches) this.contentEl.createEl('p', { text: `加密摘要核对一致，已免下载 ${this.stats.digestMatches} 个文件。` });
     if (this.stats.digestWarning) this.contentEl.createEl('p', { cls: 'yj-alert', text: this.stats.digestWarning });
-    if (this.stats.plugins?.length) {
-      this.contentEl.createEl('h3', { text: '插件同步' });
-      this.contentEl.createEl('p', { text: '插件可执行代码。仅安装来源可信的版本。更新后请重启 Obsidian，新插件需手动启用。' });
-      const plugins = this.stats.plugins;
-      const refresh = [];
-      if (plugins.length > 1) {
-        const bulk = new Setting(this.contentEl).setName('批量选择插件操作')
-          .setDesc('默认高版本覆盖低版本。同版本内容不同或版本无法比较时，请逐项选择。');
-        bulk.controlEl.style.flexWrap = 'wrap';
-        const choose = (label, action, rows) => {
-          if (!rows.length) return;
-          bulk.addButton(b => b.setButtonText(label + ' ' + rows.length).onClick(() => {
-            for (const row of rows) row.choice = action;
-            for (const update of refresh) update();
-            this.updateDeleteReview();
-          }));
-        };
-        choose('安装缺少的', 'down', plugins.filter(p => p.down && !p.localHash));
-        choose('采用云端新版', 'down', plugins.filter(p => p.choice === 'down' && p.localHash));
-        choose('上传本机改动', 'up', plugins.filter(p => p.choice === 'up'));
-        choose('全部跳过', 'skip', plugins);
-      }
-      for (const row of plugins) {
-        const item = new Setting(this.contentEl).setName(row.name ? row.name + ' · ' + row.id : row.id).setDesc(row.reason);
-        item.settingEl.style.flexWrap = 'wrap';
-        if (row.down && !row.localHash) {
-          item.addButton(b => {
-            const label = () => b.setButtonText(row.choice === 'down' ? '已选安装 · 取消' : '安装到本机');
-            refresh.push(label);
-            label().onClick(() => {
-              row.choice = row.choice === 'down' ? 'skip' : 'down';
-              label();
-              this.updateDeleteReview();
-            });
-          });
-        } else if (row.up || row.down) item.addDropdown(d => {
-          d.addOption('skip', '跳过本次');
-          if (row.up) d.addOption('up', row.entry ? '用本机版覆盖云端' : '上传到云端');
-          if (row.down) d.addOption('down', '用云端版更新本机');
-          refresh.push(() => d.setValue(row.choice));
-          d.setValue(row.choice).onChange(value => { row.choice = value; this.updateDeleteReview(); });
-        });
-      }
-    }
+    if (this.stats.plugins?.length) this.renderPlugins();
     if (this.stats.verifiedByOssCrc64) this.contentEl.createEl('p', {
       text: `OSS CRC-64 核对一致，${this.stats.verifiedByOssCrc64} 个文件已记入同步记录。`
     });
@@ -121,6 +64,45 @@ class Preview extends SyncModal {
     this.list = this.contentEl.createDiv({ cls: 'vault-s3-plan' });
     this.filterRows();
   }
+  renderPlugins() {
+    this.contentEl.createEl('h3', { text: '插件同步' });
+    this.contentEl.createEl('p', { text: '插件可执行代码。仅安装来源可信的版本。更新后请重启 Obsidian，新插件需手动启用。' });
+    const plugins = this.stats.plugins, refresh = [];
+    if (plugins.length > 1) {
+      const bulk = new Setting(this.contentEl).setName('批量选择插件操作')
+        .setDesc('默认高版本覆盖低版本。同版本内容不同或版本无法比较时，请逐项选择。');
+      bulk.controlEl.style.flexWrap = 'wrap';
+      const choose = (label, action, rows) => {
+        if (!rows.length) return;
+        bulk.addButton(b => b.setButtonText(label + ' ' + rows.length).onClick(() => {
+          for (const row of rows) row.choice = action;
+          for (const update of refresh) update();
+          this.updateDeleteReview();
+        }));
+      };
+      choose('安装缺少的', 'down', plugins.filter(p => p.down && !p.localHash));
+      choose('采用云端新版', 'down', plugins.filter(p => p.choice === 'down' && p.localHash));
+      choose('上传本机改动', 'up', plugins.filter(p => p.choice === 'up'));
+      choose('全部跳过', 'skip', plugins);
+    }
+    for (const row of plugins) {
+      const item = new Setting(this.contentEl).setName(row.name ? row.name + ' · ' + row.id : row.id).setDesc(row.reason);
+      item.settingEl.style.flexWrap = 'wrap';
+      if (row.down && !row.localHash) {
+        item.addButton(b => {
+          const label = () => b.setButtonText(row.choice === 'down' ? '已选安装 · 取消' : '安装到本机');
+          refresh.push(label);
+          label().onClick(() => { row.choice = row.choice === 'down' ? 'skip' : 'down'; label(); this.updateDeleteReview(); });
+        });
+      } else if (row.up || row.down) item.addDropdown(d => {
+        d.addOption('skip', '跳过本次');
+        if (row.up) d.addOption('up', row.entry ? '用本机版覆盖云端' : '上传到云端');
+        if (row.down) d.addOption('down', '用云端版更新本机');
+        refresh.push(() => d.setValue(row.choice));
+        d.setValue(row.choice).onChange(value => { row.choice = value; this.updateDeleteReview(); });
+      });
+    }
+  }
   addFilters(actions) {
     const bar = this.contentEl.createDiv({ cls: 'yj-filters', attr: { role: 'group', 'aria-label': '按操作筛选' } });
     for (const key of ['', 'merge', 'conflict', 'review', 'deleteRemote', 'trashLocal', 'missing', 'move', 'up', 'down', 'skip', 'excluded']) {
@@ -132,17 +114,8 @@ class Preview extends SyncModal {
       button.onclick = () => { this.category = key; this.filterRows(); };
     }
     this.search = new Setting(this.contentEl).setName('搜索路径')
-      .addText(t => {
-        this.input = t.setPlaceholder('文件名、目录或原路径').onChange(value => {
-          this.query = fold(value.trim());
-          this.filterRows();
-        });
-      })
-      .addButton(b => b.setButtonText('清空筛选').onClick(() => {
-        this.input.setValue('');
-        this.category = this.query = '';
-        this.filterRows();
-      }));
+      .addText(t => { this.input = t.setPlaceholder('文件名、目录或原路径').onChange(value => { this.query = fold(value.trim()); this.filterRows(); }); })
+      .addButton(b => b.setButtonText('清空筛选').onClick(() => { this.input.setValue(''); this.category = this.query = ''; this.filterRows(); }));
     decorate(this.search, 'yj-search');
   }
   filterRows() {
@@ -151,7 +124,6 @@ class Preview extends SyncModal {
       button.classList.toggle('mod-cta', key === this.category);
       button.setAttribute('aria-pressed', String(key === this.category));
     }
-    // Filter the original plan, keeping each selection on its original row.
     this.filtered = this.items.filter(row => (!this.category || category(row) === this.category) &&
       (!this.query || fold(row.path).includes(this.query) || (row.source && fold(row.source).includes(this.query))));
     this.filteredOld = this.filtered.filter(row => row.action === 'deleteRemote');
@@ -177,17 +149,11 @@ class Preview extends SyncModal {
       if (action === 'deleteRemote') { selected++; continue; }
       counts.set(action, (counts.get(action) || 0) + 1);
     }
-    const moves = counts.get('move') || 0;
-    const trash = counts.get('trashLocal') || 0;
-    const affected = selected + moves + trash;
+    const moves = counts.get('move') || 0, trash = counts.get('trashLocal') || 0, affected = selected + moves + trash;
     const pending = this.deleteBatch && affected > 0 && !this.batchApproved;
     let hidden = affected;
     if (this.filtered.length === this.items.length) hidden = 0;
-    else if (affected) {
-      for (const row of this.filtered) {
-        if (isRemoval(selectedAction(row))) hidden--;
-      }
-    }
+    else if (affected) for (const row of this.filtered) if (isRemoval(selectedAction(row))) hidden--;
     this.filterNotice.setText(this.filtered.length === this.items.length ? '' :
       '筛选仅用于查看，同步将按完整清单执行。' + (hidden ? `筛选外另有 ${hidden} 项已选移除或云端移动。` : ''));
     const summary = [...counts].map(([key, n]) => (pending && (key === 'move' || key === 'trashLocal') ? '待确认' : '') + labels[key] + ' ' + n);
@@ -228,11 +194,7 @@ class Preview extends SyncModal {
       if (description) setting.setDesc(description);
       const badge = setting.settingEl.createEl('span', { cls: 'yj-badge' });
       setting.settingEl.prepend(badge);
-      const updateBadge = () => {
-        const action = selectedAction(row);
-        badge.setText(labels[action]);
-        badge.setAttribute('data-action', action);
-      };
+      const updateBadge = () => { const action = selectedAction(row); badge.setText(labels[action]); badge.setAttribute('data-action', action); };
       updateBadge();
       if (row.action === 'merge') {
         setting.controlEl.style.flexWrap = 'wrap';
@@ -267,10 +229,7 @@ class Preview extends SyncModal {
         d.setValue(row.choice || '').onChange(v => {
           row.choice = v;
           updateBadge();
-          if (removal || row.action === 'move') {
-            this.batchApproved = false;
-            this.batchToggle.setValue(false);
-          }
+          if (removal || row.action === 'move') { this.batchApproved = false; this.batchToggle.setValue(false); }
           this.updateDeleteReview();
         });
       });
@@ -290,31 +249,22 @@ class Preview extends SyncModal {
 }
 
 class MergePage extends SyncModal {
-  constructor(app, row, apply) {
-    super(app);
-    this.row = row;
-    this.applyChoices = apply;
-  }
+  constructor(app, row, apply) { super(app); this.row = row; this.applyChoices = apply; }
   onOpen() {
     this.setTitle('合并预览');
     this.contentEl.createEl('p', { cls: 'yj-target', text: this.row.path });
     const plan = structuredClone(this.row.plan);
     showChoices(this.contentEl, plan);
-    button(this.contentEl, '采用此结果并返回预览', () => {
-      this.row.plan = plan;
-      this.applyChoices();
-      this.close();
-    }, true);
+    button(this.contentEl, '采用此结果并返回预览', () => { this.row.plan = plan; this.applyChoices(); this.close(); }, true);
   }
 }
 
 export function preview(app, rows, target, plugin, stats) {
   return new Promise(resolve => {
-    plugin.dialog = new Preview(app, rows, target, stats, plugin.settings.deleteBatchLimit,
-      value => {
-        plugin.dialog = null;
-        resolve(value);
-      });
+    plugin.dialog = new Preview(app, rows, target, stats, plugin.settings.deleteBatchLimit, value => {
+      plugin.dialog = null;
+      resolve(value);
+    });
     plugin.dialog.open();
   });
 }
