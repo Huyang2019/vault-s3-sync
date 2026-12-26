@@ -1,13 +1,20 @@
 import SparkMD5 from 'spark-md5';
 import { sha256 } from './s3.js';
 import { Crc64, parseCrc64 } from './crc64.js';
+import { asBytes, nativeHash } from './native.js';
 
 export async function digestBytes(bytes, size, { crc64 = false } = {}) {
   if (bytes.byteLength !== size) throw Error('读取期间文件大小发生变化，请重新预览。');
-  const result = { hash: await sha256(bytes), md5: SparkMD5.ArrayBuffer.hash(bytes) };
+  const view = asBytes(bytes);
+  const nativeSha = nativeHash('sha256', view);
+  const nativeMd5 = nativeHash('md5', view);
+  const result = {
+    hash: nativeSha ?? await sha256(bytes),
+    md5: nativeMd5 ?? SparkMD5.ArrayBuffer.hash(bytes)
+  };
   if (crc64) {
     const checksum = new Crc64();
-    checksum.update(new Uint8Array(bytes));
+    checksum.update(view);
     result.crc64 = checksum.digest();
   }
   return result;

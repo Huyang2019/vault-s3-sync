@@ -74,14 +74,26 @@ function displayMiB(bytes) {
   return `${Number((bytes / MIB).toFixed(2))} MiB`;
 }
 
+const unsafeName = /[<>:"\\|?*\x00-\x1f\x7f]/;
+const reservedName = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
+
 export function pathIssue(path, configDir) {
-  const parts = path.split('/');
   const name = fold(path);
-  if (parts.some(p => p.startsWith('.') && p !== '..' && p !== '.') ||
-      [configDir, BACKUPS].filter(Boolean).map(fold).some(p => name === p || name.startsWith(p + '/'))) return 'excluded';
-  if (parts.some(p => !p || p === '.' || p === '..' || p.trim() !== p || /[. ]$/.test(p) ||
-      // eslint-disable-next-line no-control-regex -- Reject object keys with unsafe file-name characters.
-      /[<>:"\\|?*\x00-\x1f\x7f]/.test(p) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(p))) return '路径无法在各设备安全使用';
+  if (configDir) {
+    const config = fold(configDir);
+    if (name === config || name.startsWith(config + '/')) return 'excluded';
+  }
+  const backups = fold(BACKUPS);
+  if (name === backups || name.startsWith(backups + '/')) return 'excluded';
+  let start = 0;
+  for (let i = 0; i <= path.length; i++) {
+    if (i !== path.length && path.charCodeAt(i) !== 47) continue;
+    const part = path.slice(start, i);
+    if (part.startsWith('.') && part !== '..' && part !== '.') return 'excluded';
+    if (!part || part === '.' || part === '..' || part.trim() !== part || /[. ]$/.test(part) ||
+        unsafeName.test(part) || reservedName.test(part)) return '路径无法在各设备安全使用';
+    start = i + 1;
+  }
   return '';
 }
 
