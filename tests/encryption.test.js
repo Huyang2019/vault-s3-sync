@@ -6,9 +6,10 @@ import { openRemote, setupEncryption, headerKey, manifestKey, objects } from '..
 import { hasLegacyPlaintext, planSwitch, runSwitch } from '../src/migration.js';
 import { planSync, applyPlan } from '../src/sync.js';
 import { ScanSession } from '../src/scan.js';
-import { DigestCache } from '../src/digests.js';
+import { DigestCache, digestBytes } from '../src/digests.js';
 import { prepareMerge, mergedText } from '../src/merge.js';
 import { restoreDeletedNote } from '../src/recycle.js';
+import { ui } from './ui-harness.js';
 
 const settings = { bucket: 'notes', region: 'auto', prefix: 'folder', pathStyle: true };
 const pass = '一组独立的加密口令 🔐 abcde';
@@ -437,6 +438,100 @@ async function sync(local, remote, baseline = new Map(), options = {}) {
   const counts = await applyPlan(rows, local, remote, baseline, noop);
   return { rows, counts, cache, baseline };
 }
+
+for (const encrypted of [false, true]) test((encrypted ? '加密' : '明文') + '改名保护贯穿电脑、云端、手机和预览确认', async () => {
+  const env = await fixture(encrypted);
+  const remote = env.remote || env.raw;
+  const files = new Map([[note, data('原始内容')]]);
+  const desktop = device(files);
+  const { baseline } = await sync(desktop, remote);
+  const phoneFiles = new Map(), phone = device(phoneFiles, true);
+  phone.write = (path, bytes) => phoneFiles.set(path, bytes);
+  const mobileRemote = encrypted ? await openRemote(env.raw, env.stored, env.id) : remote;
+  const mobile = await sync(phone, mobileRemote);
+  assert.equal(mobile.counts.down, 1);
+  assert.deepEqual(phoneFiles, files);
+
+  const target = '归档/新名.md';
+  const settings = { manual: true, excludedFolders: '归档/', deleteBatchLimit: 10 };
+  const plugin = { settings };
+  for (const [local, contents, cloud, base] of [
+    [desktop, files, remote, baseline], [phone, phoneFiles, mobileRemote, mobile.baseline]
+  ]) {
+    contents.set(target, contents.get(note));
+    contents.delete(note);
+    local.renames = new Map([[note, { path: target }]]);
+    const rows = await planSync(local, cloud, base, noop, undefined, settings);
+    const old = rows.find(row => row.path === note);
+    assert.equal(old.holdDelete, true);
+    assert.equal(old.choice, 'skip');
+    const approval = ui.preview({}, rows, 'notes', plugin, { hits: 0, reads: 0 });
+    const { execute, summary } = plugin.dialog;
+    execute.click();
+    const n = await applyPlan(rows, local, cloud, base, noop, noop, { ...settings, ...await approval });
+    assert.equal(n.up + n.down + n.deleteRemote + n.move, 0);
+    assert.equal(old.choice, 'skip');
+    assert.doesNotMatch(summary.text, /删除云端/);
+    assert.deepEqual([...(await cloud.list(null, '')).keys()], [note]);
+    assert.ok(base.has(note));
+    assert.deepEqual(contents.get(target), data('原始内容'));
+  }
+});
+
+for (const encrypted of [false, true]) test((encrypted ? '加密' : '明文') + '解除排除后电脑移动、手机跟随并回传修改，预览和实际操作一致', async () => {
+  const { raw, remote, id, history, latest } = await fixture(encrypted);
+  const storage = secrets();
+  if (encrypted) await setupEncryption(raw, storage, pass);
+  raw.copy = (from, entry, path) => {
+    raw.assertVersion(from, entry);
+    raw.assertMissing(path);
+    return raw.put(path, latest(from).bytes);
+  };
+  raw.getOssCrc64 = async (path, entry) => (await digestBytes(latest(path).bytes, entry.size, { crc64: true })).crc64;
+  const desktop = new Map([[note, data('电脑原稿')]]), phone = new Map();
+  function client(files, cloud, mobile) {
+    const local = device(files, mobile), baseline = new Map();
+    local.write = (path, bytes) => files.set(path, bytes);
+    return async (expected, excludedFolders = '') => {
+      const settings = { manual: true, deleteBatchLimit: 10, excludedFolders };
+      const rows = await planSync(local, cloud, baseline, noop, undefined, settings);
+      const plugin = { settings };
+      const approval = ui.preview({}, rows, 'notes', plugin, { hits: 0, reads: 0 });
+      const { items, execute } = plugin.dialog;
+      assert.deepEqual(Array.from(items, r => r.choice || r.action).sort(), expected);
+      execute.click();
+      const actual = [];
+      await applyPlan(rows, local, cloud, baseline, noop, noop, {
+        ...settings, ...await approval, onFile: action => actual.push(action)
+      });
+      assert.deepEqual(actual, expected.filter(a => a !== 'excluded' && a !== 'skip'));
+    };
+  }
+  const pcSync = client(desktop, remote || raw, false);
+  const phoneSync = client(phone, encrypted ? await openRemote(raw, storage, id) : raw, true);
+  await pcSync(['up']);
+  await phoneSync(['down']);
+  const next = '归档/改名.md';
+  desktop.set(next, desktop.get(note));
+  desktop.delete(note);
+  await pcSync(['excluded', 'skip'], '归档/');
+  await phoneSync([]);
+  assert.deepEqual(phone.get(note), data('电脑原稿'));
+  await pcSync(['move']);
+  await phoneSync(['moveLocal']);
+  assert.deepEqual(phone, desktop);
+  phone.set(next, data('手机确认后的新内容'));
+  await phoneSync(['up']);
+  await pcSync(['down']);
+  await phoneSync([]);
+  await pcSync([]);
+  assert.deepEqual(desktop, new Map([[next, data('手机确认后的新内容')]]));
+  assert.deepEqual(phone, desktop);
+  const versions = path => history.get(encrypted ? remote.key(path) : path);
+  assert.equal(versions(note).length, 2);
+  assert.equal(versions(note)[0].deleted, true);
+  assert.equal(versions(next).length, 2);
+});
 
 test('新手机只取一次加密清单，同路径笔记、空文件和超过下载上限的附件均零正文请求', async () => {
   const { raw, id, stored, remote, reads, latest, history } = await fixture();

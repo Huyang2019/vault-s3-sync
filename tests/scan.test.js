@@ -59,6 +59,37 @@ test('2907 个文件：无变更不枚举本地、不取摘要；同大小同时
   assert.deepEqual((await run()).compared, [path], '未执行的上传不能当成已同步');
 });
 
+test('探测文件、冲突副本和规则排除项不影响无变更快速检查，保留排除列表', async () => {
+  const { run, files, cloud, stats, scan } = fixture(2907);
+  const settings = { excludedExtensions: 'mov', excludedFolders: '归档' };
+  cloud.set('.vault-s3-sync/probe-v1', { size: 0, etag: 'probe' });
+  cloud.set('视频.mov', { size: 9, etag: 'video' });
+  for (const path of ['云笺冲突副本/旧.md', '归档/新.md']) {
+    files.set(path, { path, stat: { size: 2, mtime: 2, ctime: 1 }, stamp: 'old', data: bytes });
+  }
+  const first = await run(settings);
+  const second = await run(settings);
+  assert.deepEqual(second.compared, []);
+  assert.equal(second.cache.unchanged, 2907);
+  assert.deepEqual(second.rows, first.rows.filter(row => row.action === 'excluded'));
+  assert.equal(second.rows.length, 2);
+  assert.deepEqual(stats, { lists: 2, inventory: 1, digests: 1, stamps: 2907, reads: 0 });
+  // Equal length listings may still replace a hidden key with a visible one.
+  cloud.delete('.vault-s3-sync/probe-v1');
+  cloud.set('新增.md', { size: 4, etag: 'new' });
+  assert.equal((await run(settings)).rows.find(r => r.path === '新增.md').action, 'down');
+  cloud.delete('新增.md');
+  await run(settings);
+  files.delete('0.md');
+  scan.changed('0.md');
+  const old = (await run(settings)).rows.find(r => r.path === '0.md');
+  assert.equal(old.holdDelete, true);
+  assert.equal(old.choice, 'skip');
+  const included = await run();
+  assert.equal(included.rows.find(r => r.path === '视频.mov').action, 'down');
+  assert.equal(included.rows.find(r => r.path === '归档/新.md').action, 'up');
+});
+
 test('增量仍发现云端改动、新增、删除、路径冲突与本地移除', async () => {
   const { run, cloud, files, scan } = fixture(5);
   await run();

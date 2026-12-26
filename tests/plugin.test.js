@@ -6,7 +6,9 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { destination, sha256, PLUGIN_PREFIX, ENCRYPTED_PREFIX, SWITCH_KEY, PLAIN_KEY, headerKey, headerSize } from '../src/s3.js';
 import { saveSelection } from '../src/plugins.js';
+import { setupEncryption } from '../src/encryption.js';
 import { SyncProgress, SyncCancelled } from '../src/progress.js';
+import { ui } from './ui-harness.js';
 
 // Run the plugin, scheduler and vault adapter together, without touching disk or S3.
 const { outputFiles } = await build({
@@ -58,7 +60,7 @@ async function harness(settings, ready = true, mobile = false) {
   };
   const deps = {
     obsidian: { Plugin, normalizePath: path => path, TFile, TFolder: class {}, Platform: { isMobile: mobile },
-      Notice: class { constructor(text) { app.notices.push(text); } } },
+      Notice: class { constructor(text) { app.notices.push(text); } hide() {} } },
     './s3.js': { destination, sha256, PLUGIN_PREFIX, ENCRYPTED_PREFIX, SWITCH_KEY, PLAIN_KEY, headerKey, headerSize, S3: class { scope = 'test'; list() { calls.push('list'); return new Map(); } } },
     './state.js': { openIndex: (_, scope) => {
       if (app.indexes && !app.indexes.has(scope)) app.indexes.set(scope, new Map());
@@ -71,10 +73,10 @@ async function harness(settings, ready = true, mobile = false) {
             else records.set(path, value);
           }
         },
-        clear() { records?.clear(); }, close() {}
+        clear() { records?.clear(); }, close() { app.onIndexClose?.(); }
       };
     } },
-    './ui.js': { SyncSettings: class {}, confirmSwitch: () => Boolean(app.approveSwitch),
+    './ui.js': { SyncSettings: class {}, PluginPicker: ui.PluginPicker, confirmSwitch: () => Boolean(app.approveSwitch),
       resolveSwitchConflicts: (_plugin, details) => app.resolveSwitch?.(details), preview: (...args) => {
       if (app.preview) return app.preview(...args);
       return app.cancelPreview ? null : new Promise(resolve => { app.confirm = resolve; });
@@ -88,6 +90,20 @@ async function harness(settings, ready = true, mobile = false) {
   await plugin.onload();
   return { plugin, app, fire, emit, calls, timers, events, document, file, data };
 }
+
+test('清理同步索引出错也会释放任务，后续同步可继续', async () => {
+  const { plugin, app, calls } = await harness({});
+  app.cancelPreview = true;
+  app.onIndexClose = () => { throw Error('索引关闭失败'); };
+  await assert.rejects(plugin.run(true), /索引关闭失败/);
+  assert.equal(plugin.busy, false);
+  assert.equal(plugin.scheduler.busy, false);
+  app.onIndexClose = undefined;
+  await plugin.run(true);
+  assert.deepEqual(calls, ['list', 'list']);
+  assert.equal(plugin.busy, false);
+  assert.equal(plugin.scheduler.busy, false);
+});
 
 test('布局就绪后开库同步，后台不触发，卸载清理监听与定时器', async () => {
   const { plugin, app, fire, emit, calls, timers, events, document } = await harness({ autoOpen: true, autoFocus: true });
@@ -352,6 +368,35 @@ test('保存并预览仅在两端一致时跳过预览，支持空库、首次�
   plugin.unload();
 });
 
+test('手机插件选择页直接关闭后可读回开关和勾选，停用后仍保留勾选并按目标隔离', async () => {
+  const { app, plugin } = await harness({}, false, true);
+  app.ready();
+  plugin.client = () => ({ ...destination(plugin.settings), assertPlain() {},
+    list: () => new Map([[PLUGIN_PREFIX + 'demo.json', { size: 10, etag: 'one' }]]) });
+  const open = async () => {
+    await plugin.pickPlugins();
+    return plugin.browserPage;
+  };
+  let picker = await open();
+  picker.toggle.change(true);
+  picker.close();
+  assert.equal(plugin.pluginSelection().enabled, true);
+  picker = await open();
+  assert.equal(picker.toggle.value, true);
+  picker.contentEl.children.at(-1).children[0].children[0].fields[0].change(true);
+  picker.close();
+  assert.deepEqual([...plugin.pluginSelection().ids], ['demo']);
+  picker = await open();
+  assert.equal(picker.preview.disabled, false);
+  picker.toggle.change(false);
+  picker.close();
+  assert.equal(plugin.pluginSelection().enabled, false);
+  assert.deepEqual([...plugin.pluginSelection().ids], ['demo']);
+  plugin.settings.prefix = 'another';
+  assert.equal(plugin.pluginSelection().ids.length, 0);
+  plugin.unload();
+});
+
 test('所选插件全部一致只提示，有差异或读取失败时仍预览，普通笔记预览不受影响', async () => {
   const { app, plugin } = await harness({}, false, true);
   app.ready();
@@ -402,7 +447,7 @@ test('所选插件全部一致只提示，有差异或读取失败时仍预览�
   plugin.unload();
 });
 
-test('仅同步所选插件不触碰笔记或首次同步标记，自动同步不处理插件，手动预览可取消', async () => {
+test('独立同步不触碰笔记或首次同步标记，完成首次同步后所选插件随笔记自动同步', async () => {
   const { app, plugin } = await harness({}, false);
   app.ready();
   const id = 'demo', key = PLUGIN_PREFIX + id + '.json', uploaded = [];
@@ -419,7 +464,8 @@ test('仅同步所选插件不触碰笔记或首次同步标记，自动同步�
     read(path) { reads++; return files.get(path); }
   };
   plugin.client = () => ({
-    scope: 'test', list: () => new Map(), assertPlain() {}, verifyWrites() {}, put(path) { uploaded.push(path); return 'ok'; }
+    scope: 'test', list: () => new Map(uploaded.map(path => [path, { etag: 'ok' }])),
+    assertPlain() {}, verifyWrites() {}, put(path) { uploaded.push(path); return 'ok'; }
   });
   app.preview = (_app, rows, _target, _plugin, stats) => { last = { rows, stats }; return null; };
   await plugin.run(true);
@@ -435,14 +481,162 @@ test('仅同步所选插件不触碰笔记或首次同步标记，自动同步�
   assert.equal(scans, beforePlugins);
   assert.deepEqual(uploaded, [key]);
   assert.equal(app.loadLocalStorage('vault-s3-sync-ready-test'), false);
-  app.saveLocalStorage('vault-s3-sync-ready-test', 1);
   const before = reads;
+  await plugin.run(false);
+  assert.equal(reads, before);
+  app.saveLocalStorage('vault-s3-sync-ready-test', 1);
   plugin.scan.reset();
   await plugin.run(false);
   assert.equal(scans, beforePlugins + 1);
-  assert.equal(reads, before);
+  assert.ok(reads > before);
   assert.deepEqual(uploaded, [key]);
+  saveSelection(app, 'test', { enabled: false, ids: [id] });
+  const after = reads;
+  await plugin.run(false);
+  assert.equal(reads, after);
   plugin.unload();
+});
+
+test('手机自动同步不安装缺少的插件，插件上传失败不阻塞笔记', async () => {
+  const { app, plugin, data, file } = await harness({}, true, true);
+  app.ready();
+  app.indexes = new Map();
+  await app.vault.createBinary('单独笔记.md', data);
+  app.vault.getFiles = () => [file];
+  const writes = [], downloads = [];
+  const demo = { 'manifest.json': '{"id":"demo","version":"1","name":"示例"}', 'main.js': '// main' };
+  plugin.local.configDir = '.custom';
+  app.vault.adapter = {
+    exists: path => path === '.custom/plugins/demo',
+    stat: path => demo[path.split('/').at(-1)] && { type: 'file', size: 20 },
+    read: path => demo[path.split('/').at(-1)]
+  };
+  saveSelection(app, 'test', { enabled: true, ids: ['missing', 'demo'] });
+  plugin.client = () => ({
+    scope: 'test', verifyWrites() {},
+    list: () => new Map([[PLUGIN_PREFIX + 'missing.json', { size: 100, etag: 'old' }]]),
+    get(key) { downloads.push(key); },
+    put(key) {
+      if (key.startsWith(PLUGIN_PREFIX)) throw Error('插件上传失败');
+      writes.push(key);
+      return 'note';
+    }
+  });
+  await plugin.run(false);
+  assert.deepEqual(downloads, []);
+  assert.deepEqual(writes, ['单独笔记.md']);
+  assert.equal(app.indexes.get('test').get('单独笔记.md').etag, 'note');
+  assert.match(plugin.summary, /插件上传失败/);
+  plugin.unload();
+});
+
+for (const encrypted of [false, true]) test((encrypted ? '加密' : '普通') + '同步的插件预览与自动执行一致，电脑和手机双向升级不重复传输', async () => {
+  const pc = await harness({}, false), phone = await harness({}, false, true);
+  const cloud = new Map(), entries = new Map(), writes = [], secrets = new Map();
+  const list = (_, prefix = '') => new Map([...entries].filter(([key]) => key.startsWith(prefix)));
+  const raw = {
+    list, page: (_, limit, prefix) => ({ files: list(null, prefix) }), verifyWrites() {}, assertPlain() {},
+    assertVersion(key, item) { assert.deepEqual(entries.get(key), { size: item.size, etag: item.etag }); },
+    get(key, item) { this.assertVersion(key, item); return cloud.get(key); },
+    put(key, bytes, previous) {
+      assert.equal(previous?.etag, entries.get(key)?.etag);
+      const etag = String(writes.push(key));
+      entries.set(key, { etag, size: bytes.byteLength });
+      cloud.set(key, bytes);
+      return etag;
+    }
+  };
+  const storage = { getSecret: k => secrets.get(k), setSecret: (k, v) => secrets.set(k, v) };
+  const password = 'isolated sync test';
+  const encryptionId = encrypted ? await setupEncryption(raw, storage, password, password) : undefined;
+  const path = '.custom/plugins/demo/', note = '笔记.md';
+  for (const d of [pc, phone]) {
+    const { app, plugin, file } = d;
+    app.indexes = new Map();
+    app.secretStorage = storage;
+    plugin.settings.encryptionId = encryptionId;
+    const target = destination(plugin.settings);
+    plugin.client = () => ({ ...raw, ...target });
+    plugin.local.configDir = '.custom';
+    app.vault.getFiles = () => file.path ? [file] : [];
+    const files = d.files = new Map([[path + 'data.json', '本机设置']]);
+    const folders = new Set([path.slice(0, -1)]);
+    app.vault.adapter = {
+      exists: key => files.has(key) || folders.has(key), mkdir: key => folders.add(key),
+      stat: key => files.has(key) && { type: 'file', size: files.get(key).length },
+      read: key => files.get(key), write: (key, data) => files.set(key, data),
+      rename(from, to) {
+        assert.ok(files.has(from) && !files.has(to));
+        files.set(to, files.get(from));
+        files.delete(from);
+      }
+    };
+    d.setVersion = version => {
+      files.set(path + 'main.js', '// ' + version);
+      files.set(path + 'manifest.json', JSON.stringify({ id: 'demo', name: '示例', version }));
+    };
+    saveSelection(app, target.scope, { enabled: true, ids: ['demo'] });
+    app.preview = (_app, rows, _target, _plugin, stats) => {
+      d.preview = { notes: Array.from(rows, r => r.action), plugins: Array.from(stats.plugins, r => r.choice) };
+      return d.confirm ? {} : null;
+    };
+    app.ready();
+    // Confirm the first empty sync before any background transfer.
+    d.confirm = true;
+    await plugin.run(true);
+    d.confirm = false;
+    assert.ok(app.loadLocalStorage('vault-s3-sync-ready-' + target.scope), plugin.summary);
+  }
+  pc.setVersion('1.0.10');
+  phone.setVersion('1.0.9');
+  await pc.app.vault.createBinary(note, pc.data);
+  await pc.plugin.run(true);
+  assert.deepEqual(pc.preview, { notes: ['up'], plugins: ['up'] });
+  assert.equal(writes.length, Number(encrypted));
+  await pc.plugin.run(false);
+  assert.match(pc.plugin.summary, /插件 ↑1 ↓0/);
+  await phone.plugin.run(true);
+  assert.deepEqual(phone.preview, { notes: ['down'], plugins: ['down'] });
+  assert.equal(phone.files.get(path + 'main.js'), '// 1.0.9');
+  await phone.plugin.run(false);
+  assert.equal(phone.file.path, note);
+  assert.equal(phone.files.get(path + 'main.js'), '// 1.0.10', phone.plugin.summary);
+  phone.setVersion('2.0.0');
+  await phone.plugin.run(false);
+  await pc.plugin.run(true);
+  assert.deepEqual(pc.preview.plugins, ['down']);
+  pc.confirm = true;
+  await pc.plugin.run(true);
+  assert.equal(pc.files.get(path + 'main.js'), '// 2.0.0', pc.plugin.summary);
+  const packages = writes.filter(key => key.startsWith(encrypted ? ENCRYPTED_PREFIX + 'objects/p/' : PLUGIN_PREFIX));
+  assert.equal(packages.length, 2);
+  if (encrypted) assert.ok([...cloud.keys()].every(key => key.startsWith(ENCRYPTED_PREFIX) && !/demo|笔记/.test(key)));
+  // A previously shared package is missing from the simulated cloud.
+  const key = packages[0], before = writes.length;
+  entries.delete(key);
+  cloud.delete(key);
+  await phone.plugin.run(true);
+  assert.deepEqual(phone.preview.plugins, ['up']);
+  assert.equal(writes.length, before);
+  await phone.plugin.run(false);
+  await phone.plugin.run(false);
+  await pc.plugin.run(false);
+  assert.deepEqual(writes.slice(before), [key]);
+  assert.ok(cloud.has(key));
+  phone.files.set(path + 'main.js', '同版本的本地修改');
+  await phone.plugin.run(true);
+  assert.deepEqual(phone.preview.plugins, ['skip']);
+  for (const d of [phone, pc]) {
+    await d.plugin.run(false);
+    assert.equal(d.files.get(path + 'data.json'), '本机设置');
+    assert.equal(d.file.path, note);
+    assert.equal(d.app.indexes.values().next().value.size, 1);
+    assert.ok([...d.files.keys()].some(p => p.startsWith('.custom/yunjian-plugin-backups/')));
+    d.plugin.unload();
+  }
+  assert.equal(phone.files.get(path + 'main.js'), '同版本的本地修改');
+  assert.equal(pc.files.get(path + 'main.js'), '// 2.0.0');
+  assert.equal(writes.length, before + 1);
 });
 
 async function encryptedVault() {

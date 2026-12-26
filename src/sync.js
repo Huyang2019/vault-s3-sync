@@ -1,8 +1,10 @@
 import { PLUGIN_PREFIX, sha256 } from './s3.js';
 import { prepareMerge, mergedText, commitNote } from './merge.js';
 import { DigestCache } from './digests.js';
-import { prepareMoveChecksums, groupLocalMoves, applyLocalMove } from './moves.js';
+import { protectRenames, groupCloudMoves, prepareMoveChecksums, groupLocalMoves, applyLocalMove } from './moves.js';
+import { needsVersionChoice, wantsRemoteDelete, isDeleteBatch, executionAction } from './decisions.js';
 
+export { needsVersionChoice, wantsRemoteDelete, isDeleteBatch };
 export const BACKUPS = '云笺冲突副本';
 export const MIB = 1024 * 1024;
 export const DEFAULT_LIMIT_MIB = 128;
@@ -15,15 +17,6 @@ export function validLimitMiB(value) {
 
 export function validDeleteBatchLimit(value) {
   return Number.isSafeInteger(value) && value > 0;
-}
-
-export function wantsRemoteDelete(row) {
-  return row.action !== 'excluded' && (row.choice || row.action) === 'deleteRemote';
-}
-
-export function isDeleteBatch(rows, limit) {
-  // A preview choice must never lower the original batch's protection.
-  return rows.filter(row => row.action === 'deleteRemote' || row.action === 'move' || row.action === 'trashLocal').length >= limit;
 }
 
 export function compileExclusions({ excludedFolders = '', excludedExtensions = '' } = {}) {
@@ -81,10 +74,6 @@ function displayMiB(bytes) {
   return `${Number((bytes / MIB).toFixed(2))} MiB`;
 }
 
-export function needsVersionChoice(action) {
-  return action === 'conflict' || action === 'review';
-}
-
 export function pathIssue(path, configDir) {
   const parts = path.split('/');
   const name = fold(path);
@@ -117,92 +106,6 @@ function collisionIndex(files, folders) {
   };
 }
 
-function protectRenames(rows, files, baseline, local, lastSync) {
-  const removals = rows.filter(row => row.action === 'deleteRemote');
-  if (!removals.length) return;
-  const ready = new Set();
-  const unresolved = new Map();
-  let recentBlocker = false;
-  for (const row of rows) {
-    const file = files.get(row.path);
-    if (!file) continue;
-    if (row.action === 'up' || row.action === 'same') ready.add(row.path);
-    else {
-      // Offline moves have no rename event. Use a digest when available;
-      // never read excluded or oversized files just to infer a move.
-      const key = row.hash ?? file.size;
-      unresolved.set(key, unresolved.has(key) ? null : row.path);
-      // A move followed by an offline edit can change both size and digest.
-      if (!baseline.has(row.path) && file.mtime >= lastSync) recentBlocker = true;
-    }
-  }
-  for (const row of removals) {
-    const base = baseline.get(row.path);
-    const moved = local.renames?.get(row.path) || local.renames?.get(base.renamedTo);
-    let target = moved?.path ?? base.renamedTo;
-    if (target === undefined) target = unresolved.get(unresolved.has(base.hash) ? base.hash : row.entry.size);
-    // null marks an ambiguous move. Only an explicit manual choice can clear it.
-    if (target === undefined && recentBlocker) target = null;
-    if (target === undefined || target === row.path) continue;
-    row.renamedTo = target;
-    if (ready.has(target)) continue;
-    row.reason = target ? '可能已改名或移动，新路径尚未同步 · ' + target :
-      '无法排除改名或移动，请手动核对';
-    row.holdDelete = true;
-    row.choice = 'skip';
-  }
-}
-
-function groupMoves(rows, baseline, local, encrypted) {
-  const sources = new Map(), targets = new Map();
-  const reserved = new Set();
-  function add(index, hash, row) {
-    if (!index.has(hash)) index.set(hash, []);
-    index.get(hash).push(row);
-  }
-  for (const row of rows) {
-    if (row.action === 'deleteRemote') {
-      add(sources, baseline.get(row.path).hash, row);
-      if (row.renamedTo) reserved.add(row.renamedTo);
-    }
-    if ((row.action === 'same' || row.action === 'up' && !row.entry ||
-        row.action === 'skip' && !row.entry && row.blocked?.up) && row.hash) add(targets, row.hash, row);
-  }
-  const paired = new Set();
-  for (const [hash, oldRows] of sources) {
-    const candidates = targets.get(hash) || [];
-    for (const old of oldRows) {
-      // Ambiguous moves stay on hold even if an unrelated copy has the same digest.
-      if (old.renamedTo === null) continue;
-      const known = local.renames?.get(old.path)?.path || old.renamedTo;
-      const matches = candidates.filter(row => row.localSize === old.entry.size &&
-        (known ? row.path === known : !reserved.has(row.path) && oldRows.length === 1 &&
-          (!baseline.has(row.path) || row.path.split('/').pop() === old.path.split('/').pop())));
-      if (matches.length !== 1 || paired.has(matches[0])) {
-        if (candidates.length) {
-          old.holdDelete = true;
-          old.choice = 'skip';
-          old.reason = '有内容相同的本地文件，无法确认移动目标，请手动核对';
-        }
-        continue;
-      }
-      const dest = matches[0];
-      if (dest.blocked?.up && !dest.entry && encrypted) {
-        old.action = 'skip';
-        old.reason = '加密移动需要重新上传，超过上限，保留原路径';
-        continue;
-      }
-      paired.add(dest);
-      dest.action = 'move';
-      dest.source = old.path;
-      dest.sourceEntry = old.entry;
-      dest.reason = '原位置：' + old.path;
-      old.action = 'moveSource';
-      delete old.choice;
-    }
-  }
-}
-
 export async function planSync(local, remote, baseline, active = () => {}, cache = new DigestCache(), settings = {}) {
   const { uploadLimitMiB = DEFAULT_LIMIT_MIB, downloadLimitMiB = DEFAULT_LIMIT_MIB } = settings;
   const uploadLimit = uploadLimitMiB * MIB;
@@ -227,7 +130,7 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
   if (remote.encrypted && settings.previousBaseline) carryBaselines(baseline, settings.previousBaseline, cloud);
   const unchanged = scan?.unchanged(cloud, baseline);
   if (unchanged && !(settings.manual && local.mobile && local.emptyFolders?.().length)) {
-    cache.unchanged = cloud.size;
+    cache.unchanged = scan.known.size;
     return unchanged;
   }
   if (settings.loadDigests) cache.entries = await settings.loadDigests();
@@ -384,7 +287,7 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
     }
   }
   protectRenames(rows, files, baseline, local, settings.lastSync);
-  if (remote.copy) groupMoves(rows, baseline, local, remote.encrypted);
+  if (remote.copy) groupCloudMoves(rows, baseline, local, remote.encrypted);
   await prepareMoveChecksums(rows, baseline, local, remote, cache, active, progress);
   groupLocalMoves(rows, baseline, local, remote);
   // A missing listing alone is never proof of deletion. Resolve moves first.
@@ -445,7 +348,7 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
       }
     }
   }
-  scan?.finish(revision, rows, files, paths.length);
+  scan?.finish(revision, rows, files, cloud);
   return rows;
 }
 
@@ -463,28 +366,14 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
   const counts = { verify: 0, folders: 0, trashLocal: 0, pendingTrash: 0, merge: 0, move: 0, moveLocal: 0, up: 0, down: 0, deleteRemote: 0, pendingDelete: 0, pendingMove: 0, conflict: 0, review: 0, missing: 0, skip: 0, excluded: 0 };
   const deletions = rows.filter(wantsRemoteDelete);
   const batch = isDeleteBatch(rows, deleteBatchLimit);
+  const policy = { manual, batch, batchApproved, deleteMode };
   const unconfirmed = new Set(deletions.map(row => row.renamedTo).filter(Boolean));
   const dirty = new Map();
   let checked = false;
   const state = { stage: 'sync', done: 0, total: 0, bytes: 0, totalBytes: 0 };
-  function actionFor(row) {
-    if (row.action === 'skip' || (row.action === 'deleteRemote' && row.blocked?.down)) return 'skip';
-    if (row.holdDelete && !manual) return 'pendingDelete';
-    const action = row.choice || row.action;
-    if (action === 'trashLocal' && (manual ? batch && !batchApproved : row.manualTrash || batch || baseline.get(row.path)?.pendingTrash)) {
-      return 'pendingTrash';
-    }
-    if (action === 'move' || action === 'deleteRemote') {
-      const base = baseline.get(action === 'move' ? row.source : row.path);
-      const pending = manual ? batch && !batchApproved :
-        deleteMode !== 'scheduled' || batch || base?.pendingDelete || base?.etag === null || base?.renamedTo === null;
-      if (pending) return action === 'move' ? 'pendingMove' : 'pendingDelete';
-    }
-    return action;
-  }
   if (progress) {
     for (const row of rows) {
-      const action = actionFor(row);
+      const action = executionAction(row, baseline, policy);
       if (['verify', 'merge', 'up', 'down', 'move', 'moveLocal', 'deleteRemote', 'trashLocal'].includes(action)) {
         state.total++;
         state.totalBytes += transferBytes(row, action);
@@ -530,7 +419,7 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
       if (row.action === 'moveSource' || row.action === 'moveLocalSource') continue;
       if (row.action === 'excluded') { counts.excluded++; continue; }
       const { path, hash, entry, localSize } = row;
-      const action = actionFor(row);
+      const action = executionAction(row, baseline, policy);
       if (action === 'same') {
         record(path, { hash, etag: entry.etag });
         unconfirmed.delete(path);

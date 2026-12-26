@@ -17,12 +17,39 @@ function validId(id) {
 
 function selection(value) {
   const ids = [...new Set(Array.isArray(value?.ids) ? value.ids.filter(validId) : [])];
-  return { enabled: value?.enabled === true && ids.length > 0, ids };
+  return { enabled: value?.enabled === true, ids };
 }
 
 export const readSelection = (app, scope) => selection(app.loadLocalStorage(preferenceKey(scope)));
 export function saveSelection(app, scope, value) {
-  app.saveLocalStorage(preferenceKey(scope), selection(value));
+  const next = selection(value);
+  app.saveLocalStorage(preferenceKey(scope), next);
+  if (JSON.stringify(readSelection(app, scope)) !== JSON.stringify(next)) throw Error('本机未能保存插件选择。');
+}
+
+// Compare numeric releases (including short versions) and SemVer prereleases.
+// Build metadata never decides which copy to overwrite.
+function compareVersions(local, cloud) {
+  const parse = text => /^v?(\d+(?:\.\d+){0,2})(?:-([0-9a-z-]+(?:\.[0-9a-z-]+)*))?(?:\+[0-9a-z-]+(?:\.[0-9a-z-]+)*)?$/i.exec(text.trim());
+  const a = parse(local), b = parse(cloud);
+  if (!a || !b) return null;
+  const numbers = match => match[1].split('.').map(Number);
+  const left = numbers(a), right = numbers(b);
+  if (![...left, ...right].every(Number.isSafeInteger)) return null;
+  for (let i = 0; i < 3; i++) {
+    const order = (left[i] || 0) - (right[i] || 0);
+    if (order) return order;
+  }
+  if (!a[2] || !b[2]) return Number(!a[2]) - Number(!b[2]);
+  const x = a[2].split('.'), y = b[2].split('.');
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    if (x[i] === y[i]) continue;
+    const nx = /^\d+$/.test(x[i]), ny = /^\d+$/.test(y[i]);
+    if (nx !== ny) return nx ? -1 : 1;
+    if (nx && x[i].length !== y[i].length) return x[i].length - y[i].length;
+    return x[i] < y[i] ? -1 : 1;
+  }
+  return x.length - y.length;
 }
 
 function manifest(id, text) {
@@ -149,7 +176,7 @@ async function recheckPackage(remote, row, max) {
   return pack(row.id, cached);
 }
 
-export async function planPlugins(plugin, remote, entries, ids, active) {
+export async function planPlugins(plugin, remote, entries, ids, active, manual = true) {
   const { app, local, settings } = plugin;
   const rows = [];
   let budget = 8 * MIB;
@@ -164,7 +191,14 @@ export async function planPlugins(plugin, remote, entries, ids, active) {
       const base = app.loadLocalStorage(recordKey(remote.scope, id));
       const here = await localPackage(local, id, limit(settings, 'upload'));
       if (!here && !entry) throw Error('本机和云端均未找到此插件');
-      if (here && base?.hash === here.hash && base.etag === entry?.etag) continue;
+      // New installations always require confirmation. Avoid downloading the
+      // whole package on every automatic note sync while awaiting approval.
+      if (!manual && !here) {
+        row.reason = '本机未安装，请手动预览';
+        rows.push(row);
+        continue;
+      }
+      if (here && entry && base?.hash === here.hash && base.etag === entry.etag) continue;
       const there = entry && await cloudPackage(remote, id, entry, limit(settings, 'download'));
       if (here && here.hash === there?.hash) {
         app.saveLocalStorage(recordKey(remote.scope, id), { hash: here.hash, etag: entry.etag });
@@ -183,11 +217,15 @@ export async function planPlugins(plugin, remote, entries, ids, active) {
       }
       row.reason = '本机 ' + (here?.info.version || '未安装') + ' · 云端 ' + (there?.info.version || '无');
       if (here && !row.up) row.reason += ' · 超过上传上限';
-      if (row.up && ((!entry && !base) || (entry && base?.etag === entry.etag))) row.choice = 'up';
-      else if (there && here && base?.hash === here.hash) {
-        row.cloudChanged = true;
-        row.reason += ' · 仅云端有改动';
-      } else if (here && there) row.reason += ' · 内容不同，请选择版本';
+      if (here && there) {
+        const order = compareVersions(here.info.version, there.info.version);
+        if (order > 0 && row.up) row.choice = 'up';
+        else if (order < 0) row.choice = 'down';
+        else if (!order) {
+          if (base?.hash === here.hash) row.reason += ' · 仅云端有改动';
+          row.reason += order === null ? ' · 版本无法比较，请手动选择' : ' · 同版本内容不同，请手动选择';
+        }
+      } else if (row.up) row.choice = 'up';
     } catch (error) { row.reason = '已跳过 · ' + error.message; }
     rows.push(row);
   }

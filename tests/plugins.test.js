@@ -71,6 +71,56 @@ function service() {
   return { remote, objects, entries, publish, plan, apply, calls };
 }
 
+test('手机未勾选插件也能保持启用，关闭时保留选择，保存失败可识别', () => {
+  const d = device();
+  d.local.mobile = true;
+  d.select([]);
+  assert.deepEqual(readSelection(d.app, 'target'), { enabled: true, ids: [] });
+  d.select([id], false);
+  assert.deepEqual(readSelection(d.app, 'target'), { enabled: false, ids: [id] });
+  d.app.saveLocalStorage = () => {};
+  assert.throws(() => d.select([id]), /保存/);
+});
+
+test('插件默认按数字版本和预发布顺序双向升级，版本相同或无法比较时保留两端', async () => {
+  const d = device(), s = service();
+  for (const [here, there, expected] of [
+    ['1.0.9', '1.0.10', 'down'], ['2.0.0', '1.9.9', 'up'], ['1.10', '1.2', 'up'],
+    ['1.0.0-rc.2', '1.0.0-rc.10', 'down'], ['1.0.0', '1.0.0-beta', 'up'],
+    ['1.0.0+abc', '1.0.0+def', 'skip'], ['1.0', '1.0.0', 'skip'], ['dev', '1.0.0', 'skip'],
+    ['1.0.0', '1.0.0', 'skip']
+  ]) {
+    d.set({ ...program(here), 'main.js': '本机' });
+    s.publish(program(there));
+    const [row] = await s.plan(d);
+    assert.equal(row.choice, expected, here + ' vs ' + there);
+  }
+});
+
+test('已选插件云端缺失时补传，另一台设备先上传新版时不能覆盖', async () => {
+  const d = device(), s = service();
+  d.set(program('1'));
+  await s.apply(d, await s.plan(d));
+  s.entries.delete(key);
+  s.objects.delete(key);
+  const refill = await planPlugins(d.plugin, s.remote, s.entries, [id], noop, false);
+  assert.equal(refill[0].choice, 'up');
+  s.publish(program('2'));
+  await assert.rejects(s.apply(d, refill), /云端已变化/);
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(s.objects.get(key))), program('2'));
+  assert.equal((await s.plan(d))[0].choice, 'down');
+});
+
+test('已同步后本机降级不回传，同版本仅本机发生变化也不自动覆盖', async () => {
+  const d = device(), s = service();
+  d.set(program('2'));
+  await s.apply(d, await s.plan(d));
+  d.set(program('1'));
+  assert.equal((await s.plan(d))[0].choice, 'down');
+  d.set({ ...program('2'), 'main.js': '// changed' });
+  assert.equal((await s.plan(d))[0].choice, 'skip');
+});
+
 test('按目标保存插件选择，过滤路径穿越和云笺自身，云端独有插件可见，选择器只读清单', async () => {
   const d = device(), s = service();
   d.set(program('1'));
@@ -113,13 +163,12 @@ test('跨设备上传及选择安装，默认不装，不读取设置和其他�
   assert.equal(b.files.size, 3);
 });
 
-test('冲突不自动覆盖，更新保留本机配置和备份，可撤销选择，写入失败还原旧版', async () => {
+test('预选云端新版，更新保留本机配置和备份，可撤销选择，写入失败还原旧版', async () => {
   const d = device(), s = service();
   d.set({ ...program('1'), 'data.json': 'local' });
   s.publish(program('2', false));
   const rows = await s.plan(d);
-  assert.equal(rows[0].choice, 'skip');
-  rows[0].choice = 'down';
+  assert.equal(rows[0].choice, 'down');
   d.select([id], false);
   await assert.rejects(s.apply(d, rows), /选择/);
   d.select([id]);
@@ -246,18 +295,16 @@ test('已安装插件显示双方版本，云端元数据按目标和版本复�
   assert.equal(requests, 3);
 });
 
-test('仅云端变动可批量更新，双方均有变动仍交给用户处理', async () => {
+test('不论仅云端变动还是双方均有变动，都默认采用高版本', async () => {
   const d = device(), s = service();
   d.set(program('1'));
   await s.apply(d, await s.plan(d));
   s.publish(program('2'));
   const [update] = await s.plan(d);
-  assert.equal(update.cloudChanged, true);
-  assert.equal(update.choice, 'skip');
+  assert.equal(update.choice, 'down');
   d.set(program('3'));
   const [conflict] = await s.plan(d);
-  assert.ok(!conflict.cloudChanged);
-  assert.equal(conflict.choice, 'skip');
+  assert.equal(conflict.choice, 'up');
 });
 
 test('预览后只复核云端版本即可安装，发生并发更新时拒绝使用预览缓存', async () => {

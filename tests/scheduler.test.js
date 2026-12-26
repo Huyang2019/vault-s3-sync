@@ -104,25 +104,21 @@ test('长时间同步不并发或堆积定时任务，期间多次修改完成�
   assert.deepEqual(runs, [300000, 922000]);
 });
 
-test('暂停取消已排队的触发，恢复重启定时，卸载后不再运行', () => {
+test('卸载取消忙碌期间已排队的触发，迟到的事件和重设都不会重启任务', () => {
   const settings = { minutes: 5, autoOpen: true, autoFocus: true, idleSeconds: 60 };
   const { scheduler, tick, runs, jobs } = clock(settings);
   scheduler.setBusy(true);
   scheduler.opened();
   tick(1000);
-  scheduler.setPaused(true);
+  assert.equal(scheduler.pending, true);
+  scheduler.stop();
+  assert.equal(scheduler.pending, false);
   scheduler.setBusy(false);
   scheduler.changed();
   scheduler.foreground();
   scheduler.configure(settings);
+  scheduler.opened();
   tick(300000);
   assert.deepEqual(runs, []);
-  scheduler.setPaused(false);
-  tick(300000);
-  assert.deepEqual(runs, [601000]);
-  scheduler.changed();
-  scheduler.stop();
-  scheduler.configure(settings);
-  scheduler.opened();
   assert.equal(jobs.size, 0);
 });

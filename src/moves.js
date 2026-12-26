@@ -107,3 +107,89 @@ export async function applyLocalMove(row, local, remote, active = () => {}) {
   await local.move(source, path, localSize, stamp, active);
   return { hash, etag: entry.etag };
 }
+
+export function protectRenames(rows, files, baseline, local, lastSync) {
+  const removals = rows.filter(row => row.action === 'deleteRemote');
+  if (!removals.length) return;
+  const ready = new Set();
+  const unresolved = new Map();
+  let recentBlocker = false;
+  for (const row of rows) {
+    const file = files.get(row.path);
+    if (!file) continue;
+    if (row.action === 'up' || row.action === 'same') ready.add(row.path);
+    else {
+      // Offline moves have no rename event. Use a digest when available;
+      // never read excluded or oversized files just to infer a move.
+      const key = row.hash ?? file.size;
+      unresolved.set(key, unresolved.has(key) ? null : row.path);
+      // A move followed by an offline edit can change both size and digest.
+      if (!baseline.has(row.path) && file.mtime >= lastSync) recentBlocker = true;
+    }
+  }
+  for (const row of removals) {
+    const base = baseline.get(row.path);
+    const moved = local.renames?.get(row.path) || local.renames?.get(base.renamedTo);
+    let target = moved?.path ?? base.renamedTo;
+    if (target === undefined) target = unresolved.get(unresolved.has(base.hash) ? base.hash : row.entry.size);
+    // null marks an ambiguous move. Only an explicit manual choice can clear it.
+    if (target === undefined && recentBlocker) target = null;
+    if (target === undefined || target === row.path) continue;
+    row.renamedTo = target;
+    if (ready.has(target)) continue;
+    row.reason = target ? '可能已改名或移动，新路径尚未同步 · ' + target :
+      '无法排除改名或移动，请手动核对';
+    row.holdDelete = true;
+    row.choice = 'skip';
+  }
+}
+
+export function groupCloudMoves(rows, baseline, local, encrypted) {
+  const sources = new Map(), targets = new Map();
+  const reserved = new Set();
+  function add(index, hash, row) {
+    if (!index.has(hash)) index.set(hash, []);
+    index.get(hash).push(row);
+  }
+  for (const row of rows) {
+    if (row.action === 'deleteRemote') {
+      add(sources, baseline.get(row.path).hash, row);
+      if (row.renamedTo) reserved.add(row.renamedTo);
+    }
+    if ((row.action === 'same' || row.action === 'up' && !row.entry ||
+        row.action === 'skip' && !row.entry && row.blocked?.up) && row.hash) add(targets, row.hash, row);
+  }
+  const paired = new Set();
+  for (const [hash, oldRows] of sources) {
+    const candidates = targets.get(hash) || [];
+    for (const old of oldRows) {
+      // Ambiguous moves stay on hold even if an unrelated copy has the same digest.
+      if (old.renamedTo === null) continue;
+      const known = local.renames?.get(old.path)?.path || old.renamedTo;
+      const matches = candidates.filter(row => row.localSize === old.entry.size &&
+        (known ? row.path === known : !reserved.has(row.path) && oldRows.length === 1 &&
+          (!baseline.has(row.path) || row.path.split('/').pop() === old.path.split('/').pop())));
+      if (matches.length !== 1 || paired.has(matches[0])) {
+        if (candidates.length) {
+          old.holdDelete = true;
+          old.choice = 'skip';
+          old.reason = '有内容相同的本地文件，无法确认移动目标，请手动核对';
+        }
+        continue;
+      }
+      const dest = matches[0];
+      if (dest.blocked?.up && !dest.entry && encrypted) {
+        old.action = 'skip';
+        old.reason = '加密移动需要重新上传，超过上限，保留原路径';
+        continue;
+      }
+      paired.add(dest);
+      dest.action = 'move';
+      dest.source = old.path;
+      dest.sourceEntry = old.entry;
+      dest.reason = '原位置：' + old.path;
+      old.action = 'moveSource';
+      delete old.choice;
+    }
+  }
+}

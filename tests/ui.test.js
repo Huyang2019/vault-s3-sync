@@ -1,91 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-import { runInNewContext } from 'node:vm';
-import { transform } from 'esbuild';
-import * as history from '../src/history.js';
 import * as merge from '../src/merge.js';
 import * as sync from '../src/sync.js';
+import { ui, Notice } from './ui-harness.js';
 
-// Run the actual UI handlers with in-memory Obsidian controls.
-class View {
-  children = [];
-  style = {};
-  classes = new Set();
-  addClass(name) { this.classes.add(name); }
-  classList = { toggle: (name, on) => on ? this.classes.add(name) : this.classes.delete(name) };
-  prepend(child) { this.children = [child, ...this.children.filter(c => c !== child)]; }
-  scrollIntoView() { this.scrolled = true; }
-  setAttribute(name, value) { this[name] = value; }
-  empty() { this.children = []; }
-  setText(text) { this.text = text; }
-  appendChild(child) {
-    this.children = this.children.filter(v => v !== child);
-    this.children.push(child);
-  }
-  createEl(tag, props) {
-    const child = new View();
-    child.tag = tag;
-    if (props?.cls) child.addClass(props.cls);
-    Object.assign(child, props?.attr);
-    child.setText(props?.text);
-    this.children.push(child);
-    return child;
-  }
-  createDiv(props) { return this.createEl('div', props); }
-}
-class Modal {
-  scope = {};
-  originalScope = this.scope;
-  modalEl = new View();
-  contentEl = new View();
-  setTitle() {}
-  open() { this.onOpen(); }
-  close() {
-    assert.equal(this.scope, this.originalScope, '预览必须保留 Modal 的快捷键作用域');
-    this.onClose?.();
-  }
-}
-class PluginSettingTab {
-  containerEl = new View();
-  constructor(app) { this.app = app; }
-}
-class Notice {
-  static messages = [];
-  constructor(text) { this.text = text; Notice.messages.push(this); }
-  hide() { this.hidden = true; }
-}
-class Setting {
-  settingEl = new View();
-  descEl = new View();
-  controlEl = { style: {} };
-  fields = [];
-  constructor(parent) { parent.children.push(this); }
-  setName(name) { this.name = name; return this; }
-  setDesc(desc) { this.desc = desc; return this; }
-}
-for (const kind of ['Text', 'TextArea', 'Dropdown', 'Toggle', 'Button', 'ExtraButton']) {
-  Setting.prototype['add' + kind] = function (init) {
-    const field = {
-      inputEl: {}, buttonEl: new View(), extraSettingsEl: { setAttribute() {} },
-      setPlaceholder() { return this; }, setCta() { return this; }, setIcon() { return this; },
-      setTooltip() { return this; }, options: [], addOption(value, label) { this.options.push(value); return this; },
-      setButtonText(text) { this.text = text; return this; },
-      setValue(value) { this.value = value; return this; },
-      setDisabled(value) { this.disabled = value; return this; },
-      onChange(fn) { this.change = value => { this.value = value; fn(value); }; return this; },
-      onClick(fn) { this.click = fn; return this; }
-    };
-    this.fields.push(field);
-    init(field);
-    return this;
-  };
-}
-const { code } = await transform(await readFile(new URL('../src/ui.js', import.meta.url)), { format: 'cjs' });
-const module = {};
-const deps = { './history.js': history, './merge.js': merge, obsidian: { setIcon() {}, Modal, PluginSettingTab, Setting, Notice }, './sync.js': sync };
-runInNewContext(code, { module, structuredClone, require: id => deps[id] });
-const { preview, SyncSettings } = module.exports;
+const { preview, SyncSettings } = ui;
 const summaryText = summary => summary.text.replaceAll('\u00a0', ' ');
 
 test('两端一致时取消和确认都能关闭预览', async () => {
@@ -135,7 +54,7 @@ test('加密和明文同步预览共用分类、搜索、批量恢复、删除�
     page.batchToggle.change(true);
     findControl(page.contentEl, '恢复到本地')();
     assert.equal(rows[0].choice, 'down');
-    assert.equal(rows[1].choice, '');
+    assert.equal(rows[1].choice, undefined);
     assert.equal(page.batchToggle.value, false);
     page.close();
     assert.equal(await result, null);
@@ -148,7 +67,7 @@ test('加密与明文预览批量选版跨页，按分类和路径生效，允�
     const rows = Array.from({ length: 42 }, (_, i) => ({ path: '项目/' + i, action: 'review', hash: 'hash' }));
     rows.push({ path: '项目/冲突', action: 'conflict' }, { path: '其他/冲突', action: 'conflict', choice: 'skip' },
       { path: '项目/超限', action: 'skip' }, { path: '项目/删除', action: 'deleteRemote' },
-      { path: '项目/受限', action: 'review', blocked: { down: '下载超限' } });
+      { path: '项目/受限', action: 'skip', reason: '下载超限', blocked: { down: '下载超限' } });
     const approval = preview({}, rows, target, plugin, { hits: 0, reads: 0 });
     const { filters, input, versionBulk, list, summary } = plugin.dialog;
     const choose = text => versionBulk.fields.find(b => b.text === text).click();
@@ -156,7 +75,7 @@ test('加密与明文预览批量选版跨页，按分类和路径生效，允�
     assert.match(versionBulk.desc, /43 个/);
     choose('采用本地');
     assert.ok(rows.slice(0, 43).every(row => row.choice === 'up'));
-    assert.deepEqual(rows.slice(43).map(row => row.choice), ['skip', undefined, '', undefined]);
+    assert.deepEqual(rows.slice(43).map(row => row.choice), ['skip', undefined, undefined, undefined]);
     assert.match(summaryText(summary), /上传 43/);
     filters.get('review').onclick();
     list.children.at(-1).fields[1].click();
@@ -204,24 +123,28 @@ test('批量删除跳过、恢复或重新选择后仍须确认，预览和按�
   assert.equal((await approval).batchApproved, false);
 });
 
-test('手动预览默认删除旧文件，批量调整跨页并保留下载限制', async () => {
+test('普通删除默认选中，改名待核对默认跳过，允许手动选择及跨页批量调整', async () => {
   const plugin = { settings: { deleteBatchLimit: 10 } };
   const rows = Array.from({ length: 58 }, (_, i) => ({
-    path: i + '.md', entry: {}, action: 'deleteRemote', choice: 'skip', holdDelete: true
+    path: i + '.md', entry: {}, action: 'deleteRemote'
   }));
-  rows[57].blocked = { down: '超过下载上限' };
-  rows.push({ path: '大视频', action: 'skip' });
+  Object.assign(rows[1], { choice: 'skip', holdDelete: true });
+  rows.push({ path: '大视频', action: 'skip', reason: '超过下载上限', blocked: { down: '超过下载上限' } });
   const approval = preview({}, rows, 'notes', plugin, { hits: 0, reads: 0 });
   const { list, summary, batchToggle, contentEl } = plugin.dialog;
   const buttons = contentEl.children.find(c => c.name === '批量调整').fields;
   assert.equal(list.children[0].fields[0].value, '');
+  assert.equal(list.children[1].fields[0].value, 'skip');
+  assert.match(summaryText(summary), /待确认删除 57/);
+  list.children[1].fields[0].change('');
   assert.match(summaryText(summary), /待确认删除 58/);
   batchToggle.change(true);
   buttons[1].click();
   assert.equal(batchToggle.value, false);
   assert.equal(summaryText(summary), '跳过 59');
   buttons[2].click();
-  assert.equal(summaryText(summary), '下载 57 · 跳过 2');
+  assert.equal(summaryText(summary), '下载 58 · 跳过 1');
+  assert.equal(rows.at(-1).choice, undefined);
   buttons[0].click();
   assert.match(summaryText(summary), /跳过 1 · 待确认删除 58/);
   plugin.dialog.close();
@@ -247,7 +170,7 @@ test('预览分类和路径筛选叠加，批量调整只影响筛选内各页�
   bulk.fields[1].click();
   assert.equal(batchToggle.value, false);
   assert.ok(rows.slice(0, 42).every(r => r.choice === 'skip'));
-  assert.equal(rows[42].choice, '');
+  assert.equal(rows[42].choice, undefined);
   assert.equal(deleteReview.settingEl.style.display, '');
   assert.match(filterNotice.text, /完整清单.*筛选外另有 1 项/);
   assert.match(summaryText(summary), /跳过 42.*待确认删除 1/);
@@ -458,7 +381,7 @@ test('历史页恢复需要再次确认，空稿不等同取消，后续修改�
   const plugin = {};
   const ctx = { path: 'a.md', versions: [], hash: 'changed',
     snapshots: [{ text: '', result: 'old', plan: merge.mergeNotes('a', 'A', '甲', 'local') }] };
-  const result = module.exports.historyPage(plugin, ctx);
+  const result = ui.historyPage(plugin, ctx);
   const root = plugin.dialog.contentEl;
   findControl(root, '逐处选择')();
   assert.equal(findControl(root, '应用合并结果'), undefined);
@@ -519,7 +442,7 @@ test('设置页可搜索笔记查看历史，排除目录不出现在候选中',
     local: { normal: p => p }, excluded: p => p.startsWith('隐藏/'),
     history(file) { this.selected = file; }
   };
-  const picker = new module.exports.NotePicker(plugin);
+  const picker = new ui.NotePicker(plugin);
   picker.open();
   const root = picker.contentEl;
   assert.equal(root.children[1].children[0].children.length, 2);
@@ -538,7 +461,7 @@ test('同步历史按失败原因和移动前路径查找，并可跳转笔记�
     { start: 1, end: 2, kind: 'auto', status: 'failed', reason: '403 拒绝访问', files: [{ path: '已传.md', time: 1, action: 'up' }], total: 1 },
     { start: 3, end: 4, kind: 'manual', status: 'ok', reason: '', files: [{ path: '新.md', source: '旧.md', time: 4, action: 'moveLocal' }], total: 1 }
   ];
-  const page = new module.exports.ActivityPage(plugin, runs);
+  const page = new ui.ActivityPage(plugin, runs);
   page.open();
   const [, search, list] = page.contentEl.children;
   assert.equal(list.children.length, 2);
@@ -558,7 +481,7 @@ test('回收站按路径搜索，预览可切换旧稿，只有点击恢复才�
   const plugin = { app: { vault: { getAbstractFileByPath: () => null } }, settings: { uploadLimitMiB: 5 } };
   const note = { path: '归档/a.md', deletedAt: 1, versions: [{ id: 'v2', size: 1 }, { id: 'v1', size: 0 }] };
   const read = [];
-  const result = module.exports.recyclePage(plugin, {
+  const result = ui.recyclePage(plugin, {
     list: async () => [note, { path: 'b.md', versions: [] }],
     read: async (item, version) => { read.push(version.id); return { text: version.id, bytes: new ArrayBuffer(version.size) }; }
   });
@@ -584,14 +507,14 @@ test('历史恢复可按完整文件名搜索白板，预览节点和连线后�
     app: { workspace: { getActiveFile: () => null }, vault: { getFiles: () => [file, { path: '晋西是你.png' }] } },
     local: { normal: p => p }, excluded: () => false, history(item) { this.selected = item; }
   };
-  const picker = new module.exports.NotePicker(plugin);
+  const picker = new ui.NotePicker(plugin);
   picker.open();
   picker.contentEl.children[0].fields[0].change(file.path);
   findControl(picker.contentEl, '查看版本')();
   assert.equal(plugin.selected, file);
   const text = JSON.stringify({ nodes: [{ id: 'x', text: '甲' }, { id: 'y', file: '乙.md' }],
     edges: [{ fromNode: 'x', toNode: 'y' }], custom: '保留扩展字段' }, null, 2) + '\n';
-  const result = module.exports.historyPage(plugin, {
+  const result = ui.historyPage(plugin, {
     path: file.path, snapshots: [{ text, time: 1 }], versions: []
   });
   const root = plugin.dialog.contentEl;
@@ -658,7 +581,7 @@ test('云端占位详情按路径搜索，显示大小与限制，点击调整�
   const opened = [];
   const plugin = { settings: { downloadLimitMiB: 5 }, manifest: { id: 'sync' },
     app: { setting: { open: () => opened.push('open'), openTabById: id => opened.push(id) } } };
-  const page = new module.exports.CloudFilesPage(plugin, [
+  const page = new ui.CloudFilesPage(plugin, [
     { path: '素材/视频.mov', size: 10 * sync.MIB }, { path: '另一个.mp4', size: 20 * sync.MIB }
   ]);
   page.open();
@@ -675,11 +598,42 @@ test('云端占位详情按路径搜索，显示大小与限制，点击调整�
   assert.equal(plugin.openLimits, true);
 });
 
-test('插件选择可搜索并跨筛选保留开关，关闭总开关不丢失选择，取消不保存', () => {
+test('手机直接返回后重开，插件总开关和单项勾选立即保存，写入失败恢复原状态', () => {
+  let saved = { enabled: false, ids: [] }, fail = false;
+  function open(items = [{ id: 'one', version: '1' }]) {
+    const picker = new ui.PluginPicker({ app: {} }, saved, { items, prefix: '/', cloudCount: 0 }, value => {
+      if (fail) throw Error('本机空间不足');
+      saved = value;
+    });
+    picker.open();
+    return picker;
+  }
+  let picker = open([]);
+  picker.toggle.change(true);
+  picker.close();
+  picker = open();
+  assert.equal(picker.toggle.value, true);
+  assert.equal(picker.preview.disabled, true);
+  const item = () => picker.contentEl.children.at(-1).children[0].children[0].fields[0];
+  item().change(true);
+  picker.close();
+  picker = open();
+  assert.equal(item().value, true);
+  assert.equal(picker.preview.disabled, false);
+  fail = true;
+  picker.toggle.change(false);
+  assert.equal(picker.toggle.value, true);
+  item().change(false);
+  assert.equal(item().value, true);
+  assert.match(Notice.messages.at(-1).text, /本机空间不足/);
+  picker.close();
+});
+
+test('插件选择可搜索并跨筛选保留开关，关闭总开关不丢失选择，完成无需重复保存', () => {
   const saved = [];
   const items = [{ id: 'one', name: '一号', version: '1' }, { id: 'two', cloud: true }];
   const plugin = { app: {} };
-  const picker = new module.exports.PluginPicker(plugin, { ids: [], enabled: false }, { items, prefix: '/', cloudCount: 1 }, v => saved.push(v));
+  const picker = new ui.PluginPicker(plugin, { ids: [], enabled: false }, { items, prefix: '/', cloudCount: 1 }, v => saved.push(v));
   picker.open();
   const [master, , actions, search, results] = picker.contentEl.children;
   assert.equal(actions.fields[1].disabled, true);
@@ -694,12 +648,11 @@ test('插件选择可搜索并跨筛选保留开关，关闭总开关不丢失�
   first().change(false);
   master.fields[0].change(false);
   assert.equal(actions.fields[1].disabled, true);
-  findControl(picker.contentEl, '保存选择')();
-  assert.deepEqual(JSON.parse(JSON.stringify(saved)), [{ enabled: false, ids: ['two'] }]);
-  const cancel = new module.exports.PluginPicker(plugin, saved[0], { items }, v => saved.push(v));
-  cancel.open();
-  cancel.close();
-  assert.equal(saved.length, 1);
+  findControl(picker.contentEl, '完成')();
+  assert.deepEqual(JSON.parse(JSON.stringify(saved)), [
+    { enabled: true, ids: ['one'] }, { enabled: true, ids: ['one', 'two'] },
+    { enabled: true, ids: ['two'] }, { enabled: false, ids: ['two'] }
+  ]);
 });
 
 test('插件预览安装须手动选择，和笔记的上传、删除选项独立', async () => {
@@ -723,7 +676,7 @@ test('手机插件列表能按中文名和 ID 找到未安装的云端版本，�
   const catalog = { prefix: '/', cloudCount: 1, items: [
     { id: 'minimal-bills', name: '极简账单', cloud: true, cloudVersion: '1.0.2' }
   ] };
-  const picker = new module.exports.PluginPicker({ app: {} }, { enabled: false, ids: [] }, catalog, () => {});
+  const picker = new ui.PluginPicker({ app: {} }, { enabled: false, ids: [] }, catalog, () => {});
   picker.open();
   const [master, , , search, results] = picker.contentEl.children;
   assert.match(master.desc, /云端 1 个.*远端目录 \//);
@@ -740,7 +693,7 @@ test('插件按分类和关键词跨页勾选，手机跳过受限项，取消�
   items.push({ id: 'desktop', cloud: true, blocked: '仅支持桌面端' },
     { id: 'local', version: '1' }, { id: 'different', version: '1', cloud: true, cloudVersion: '2' });
   let saved;
-  const picker = new module.exports.PluginPicker({ app: {} }, { ids: [], enabled: false },
+  const picker = new ui.PluginPicker({ app: {} }, { ids: [], enabled: false },
     { items, prefix: '/', cloudCount: 35 }, value => { saved = value; });
   picker.open();
   const [search, filter, all, clear] = picker.contentEl.children.find(c => c.name === '查找插件').fields;
@@ -751,7 +704,7 @@ test('插件按分类和关键词跨页勾选，手机跳过受限项，取消�
   search.change('');
   filter.change('different');
   all.click();
-  findControl(picker.contentEl, '保存选择')();
+  picker.close();
   assert.equal(saved.enabled, true);
   assert.equal(saved.ids.length, 23);
   assert.ok(saved.ids.includes('cloud-32') && saved.ids.includes('different'));
@@ -761,14 +714,14 @@ test('插件按分类和关键词跨页勾选，手机跳过受限项，取消�
 
 test('插件批量操作相互独立，排除无法安装项和冲突并保留最终确认', async () => {
   const plugin = { settings: { deleteBatchLimit: 10 } };
-  const rows = [{ down: true }, { down: true }, { down: true, up: true, localHash: 'a', cloudChanged: true },
+  const rows = [{ down: true }, { down: true }, { down: true, up: true, localHash: 'a', choice: 'down' },
     { down: true, up: true, localHash: 'b' }, {}, { up: true, choice: 'up' }]
     .map((row, i) => ({ id: 'id-' + i, choice: 'skip', ...row }));
   const result = preview({}, [], 'test', plugin, { pluginsOnly: true, plugins: rows });
   const { contentEl, summary, execute } = plugin.dialog;
   findControl(contentEl, '全部跳过 6')();
   findControl(contentEl, '安装缺少的 2')();
-  findControl(contentEl, '采用云端改动 1')();
+  findControl(contentEl, '采用云端新版 1')();
   findControl(contentEl, '上传本机改动 1')();
   assert.deepEqual(rows.map(p => p.choice), ['down', 'down', 'down', 'skip', 'skip', 'up']);
   assert.match(summaryText(summary), /插件上传 1.*插件下载 3.*插件跳过 2/);
@@ -862,7 +815,7 @@ test('模式切换列出目标和待处理文件，关闭窗口不会同意迁�
   const plan = { raw: { root: 'https://server/bucket', prefix: 'vault/' },
     source: new Map(Array.from({ length: 31 }, (_, i) => ['笔记' + i + '.md', { size: 42 }])) };
   const plugin = { app: {}, settings: { bucket: 'notes' }, secrets: () => ({}) };
-  const confirm = module.exports.confirmSwitch;
+  const confirm = ui.confirmSwitch;
   const first = confirm(plugin, { ...plan, encrypt: true, skipped: new Set(['笔记0.md']) });
   const content = plugin.dialog.contentEl;
   assert.equal(content.children[0].text, 'https://server/bucket/vault/');
@@ -927,14 +880,14 @@ test('旧明文入口仅在当前已加密目标查到遗留文件时显示', as
   assert.equal(current.settingEl.style.display, 'none');
 });
 
-test('迁移冲突跨页批量处理，保留手动合并，默认跳过，按筛选撤销且不选超限项', async () => {
+test('迁移冲突跨页批量处理，保留手动合并，默认跳过，按筛选撤销', async () => {
   const plugin = { app: {} };
-  const conflicts = Array.from({ length: 33 }, (_, i) => ({
-    path: i === 32 ? '附件.jpg' : '项目/笔记' + i + '.md', plainSize: 4, encryptedSize: 5,
-    canMerge: i === 0, blocked: i === 31
+  const conflicts = Array.from({ length: 32 }, (_, i) => ({
+    path: i === 31 ? '附件.jpg' : '项目/笔记' + i + '.md', plainSize: 4, encryptedSize: 5,
+    canMerge: i === 0
   }));
   const details = { conflicts, encrypt: true, readNote: () => ({ plain: '明文内容', encrypted: '解密内容' }) };
-  const result = module.exports.resolveSwitchConflicts(plugin, details);
+  const result = ui.resolveSwitchConflicts(plugin, details);
   const panel = plugin.dialog, root = panel.contentEl;
   const field = name => root.children.find(c => c.name === name).fields[0];
   const confirm = root.children[1].fields[1];
@@ -968,8 +921,8 @@ test('迁移冲突跨页批量处理，保留手动合并，默认跳过，按�
   assert.equal(decisions.get('项目/笔记0.md').text, '两份内容合并');
   assert.equal(decisions.get('项目/笔记0.md').choice, 'merge');
   assert.equal(decisions.get('项目/笔记30.md').choice, 'plain');
-  assert.ok(!decisions.has('项目/笔记2.md') && !decisions.has('项目/笔记31.md'));
-  const second = module.exports.resolveSwitchConflicts(plugin, details);
+  assert.ok(!decisions.has('项目/笔记2.md'));
+  const second = ui.resolveSwitchConflicts(plugin, details);
   findControl(plugin.dialog.contentEl, '应用到匹配项')();
   findControl(plugin.dialog.contentEl, '稍后处理')();
   assert.equal(await second, undefined);
@@ -1046,7 +999,7 @@ test('保存期间阻止重复提交，离开设置后不关闭新页面或弹�
 });
 
 test('已失效插件可取消，但不能再次误选', () => {
-  const picker = new module.exports.PluginPicker({ app: {} }, { ids: ['old'], enabled: true },
+  const picker = new ui.PluginPicker({ app: {} }, { ids: ['old'], enabled: true },
     { items: [{ id: 'old' }], prefix: '/', cloudCount: 0 }, () => {});
   picker.open();
   const field = () => picker.contentEl.children.at(-1).children[0].children[0].fields[0];

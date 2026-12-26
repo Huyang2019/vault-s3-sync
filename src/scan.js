@@ -8,6 +8,8 @@ export class ScanSession {
 
   reset() {
     this.known = new Map();
+    this.ignoredCloud = new Set();
+    this.excluded = [];
     this.digestManifest = null;
     this.complete = false;
     this.started = 0;
@@ -54,9 +56,10 @@ export class ScanSession {
   // No local events and exactly the same remote listing. No vault enumeration,
   // path sorting, digest queries or per-file progress callbacks are needed.
   unchanged(cloud, baseline) {
-    if (!this.complete || cloud.size !== this.known.size || baseline.size > cloud.size) return;
-    const skipped = [];
+    if (!this.complete || cloud.size !== this.known.size + this.ignoredCloud.size || baseline.size > cloud.size) return;
+    const skipped = this.excluded.map(row => ({ ...row }));
     for (const [path, entry] of cloud) {
+      if (this.ignoredCloud.has(path)) continue;
       const known = this.match(path, entry, baseline.get(path));
       if (!known) return;
       if (known.row.action === 'skip') skipped.push({ ...known.row });
@@ -71,10 +74,10 @@ export class ScanSession {
     if (file && known.file && file.ref === known.file.ref) return known.row;
   }
 
-  finish(revision, rows, files, pathCount) {
+  finish(revision, rows, files, cloud) {
     // Events arriving during an await have already invalidated the old entry.
     if (revision !== this.revision) return;
-    const known = new Map();
+    const known = new Map(), excluded = [];
     for (const row of rows) {
       const file = files.get(row.path);
       if (row.action === 'same' && row.stamp && file?.ref && Number.isFinite(file.mtime) &&
@@ -82,9 +85,18 @@ export class ScanSession {
         known.set(row.path, { file, row: { ...row, verifiedByOssCrc64: false } });
       } else if (row.action === 'skip' && !file && row.blocked?.down) {
         known.set(row.path, { row: { ...row } });
+      } else if (row.action === 'excluded') {
+        excluded.push({ ...row });
       }
     }
     this.known = known;
-    this.complete = known.size === pathCount && rows.length === pathCount;
+    this.complete = known.size + excluded.length === rows.length;
+    this.excluded = excluded;
+    this.ignoredCloud.clear();
+    // Hidden paths have no plan row. Remember their names too so a newly
+    // visible path with the same listing count still forces a fresh plan.
+    if (this.complete && cloud.size !== known.size) {
+      for (const path of cloud.keys()) if (!known.has(path)) this.ignoredCloud.add(path);
+    }
   }
 }

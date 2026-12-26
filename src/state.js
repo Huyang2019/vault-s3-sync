@@ -48,9 +48,15 @@ export async function openIndex(vaultId, scope) {
     if (!changes.size) return;
     const tx = db.transaction('files', 'readwrite');
     const store = tx.objectStore('files');
-    for (const [path, value] of changes) {
-      if (value === null) store.delete([group, path]);
-      else store.put(value, [group, path]);
+    try {
+      for (const [path, value] of changes) {
+        if (value === null) store.delete([group, path]);
+        else store.put(value, [group, path]);
+      }
+    } catch (error) {
+      // A synchronous put/delete error does not abort already queued requests.
+      tx.abort();
+      throw error;
     }
     await finish(tx);
   }

@@ -4,12 +4,11 @@ export class SyncScheduler {
   constructor(run, timers = window) {
     this.run = run;
     this.timers = timers;
-    this.paused = false;
   }
   configure(settings = {}) {
     this.clear();
     this.settings = settings;
-    if (this.stopped || this.paused) return;
+    if (this.stopped) return;
     if ([5, 15, 30, 60].includes(settings.minutes)) {
       this.interval = this.timers.setInterval(() => {
         if (!this.busy && !this.running && this.trigger == null) this.dispatch();
@@ -27,7 +26,7 @@ export class SyncScheduler {
     if ([10, 30, 60, 120].includes(seconds)) this.queue(seconds * 1000);
   }
   queue(delay) {
-    if (this.paused || this.stopped) return;
+    if (this.stopped) return;
     if (this.trigger != null) this.timers.clearTimeout(this.trigger);
     this.pending = false;
     this.trigger = this.timers.setTimeout(() => {
@@ -36,7 +35,7 @@ export class SyncScheduler {
     }, delay);
   }
   async dispatch() {
-    if (this.paused || this.stopped) return;
+    if (this.stopped) return;
     if (this.running || this.busy) { this.pending = true; return; }
     this.pending = false;
     this.running = true;
@@ -55,11 +54,6 @@ export class SyncScheduler {
   setBusy(busy) {
     this.busy = busy;
     if (!busy && this.pending && !this.running) this.dispatch();
-  }
-  setPaused(paused) {
-    if (this.paused === paused) return;
-    this.paused = paused;
-    this.configure(this.settings);
   }
   clear() {
     if (this.interval != null) this.timers.clearInterval(this.interval);
