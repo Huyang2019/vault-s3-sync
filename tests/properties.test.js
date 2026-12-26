@@ -32,9 +32,19 @@ const hex64 = fc.stringMatching(/^[a-f0-9]{64}$/);
 const hex32 = fc.stringMatching(/^[a-f0-9]{32}$/);
 
 const safeSegment = fc.stringMatching(/^[A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._-]{0,12}$/)
-  .filter(part => !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(part) && !/[. ]$/.test(part));
+  .filter(part => !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(part) && !/[. ]$/.test(part));
 const safePath = fc.array(safeSegment, { minLength: 1, maxLength: 3 }).map(parts => parts.join('/'));
 const notePath = safePath.map(path => path.endsWith('.md') ? path : path + '.md');
+
+// Shared folders are fine, but each file and distinct folder needs its own folded path.
+function collisionFree(paths) {
+  const folders = new Set();
+  for (const path of paths) {
+    for (let i = path.indexOf('/'); i >= 0; i = path.indexOf('/', i + 1)) folders.add(path.slice(0, i));
+  }
+  const names = [...paths, ...folders];
+  return new Set(names.map(fold)).size === names.length;
+}
 
 function device(start = {}) {
   const content = new Map(Object.entries(start).map(([k, v]) => [k, bytes(v)]));
@@ -326,9 +336,28 @@ test(`property seed ${SEED}: destination scopes isolate buckets, prefixes, and e
   }), 10);
 });
 
+test('colliding paths are skipped without uploading either copy', async () => {
+  assert.ok(collisionFree(['Notes/a.md', 'Notes/b.md']));
+  for (const paths of [
+    ['j.md', 'J.md'], // PBT_SEED=5205
+    ['Notes/A/one.md', 'Notes/a/two.md'],
+    ['a.md', 'a.md/child.md']
+  ]) {
+    assert.equal(collisionFree(paths), false);
+    const local = device({ [paths[0]]: 'first', [paths[1]]: 'second' });
+    const cloud = service(), baseline = new Map();
+    const rows = await planSync(local, cloud, baseline);
+    assert.deepEqual(rows.map(row => row.action), ['skip', 'skip']);
+    await applyPlan(rows, local, cloud, baseline, () => {});
+    assert.equal(cloud.data.size, 0);
+    assert.equal(baseline.size, 0);
+    assert.deepEqual([...local.content.keys()], paths);
+  }
+});
+
 test(`property seed ${SEED}: two devices converge, local deletes stay deletions, and oversized absences never delete`, async () => {
   await checkAsync(fc.asyncProperty(
-    fc.uniqueArray(notePath, { minLength: 1, maxLength: 4 }),
+    fc.array(notePath, { minLength: 1, maxLength: 4 }).filter(collisionFree),
     fc.array(fc.string({ maxLength: 12 }), { minLength: 1, maxLength: 4 }),
     async (paths, bodies) => {
       const start = Object.fromEntries(paths.map((path, i) => [path, bodies[i % bodies.length]]));
