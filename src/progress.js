@@ -95,21 +95,16 @@ export class ProgressPanel {
       root.className = "yj-progress";
       Object.assign(root.style, { display: 'grid', gap: '6px', overflowWrap: 'anywhere' });
       root.onclick = event => event.stopPropagation();
-      const add = tag => root.appendChild(document.createElement(tag));
+      const add = (tag, style) => { const el = root.appendChild(document.createElement(tag)); if (style) Object.assign(el.style, style); return el; };
       this.title = add('strong');
-      this.bar = add('progress');
-      this.bar.style.width = '100%';
+      this.bar = add('progress', { width: '100%' });
       this.bar.setAttribute('aria-label', '云笺同步进度');
       this.detail = add('small');
-      this.file = add('div');
-      Object.assign(this.file.style, { maxHeight: '4.5em', overflow: 'auto' });
-      const buttons = add('div');
-      Object.assign(buttons.style, { display: 'flex', gap: '8px', flexWrap: 'wrap' });
+      this.file = add('div', { maxHeight: '4.5em', overflow: 'auto' });
+      const buttons = add('div', { display: 'flex', gap: '8px', flexWrap: 'wrap' });
       const button = (label, click) => {
         const b = buttons.appendChild(document.createElement('button'));
-        b.textContent = label;
-        b.onclick = click;
-        return b;
+        b.textContent = label; b.onclick = click; return b;
       };
       this.toggle = button('暂停', () => this.job.toggle());
       this.stop = button('结束本轮', () => this.job.cancel());

@@ -232,15 +232,11 @@ export async function planPlugins(plugin, remote, entries, ids, active, manual =
   return rows;
 }
 
-async function ensureDir(adapter, path) {
-  if (!await adapter.exists(path)) await adapter.mkdir(path);
-}
-
 async function backupDir(local, id) {
   const { adapter } = local.vault;
   const backups = local.configDir + '/yunjian-plugin-backups';
   const dir = backups + '/' + id + '-' + crypto.randomUUID();
-  await ensureDir(adapter, backups);
+  if (!await adapter.exists(backups)) await adapter.mkdir(backups);
   await adapter.mkdir(dir);
   return dir;
 }
@@ -258,7 +254,7 @@ async function writeFiles(adapter, dir, files) {
 async function install(local, id, next, previous, active) {
   const { adapter } = local.vault;
   const dir = root(local) + '/' + id;
-  await ensureDir(adapter, root(local));
+  if (!await adapter.exists(root(local))) await adapter.mkdir(root(local));
   const backup = await backupDir(local, id);
   const stage = previous ? backup + '/incoming' : backup;
   if (previous) await adapter.mkdir(stage);

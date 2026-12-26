@@ -323,59 +323,36 @@ export class S3 {
   async diagnose() {
     const results = [];
     const check = async (name, detail, run) => {
-      try {
-        const value = await run();
-        results.push({ name, status: 'ok', detail });
-        return value;
-      } catch (error) {
-        results.push({ name, status: 'failed', detail: error.message });
-      }
+      try { const value = await run(); results.push({ name, status: 'ok', detail }); return value; }
+      catch (error) { results.push({ name, status: 'failed', detail: error.message }); }
     };
     const skip = (name, detail) => results.push({ name, status: 'skipped', detail });
     const listing = await check('列出', '可以列出远端目录。', () => this.page(null, '10'));
-    const versioned = !this.oss || await check('OSS 版本控制', '已启用。', async () => {
-      await this.checkOssVersioning();
-      return true;
-    });
+    const versioned = !this.oss || await check('OSS 版本控制', '已启用。', async () => { await this.checkOssVersioning(); return true; });
     const path = PROBE_DIR + 'connection-test-' + crypto.randomUUID();
     const bytes = new ArrayBuffer(0);
     let item, version, marker;
-    if (versioned) {
-      await check('上传', this.oss ? '已验证版本化上传。' : '已验证条件创建和覆盖。', async () => {
-        if (this.oss) {
-          version = await this.putOssVersion(path, bytes);
-          item = version;
-        } else {
-          item = { etag: await this.put(path, bytes), size: bytes.byteLength };
-          await this.verifyWrites(path);
-          item.etag = await this.put(path, bytes, item);
-        }
-      });
-    } else skip('上传', '请先通过 OSS 版本控制检查。');
-
-    if (item) {
-      await check('读取', '可以下载测试对象。', () => this.get(path, item));
-    } else {
-      // HEAD can check read permission without downloading an existing attachment.
-      const sample = listing && [...listing.files.keys()].find(key =>
-        key.split('/').every(part => part && part !== '.' && part !== '..'));
-      if (sample) await check('读取', '可以读取远端对象的元数据。', async () => {
-        expected(await this.send('HEAD', sample), [200]);
-      });
+    if (versioned) await check('上传', this.oss ? '已验证版本化上传。' : '已验证条件创建和覆盖。', async () => {
+      if (this.oss) item = version = await this.putOssVersion(path, bytes);
+      else {
+        item = { etag: await this.put(path, bytes), size: bytes.byteLength };
+        await this.verifyWrites(path);
+        item.etag = await this.put(path, bytes, item);
+      }
+    });
+    else skip('上传', '请先通过 OSS 版本控制检查。');
+    if (item) await check('读取', '可以下载测试对象。', () => this.get(path, item));
+    else {
+      const sample = listing && [...listing.files.keys()].find(key => key.split('/').every(part => part && part !== '.' && part !== '..'));
+      if (sample) await check('读取', '可以读取远端对象的元数据。', async () => expected(await this.send('HEAD', sample), [200]));
       else skip('读取', '没有可用的远端样本。');
     }
-
     const deleteName = this.oss ? 'OSS 版本化删除' : '条件删除';
-    if (item) {
-      await check(deleteName, '测试对象已删除。', async () => {
-        if (this.oss) marker = await this.removeOssVersion(path, item, () => {});
-        else {
-          await this.verifyDeleteCondition(path);
-          await this.deleteMatching(path, item.etag);
-        }
-      });
-    } else skip(deleteName, versioned ? '需要先成功创建测试对象。' : '请先通过 OSS 版本控制检查。');
-
+    if (item) await check(deleteName, '测试对象已删除。', async () => {
+      if (this.oss) marker = await this.removeOssVersion(path, item, () => {});
+      else { await this.verifyDeleteCondition(path); await this.deleteMatching(path, item.etag); }
+    });
+    else skip(deleteName, versioned ? '需要先成功创建测试对象。' : '请先通过 OSS 版本控制检查。');
     if (version) await check('OSS 清理测试版本', '已验证删除指定版本的权限。', async () => {
       await this.deleteOssVersion(path, version.id);
       if (marker) await this.deleteOssVersion(path, marker.id);

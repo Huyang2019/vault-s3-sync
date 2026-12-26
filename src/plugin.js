@@ -24,7 +24,6 @@ const keys = { accessKeyId: 'access-key', secretAccessKey: 'secret-key', session
 
 export default class VaultS3Sync extends Plugin {
   async onload() {
-    // Keep the two-file distribution and remove scoped styles on hot reload.
     const style = document.head.createEl('style', { text: styles });
     this.register(() => style.remove());
     const saved = this.app.loadLocalStorage(NS + 'settings');
@@ -41,10 +40,7 @@ export default class VaultS3Sync extends Plugin {
     this.local = new LocalVault(this.app.vault);
     this.scan = new ScanSession();
     if (this.local.mobile) {
-      const open = files => {
-        this.browserPage = new CloudFilesPage(this, files);
-        this.browserPage.open();
-      };
+      const open = files => { this.browserPage = new CloudFilesPage(this, files); this.browserPage.open(); };
       this.placeholders = new CloudPlaceholders(this, open);
       this.addCommand({ id: 'cloud-only-files', name: '查看未同步的大文件', callback: () => open(this.placeholders.files) });
       this.registerEvent(this.app.workspace.on('layout-change', () => this.placeholders.schedule()));
@@ -63,9 +59,7 @@ export default class VaultS3Sync extends Plugin {
       if (included(file.path) || included(oldPath)) this.scheduler.changed();
     };
     this.excluded = compileExclusions(this.settings);
-    for (const event of ['modify', 'delete']) {
-      this.registerEvent(this.app.vault.on(event, file => changed(file)));
-    }
+    for (const event of ['modify', 'delete']) this.registerEvent(this.app.vault.on(event, file => changed(file)));
     this.registerEvent(this.app.vault.on('rename', changed));
     const foreground = () => { if (!document.hidden) this.scheduler.foreground(); };
     this.registerDomEvent(window, 'focus', foreground);
@@ -78,32 +72,27 @@ export default class VaultS3Sync extends Plugin {
       this.registerDomEvent(this.status, 'click', () => this.run(true));
     }
     this.addRibbonIcon('cloud-upload', '云笺 · 预览同步', () => this.run(true));
-    this.addCommand({ id: 'preview-sync', name: '预览并同步', callback: () => this.run(true) });
-    this.addCommand({ id: 'full-preview-sync', name: '完整检查并预览同步', callback: () => {
-      this.scan.reset();
-      return this.run(true);
-    } });
-    this.addCommand({ id: 'sync-history', name: '同步历史记录', callback: () => this.showActivity() });
-    this.addCommand({ id: 'sync-plugins', name: '选择并同步插件', callback: () => this.pickPlugins() });
-    this.addCommand({ id: 'cloud-recycle-bin', name: '云端回收站', callback: () => this.recycleBin() });
-    this.addCommand({ id: 'restore-note', name: '历史版本恢复', callback: () => this.pickHistory() });
-    this.addCommand({ id: 'note-history', name: '历史版本与合并', callback: () => this.history(this.app.workspace.getActiveFile()) });
+    for (const [id, name, callback] of [
+      ['preview-sync', '预览并同步', () => this.run(true)],
+      ['full-preview-sync', '完整检查并预览同步', () => { this.scan.reset(); return this.run(true); }],
+      ['sync-history', '同步历史记录', () => this.showActivity()],
+      ['sync-plugins', '选择并同步插件', () => this.pickPlugins()],
+      ['cloud-recycle-bin', '云端回收站', () => this.recycleBin()],
+      ['restore-note', '历史版本恢复', () => this.pickHistory()],
+      ['note-history', '历史版本与合并', () => this.history(this.app.workspace.getActiveFile())]
+    ]) this.addCommand({ id, name, callback });
     this.registerEvent(this.app.workspace.on('file-menu', (menu, file) => {
       if (file?.extension && isHistoryPath(file.path)) menu.addItem(item => item.setTitle(isCanvas(file.path) ? '云笺 · 历史版本恢复' : '云笺 · 历史版本与合并')
         .setIcon('history').onClick(() => this.history(file)));
     }));
     this.addCommand({ id: 'pause-resume-sync', name: '暂停或继续同步', checkCallback: checking => {
       if (!this.progress) return false;
-      if (!checking) {
-        this.progress.job.toggle();
-        this.progress.show();
-      }
+      if (!checking) { this.progress.job.toggle(); this.progress.show(); }
       return true;
     } });
     this.addSettingTab(new SyncSettings(this.app, this));
     this.app.workspace.onLayoutReady(() => {
       if (this.stopped) return;
-      // During vault indexing Obsidian also emits create for pre-existing files.
       this.registerEvent(this.app.vault.on('create', file => changed(file)));
       this.placeholders?.restore();
       this.scheduler.configure(this.settings);
@@ -134,10 +123,7 @@ export default class VaultS3Sync extends Plugin {
     const next = { ...this.settings, [key]: value };
     this.app.saveLocalStorage(NS + 'settings', next);
     this.settings = next;
-    if (key === 'pathStyle') {
-      this.resetSummary();
-      this.placeholders?.restore();
-    }
+    if (key === 'pathStyle') { this.resetSummary(); this.placeholders?.restore(); }
     if (['autoOpen', 'autoFocus', 'idleSeconds', 'minutes'].includes(key)) this.scheduler.configure(next);
   }
   resetSummary() {
@@ -173,9 +159,7 @@ export default class VaultS3Sync extends Plugin {
     if (!await confirmSwitch(this, plan)) throw Error('已取消切换，云端文件未改动。');
     const token = pending?.token || crypto.randomUUID();
     const journal = await openIndex(this.vaultId, 'switch:' + token);
-    const active = () => {
-      if (this.stopped || this.progress?.job.cancelled) throw new SyncCancelled();
-    };
+    const active = () => { if (this.stopped || this.progress?.job.cancelled) throw new SyncCancelled(); };
     try {
       active();
       this.progress = new ProgressPanel(Notice, this.status, true);
@@ -209,12 +193,13 @@ export default class VaultS3Sync extends Plugin {
   async withTask(task) {
     this.busy = true;
     this.scheduler.setBusy(true);
-    try {
-      return await task();
-    } finally {
-      this.busy = false;
-      this.scheduler.setBusy(false);
-    }
+    try { return await task(); }
+    finally { this.busy = false; this.scheduler.setBusy(false); }
+  }
+  blocked(message) {
+    if (this.stopped) return true;
+    if (this.pendingSwitch()) { new Notice('请先在云笺设置中继续切换加密模式。'); return true; }
+    if (this.busy) { new Notice(message); return true; }
   }
   async configure(draft, secrets, encryption) {
     if (this.busy || this.loadingPlugins) throw Error('请先完成或取消当前同步预览。');
@@ -250,7 +235,6 @@ export default class VaultS3Sync extends Plugin {
       }
       if (this.settings.excludedFolders !== draft.excludedFolders || this.settings.excludedExtensions !== draft.excludedExtensions) {
         const previous = compileExclusions(this.settings);
-        // A path that changes scope has no trustworthy basis for propagating a deletion.
         await forgetMatchingBaselines(this.vaultId, path => Boolean(previous(path)) !== Boolean(excluded(path)));
       }
       if (this.stopped) throw Error('插件已停用。');
@@ -261,21 +245,14 @@ export default class VaultS3Sync extends Plugin {
         const scope = destination(draft).scope;
         const wasReady = this.app.loadLocalStorage(NS + 'ready-' + scope);
         this.app.saveLocalStorage(NS + 'ready-' + scope, false);
-        // Cleaning up legacy plaintext leaves the active encrypted index
-        // intact. On a mode change, discard stale destination records and
-        // carry only original paths from this vault and this exact target.
         if (!sameTarget || pinned !== draft.encryptionId) {
           const next = new Map();
           const previous = sameTarget && switched.versions && await this.previousSync(this.settings);
           if (previous) carryBaselines(next, previous.baseline, switched.versions);
           const index = await openIndex(this.vaultId, scope);
-          try {
-            await index.clear();
-            if (next.size) await index.save(next);
-          } finally { index.close(); }
+          try { await index.clear(); if (next.size) await index.save(next); }
+          finally { index.close(); }
         }
-        // Even an empty initialized index is authoritative. In particular,
-        // cleaning up a vault with no synced files must not revive old paths.
         if (draft.encryptionId && (wasReady || !sameTarget || !pinned)) {
           this.app.saveLocalStorage(NS + 'initialized-' + scope, true);
         }
@@ -296,8 +273,6 @@ export default class VaultS3Sync extends Plugin {
         if (switched.warning) new Notice(switched.warning, 10000);
       }
       if ((!pinned && draft.encryptionId) || (pinned && !draft.encryptionId && sameTarget)) {
-        // Carry over explicit choices only. Package baselines and ready flags
-        // must be rebuilt independently for the encrypted target.
         const old = readSelection(this.app, destination({ ...draft, encryptionId: pinned }).scope);
         const scope = destination(draft).scope;
         if (old.ids.length && !readSelection(this.app, scope).ids.length) {
@@ -313,7 +288,7 @@ export default class VaultS3Sync extends Plugin {
   pluginSelection() {
     if (!this.settings.bucket) return;
     try { return readSelection(this.app, destination(this.settings).scope); }
-    catch { return; } // Keep connection settings editable even if the saved target is invalid.
+    catch { return; }
   }
   async pickPlugins(refresh) {
     if (this.pendingSwitch()) return new Notice('请先在云笺设置中继续切换加密模式。');
@@ -341,26 +316,27 @@ export default class VaultS3Sync extends Plugin {
     this.browserPage = new ActivityPage(this, runs);
     this.browserPage.open();
   }
-  pickHistory() {
-    this.browserPage = new NotePicker(this);
-    this.browserPage.open();
-  }
+  pickHistory() { this.browserPage = new NotePicker(this); this.browserPage.open(); }
   logActivity(activity, status, reason) {
     try { saveActivity(this.app, activity, status, reason); }
     catch { if (!this.stopped) new Notice('云笺 · 本机无法保存同步历史，请检查可用空间。'); }
   }
-  async recycleBin() {
-    if (this.stopped) return;
-    if (this.pendingSwitch()) return new Notice('请先在云笺设置中继续切换加密模式。');
-    if (this.busy) return new Notice('请先完成当前同步。');
-    return this.withTask(() => this.restoreFromBin());
-  }
-  async restoreFromBin() {
+  async withRemote(kind, work) {
     let index, activity, path;
     const active = () => { if (this.stopped) throw Error('插件已停用。'); };
     try {
       const remote = await openRemote(this.client(), this.app.secretStorage, this.settings.encryptionId);
-      if (!remote.oss) throw Error('云端回收站需要使用阿里云 OSS。');
+      if (!remote.oss) throw Error(kind === 'restore-bin' ? '云端回收站需要使用阿里云 OSS。' : '历史版本需要阿里云 OSS 版本控制。');
+      const result = await work(remote, active, value => { path = value; }, value => { activity = value; }, value => { index = value; });
+      return result;
+    } catch (error) {
+      if (activity) this.logActivity(activity, 'failed', path + ' — ' + error.message);
+      if (!this.stopped) new Notice((kind === 'restore-bin' ? '云端回收站 · ' : '云笺历史 · ') + error.message, 10000);
+    } finally { index?.close(); }
+  }
+  async recycleBin() {
+    if (this.blocked('请先完成当前同步。')) return;
+    return this.withTask(() => this.withRemote('restore-bin', async (remote, active, setPath, setActivity, setIndex) => {
       const selection = await recyclePage(this, {
         list: async progress => (await remote.deletedNotes(progress))
           .filter(note => eligibleNote(note.path, this.local, this.excluded)),
@@ -371,48 +347,39 @@ export default class VaultS3Sync extends Plugin {
         }
       });
       if (!selection) return;
-      path = selection.note.path;
+      setPath(selection.note.path);
       active();
-      activity = startActivity('restore');
-      index = await openIndex(this.vaultId, remote.scope);
+      const activity = startActivity('restore');
+      setActivity(activity);
+      const index = await openIndex(this.vaultId, remote.scope);
+      setIndex(index);
       if (remote.encrypted) await remote.assertMode();
       else await remote.assertPlain();
       await restoreDeletedNote(selection, this.local, remote, index, this.settings, this.excluded, active);
       if (remote.digestWarning) new Notice(remote.digestWarning);
-      activity.record('restore', { path });
+      activity.record('restore', { path: selection.note.path });
       this.logActivity(activity, 'ok');
-      new Notice('已恢复到本地和 OSS · ' + path);
-    } catch (error) {
-      if (activity) this.logActivity(activity, 'failed', path + ' — ' + error.message);
-      if (!this.stopped) new Notice('云端回收站 · ' + error.message, 10000);
-    } finally {
-      index?.close();
-    }
+      new Notice('已恢复到本地和 OSS · ' + selection.note.path);
+    }));
   }
   async history(file) {
     if (this.stopped) return;
     if (this.pendingSwitch()) return new Notice('请先在云笺设置中继续切换加密模式。');
     if (this.busy) return new Notice('请先完成当前同步。');
     if (!file?.extension || !isHistoryPath(file.path)) return new Notice('请先打开 Markdown 笔记或 Canvas 白板。');
-    if (!eligibleNote(file.path, this.local, this.excluded)) {
-      return new Notice('这篇笔记不在同步范围内。');
-    }
-    return this.withTask(() => this.restoreFromHistory(file));
-  }
-  async restoreFromHistory(file) {
-    const path = file.path;
-    let index, restore;
-    const active = () => {
-      if (this.stopped || file.path !== path || this.app.vault.getAbstractFileByPath(path) !== file) throw Error('笔记路径或插件状态已变化。');
-    };
-    try {
-      const remote = await openRemote(this.client(), this.app.secretStorage, this.settings.encryptionId);
-      if (!remote.oss) throw Error('历史版本需要阿里云 OSS 版本控制。');
+    if (!eligibleNote(file.path, this.local, this.excluded)) return new Notice('这篇笔记不在同步范围内。');
+    return this.withTask(() => this.withRemote('restore', async (remote, _active, setPath, setActivity, setIndex) => {
+      const path = file.path;
+      setPath(path);
+      const active = () => {
+        if (this.stopped || file.path !== path || this.app.vault.getAbstractFileByPath(path) !== file) throw Error('笔记路径或插件状态已变化。');
+      };
       const size = file.stat.size, limit = this.settings.uploadLimitMiB * MIB;
       const readLimit = this.settings.downloadLimitMiB * MIB;
       if (size > limit) throw Error('当前笔记超过上传上限。');
       const hash = await sha256(await this.local.read(path, size));
-      index = await openIndex(this.vaultId, remote.scope);
+      const index = await openIndex(this.vaultId, remote.scope);
+      setIndex(index);
       const snapshots = [...(await index.history(path)).values()].sort((a, b) => b.time - a.time);
       const ctx = { path, hash, snapshots, versions: [],
         more: async () => {
@@ -433,7 +400,8 @@ export default class VaultS3Sync extends Plugin {
       const text = await historyPage(this, ctx);
       if (text === null) return;
       active();
-      restore = startActivity('restore');
+      const restore = startActivity('restore');
+      setActivity(restore);
       if (remote.encrypted) await remote.assertMode();
       else await remote.assertPlain();
       const value = await commitNote({ path, text, hash, size, entry }, this.local, remote, index.archive, active, limit);
@@ -444,12 +412,7 @@ export default class VaultS3Sync extends Plugin {
       if (remote.digestWarning) new Notice(remote.digestWarning);
       this.logActivity(restore, 'ok');
       new Notice('已更新本地和 OSS，原稿可在历史中查看。');
-    } catch (error) {
-      if (restore) this.logActivity(restore, 'failed', path + ' — ' + error.message);
-      if (!this.stopped) new Notice('云笺历史 · ' + error.message, 10000);
-    } finally {
-      index?.close();
-    }
+    }));
   }
   async run(manual, pluginsOnly = false, beforePreview) {
     if (this.stopped) return;
@@ -475,7 +438,6 @@ export default class VaultS3Sync extends Plugin {
       if (!manual && !lastSync) return;
       const startedAt = activity.run.start;
       this.progress = new ProgressPanel(Notice, this.status, manual);
-      // The settings button shows progress during this check instead of a second notice.
       if (beforePreview) this.progress.hide();
       this.status?.setText('云笺 · 正在比较');
       const remote = await openRemote(raw, this.app.secretStorage, this.settings.encryptionId, !pluginsOnly);
@@ -492,9 +454,6 @@ export default class VaultS3Sync extends Plugin {
       } else {
         index = await openIndex(this.vaultId, remote.scope);
         baseline = await index.load();
-        // Another device (or an older build) may have done the conversion.
-        // Reconstruct the first preview in memory, never from the digest
-        // cache alone. A cancelled preview must not enable automatic sync.
         if (manual && remote.encrypted && !lastSync && !baseline.size &&
             !this.app.loadLocalStorage(NS + 'initialized-' + remote.scope)) {
           previous = await this.previousSync({ ...this.settings, encryptionId: undefined });
@@ -515,12 +474,7 @@ export default class VaultS3Sync extends Plugin {
       if (verified.length) await applyPlan(verified, local, remote, baseline, checkpoint, active);
       await progress.wait();
       active();
-      if (pluginsOnly && !plugins.length) {
-        new Notice('所选插件已一致。');
-        return;
-      }
-      // A settings check is not a confirmed first sync. 'forget' only refers
-      // to an old index entry whose file is absent on both sides.
+      if (pluginsOnly && !plugins.length) { new Notice('所选插件已一致。'); return; }
       if (beforePreview && !plugins.length && rows.every(row => row.action === 'same' || row.action === 'forget')) {
         new Notice('两端文件内容一致。' + (remote.digestWarning || ''));
         return;
@@ -534,10 +488,7 @@ export default class VaultS3Sync extends Plugin {
         approval = await preview(this.app, rows, (remote.encrypted ? '🔒 端到端加密 · ' : '') + remote.root + '/' + remote.prefix, this,
           { plugins, pluginsOnly, hits: cache.hits, reads: cache.reads, unchanged: cache.unchanged, verifiedByOssCrc64: verified.length,
             digestMatches: cache.digestMatches, digestWarning: remote.digestWarning });
-        if (!approval) {
-          this.scheduler.configure(this.settings);
-          return;
-        }
+        if (!approval) { this.scheduler.configure(this.settings); return; }
         active();
         if (remote.encrypted) await remote.assertMode();
         else await remote.assertPlain?.();
@@ -547,7 +498,6 @@ export default class VaultS3Sync extends Plugin {
       active();
       this.status?.setText('云笺 · 正在同步');
       if (previous && baseline.size) await index.save(baseline);
-      // A failed background plugin update must not prevent syncing notes.
       const syncNotes = () => applyPlan(rows, local, remote, baseline, checkpoint, active,
         { ...this.settings, manual, onFile: activity.record, archive: index.archive, batchApproved: approval?.batchApproved, progress: this.progress.job });
       let n;
@@ -560,11 +510,7 @@ export default class VaultS3Sync extends Plugin {
         packageSummary = '插件 ↑' + up + ' ↓' + down + ' · 跳过 ' + activity.run.skipped;
         if (down) new Notice('插件已下载。请重启 Obsidian，新插件需手动启用。', 9000);
       }
-      if (pluginsOnly) {
-        this.logActivity(activity, 'ok');
-        new Notice(packageSummary);
-        return;
-      }
+      if (pluginsOnly) { this.logActivity(activity, 'ok'); new Notice(packageSummary); return; }
       active();
       n ??= await syncNotes();
       for (const path of local.renames.keys()) {
@@ -575,15 +521,13 @@ export default class VaultS3Sync extends Plugin {
       const pending = (n.pendingTrash ? ' · 待确认移入废纸篓 ' + n.pendingTrash : '') +
         (n.pendingDelete ? ' · 待确认删除 ' + n.pendingDelete : '') +
         (n.pendingMove ? ' · 待确认云端移动 ' + n.pendingMove : '');
-      if (!manual && pending && !this.summary.endsWith(pending)) {
-        new Notice('云笺' + pending + '。请打开同步预览。');
-      }
+      if (!manual && pending && !this.summary.endsWith(pending)) new Notice('云笺' + pending + '。请打开同步预览。');
+      const extra = [
+        n.verify && '已核对 ' + n.verify, n.folders && '清理空目录 ' + n.folders, n.trashLocal && '移入废纸篓 ' + n.trashLocal,
+        n.merge && '合并 ' + n.merge, n.moveLocal && '本地移动 ' + n.moveLocal
+      ].filter(Boolean);
       this.summary = '云笺 · ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) +
-        (n.verify ? ' · 已核对 ' + n.verify : '') +
-        (n.folders ? ' · 清理空目录 ' + n.folders : '') +
-        (n.trashLocal ? ' · 移入废纸篓 ' + n.trashLocal : '') +
-        (n.merge ? ' · 合并 ' + n.merge : '') +
-        (n.moveLocal ? ' · 本地移动 ' + n.moveLocal : '') +
+        extra.map(part => ' · ' + part).join('') +
         ' ↑' + n.up + ' ↓' + n.down + (n.move ? ' · 云端移动 ' + n.move : '') + (n.deleteRemote ? ' · 删除云端 ' + n.deleteRemote : '') + (n.conflict ? ' · 冲突 ' + n.conflict : '') +
         (n.review ? ' · 待核对 ' + n.review : '') + (n.missing ? ' · 单侧移除 ' + n.missing : '') +
         (n.skip ? ' · 跳过 ' + n.skip : '') + (n.excluded ? ' · 按规则排除 ' + n.excluded : '') +
@@ -614,5 +558,4 @@ export default class VaultS3Sync extends Plugin {
       if (!this.stopped) this.status?.setText(this.summary || '云笺 · 待同步');
     }
   }
-};
-
+}
