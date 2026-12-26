@@ -1,0 +1,429 @@
+{
+  "label": "baseline",
+  "generatedAt": "2026-12-26T03:25:47.628Z",
+  "node": "v22.24.0",
+  "reps": 5,
+  "warmup": 1,
+  "results": [
+    {
+      "name": "sha256 3000 x 256B sequential",
+      "units": "ms",
+      "median": 319.376,
+      "min": 308.052,
+      "max": 439.152,
+      "samples": [
+        308.052,
+        399.701,
+        439.152,
+        312.938,
+        319.376
+      ]
+    },
+    {
+      "name": "sha256 64 x 4KiB",
+      "units": "ms",
+      "median": 4.169,
+      "min": 3.002,
+      "max": 7.087,
+      "samples": [
+        4.272,
+        4.169,
+        7.087,
+        3.034,
+        3.002
+      ]
+    },
+    {
+      "name": "sha256 8 x 256KiB",
+      "units": "ms",
+      "median": 3.593,
+      "min": 3.182,
+      "max": 7.966,
+      "samples": [
+        3.593,
+        4.885,
+        3.371,
+        7.966,
+        3.182
+      ]
+    },
+    {
+      "name": "sha256 4 x 8MiB",
+      "units": "ms",
+      "median": 75.703,
+      "min": 57.927,
+      "max": 81.88,
+      "samples": [
+        78.707,
+        66.451,
+        75.703,
+        81.88,
+        57.927
+      ]
+    },
+    {
+      "name": "md5/spark 3000 x 256B",
+      "units": "ms",
+      "median": 13.912,
+      "min": 10.514,
+      "max": 26.193,
+      "samples": [
+        18.326,
+        26.193,
+        13.912,
+        10.763,
+        10.514
+      ]
+    },
+    {
+      "name": "md5/spark 4 x 8MiB",
+      "units": "ms",
+      "median": 197.943,
+      "min": 181.869,
+      "max": 228.073,
+      "samples": [
+        228.073,
+        181.869,
+        188.294,
+        197.943,
+        224.606
+      ]
+    },
+    {
+      "name": "crc64 4 x 8MiB",
+      "units": "ms",
+      "median": 160.697,
+      "min": 140.942,
+      "max": 282.36,
+      "samples": [
+        282.36,
+        164.336,
+        140.942,
+        152.523,
+        160.697
+      ]
+    },
+    {
+      "name": "digestBytes sha256+md5 3000 x 256B",
+      "units": "ms",
+      "median": 351.64,
+      "min": 248.849,
+      "max": 449.989,
+      "samples": [
+        313.276,
+        248.849,
+        449.989,
+        394.53,
+        351.64
+      ]
+    },
+    {
+      "name": "digestBytes sha256+md5+crc64 4 x 8MiB",
+      "units": "ms",
+      "median": 530.565,
+      "min": 444.912,
+      "max": 581.496,
+      "samples": [
+        530.565,
+        444.912,
+        539.896,
+        581.496,
+        512.19
+      ]
+    },
+    {
+      "name": "s3 xml parse ListBucket 5000 objects",
+      "units": "ms",
+      "median": 933.573,
+      "min": 787.152,
+      "max": 1164.563,
+      "samples": [
+        1045.392,
+        787.152,
+        863.826,
+        933.573,
+        1164.563
+      ]
+    },
+    {
+      "name": "s3 xml parse ListBucket 5000 x3 pages",
+      "units": "ms",
+      "median": 2358.398,
+      "min": 1982.472,
+      "max": 2570.873,
+      "samples": [
+        1982.472,
+        2570.873,
+        1990.495,
+        2358.398,
+        2391.507
+      ]
+    },
+    {
+      "name": "s3 xml parse ListVersions 50 entries x200",
+      "units": "ms",
+      "median": 1092.458,
+      "min": 911.052,
+      "max": 1148.077,
+      "samples": [
+        990.29,
+        1092.458,
+        1148.077,
+        1117.801,
+        911.052
+      ]
+    },
+    {
+      "name": "aes-siv path encrypt 5000",
+      "units": "ms",
+      "median": 163.575,
+      "min": 127.265,
+      "max": 269.187,
+      "samples": [
+        163.575,
+        269.187,
+        151.843,
+        176.735,
+        127.265
+      ]
+    },
+    {
+      "name": "aes-siv path decrypt 5000",
+      "units": "ms",
+      "median": 263.107,
+      "min": 236.537,
+      "max": 297.172,
+      "samples": [
+        297.172,
+        236.537,
+        263.107,
+        243.375,
+        273.321
+      ]
+    },
+    {
+      "name": "mergeNotes 2000 lines independent edits x50",
+      "units": "ms",
+      "median": 57.923,
+      "min": 46.391,
+      "max": 74.404,
+      "samples": [
+        74.404,
+        52.146,
+        46.391,
+        62.694,
+        57.923
+      ]
+    },
+    {
+      "name": "mergeNotes 8000 lines independent edits x10",
+      "units": "ms",
+      "median": 54.835,
+      "min": 54.542,
+      "max": 64.392,
+      "samples": [
+        64.392,
+        54.542,
+        54.835,
+        54.744,
+        60.692
+      ]
+    },
+    {
+      "name": "mergeNotes 2000 lines overlapping conflict x50",
+      "units": "ms",
+      "median": 45.849,
+      "min": 42.408,
+      "max": 56.836,
+      "samples": [
+        42.684,
+        48.459,
+        42.408,
+        56.836,
+        45.849
+      ]
+    },
+    {
+      "name": "planSync cold hash 3000 notes",
+      "units": "ms",
+      "median": 783.601,
+      "min": 647.826,
+      "max": 828.794,
+      "samples": [
+        783.601,
+        828.794,
+        647.826
+      ]
+    },
+    {
+      "name": "planSync warm cache 3000 notes",
+      "units": "ms",
+      "median": 40.014,
+      "min": 26.223,
+      "max": 59.389,
+      "samples": [
+        59.389,
+        40.014,
+        48.453,
+        38.156,
+        26.223
+      ]
+    },
+    {
+      "name": "planSync incremental unchanged 3000 notes",
+      "units": "ms",
+      "median": 2.898,
+      "min": 1.587,
+      "max": 5.136,
+      "samples": [
+        4.82,
+        5.136,
+        2.568,
+        2.898,
+        1.587
+      ]
+    },
+    {
+      "name": "planSync warm cache 10000 notes",
+      "units": "ms",
+      "median": 133.255,
+      "min": 103.411,
+      "max": 218.726,
+      "samples": [
+        218.726,
+        103.411,
+        133.255
+      ]
+    },
+    {
+      "name": "planSync incremental unchanged 10000 notes",
+      "units": "ms",
+      "median": 4.469,
+      "min": 4.003,
+      "max": 4.735,
+      "samples": [
+        4.003,
+        4.469,
+        4.735
+      ]
+    },
+    {
+      "name": "planSync cold hash 10000 notes",
+      "units": "ms",
+      "median": 1361.85,
+      "min": 1169.276,
+      "max": 1361.904,
+      "samples": [
+        1169.276,
+        1361.904,
+        1361.85
+      ]
+    },
+    {
+      "name": "large-vault sync simulation 3000 first sync",
+      "units": "ms",
+      "median": 665.188,
+      "min": 640.052,
+      "max": 783.212,
+      "samples": [
+        783.212,
+        640.052,
+        665.188
+      ]
+    },
+    {
+      "name": "large-vault sync simulation 3000 no-op rescan",
+      "units": "ms",
+      "median": 1.048,
+      "min": 0.935,
+      "max": 1.346,
+      "samples": [
+        1.346,
+        1.048,
+        1.026,
+        1.2,
+        0.935
+      ]
+    },
+    {
+      "name": "e2ee put 400 notes",
+      "units": "ms",
+      "median": 95.037,
+      "min": 75.538,
+      "max": 134.95,
+      "samples": [
+        134.95,
+        75.538,
+        95.037
+      ]
+    },
+    {
+      "name": "e2ee list+decode 400 notes",
+      "units": "ms",
+      "median": 55.196,
+      "min": 43.613,
+      "max": 67.005,
+      "samples": [
+        57.511,
+        43.613,
+        55.196,
+        67.005,
+        49.405
+      ]
+    },
+    {
+      "name": "e2ee get+decrypt 400 notes",
+      "units": "ms",
+      "median": 265.647,
+      "min": 240.303,
+      "max": 300.521,
+      "samples": [
+        300.521,
+        240.303,
+        265.647
+      ]
+    },
+    {
+      "name": "e2ee path key() 4000",
+      "units": "ms",
+      "median": 303.548,
+      "min": 228.383,
+      "max": 330.95,
+      "samples": [
+        303.548,
+        304.965,
+        228.383,
+        303.513,
+        330.95
+      ]
+    },
+    {
+      "name": "aes-gcm encrypt 3000 x 256B",
+      "units": "ms",
+      "median": 313.431,
+      "min": 284.858,
+      "max": 336.57,
+      "samples": [
+        284.858,
+        313.431,
+        314.057,
+        297.863,
+        336.57
+      ]
+    },
+    {
+      "name": "aes-gcm encrypt 4 x 1MiB",
+      "units": "ms",
+      "median": 15.092,
+      "min": 11.446,
+      "max": 17.436,
+      "samples": [
+        11.607,
+        11.446,
+        15.092,
+        17.425,
+        17.436
+      ]
+    }
+  ]
+}

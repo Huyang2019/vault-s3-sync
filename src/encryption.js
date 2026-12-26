@@ -1,5 +1,5 @@
-import { aessiv } from '@noble/ciphers/aes.js';
 import { ENCRYPTED_PREFIX, PLUGIN_PREFIX, SWITCH_KEY, PLAIN_KEY, headerKey, headerSize, sha256 } from './s3.js';
+import { pathCipher } from './siv.js';
 
 const manifestKey = ENCRYPTED_PREFIX + 'digests-v1';
 const manifestLimit = 16 * 1024 * 1024;
@@ -10,8 +10,19 @@ const notes = objects + 'n/';
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const random = n => crypto.getRandomValues(new Uint8Array(n));
-const encode = bytes => btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
-const decode = text => Uint8Array.from(atob(text.replaceAll('-', '+').replaceAll('_', '/')), c => c.charCodeAt(0));
+const encode = bytes => {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+};
+const decode = text => {
+  const binary = atob(text.replaceAll('-', '+').replaceAll('_', '/'));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+};
 const aes = bytes => crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, ['encrypt', 'decrypt']);
 const params = (iv, name) => ({ name: 'AES-GCM', iv, additionalData: encoder.encode('yunjian-v1/' + name) });
 const overhead = 12 + 8 + 16; // IV, encrypted modification time, tag
@@ -169,21 +180,31 @@ class EncryptedRemote {
     this.prefix = raw.prefix;
     this.scope = raw.scope;
     this.files = new Map();
+    this.keyCache = new Map();
+    this.pathCache = new Map();
   }
   key(path) {
+    const cached = this.keyCache.get(path);
+    if (cached) return cached;
     const { dir, bytes } = encryptedPath(this.prefix, path);
-    const cipher = aessiv(this.keys.names, encoder.encode(dir));
-    return dir + encode(cipher.encrypt(bytes));
+    const key = dir + encode(pathCipher(this.keys.names, dir).encrypt(bytes));
+    this.keyCache.set(path, key);
+    this.pathCache.set(key, path);
+    return key;
   }
   path(key) {
+    const cached = this.pathCache.get(key);
+    if (cached) return cached;
     const dir = key.startsWith(packages) ? packages : notes;
     try {
       const text = key.slice(dir.length);
       if (!key.startsWith(dir) || !/^[\w-]{1,1024}$/.test(text)) throw Error();
       const bytes = decode(text);
       if (encode(bytes) !== text) throw Error();
-      const path = decoder.decode(aessiv(this.keys.names, encoder.encode(dir)).decrypt(bytes));
+      const path = decoder.decode(pathCipher(this.keys.names, dir).decrypt(bytes));
       if (!path || path.startsWith(PLUGIN_PREFIX) !== (dir === packages)) throw Error();
+      this.keyCache.set(path, key);
+      this.pathCache.set(key, path);
       return path;
     } catch { throw Error('云端文件名认证失败，已暂停同步。'); }
   }

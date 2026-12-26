@@ -1,7 +1,9 @@
 import { isHistoryPath } from './history.js';
-import { AwsV4Signer } from 'aws4fetch';
 import SparkMD5 from 'spark-md5';
+import { signS3 } from './sign.js';
 import { parseCrc64 } from './crc64.js';
+import { parseXml, scanListBucket, scanListVersions } from './xml.js';
+import { asBytes, hex, nativeHash } from './native.js';
 
 const PROBE_DIR = '.vault-s3-sync/';
 export const ENCRYPTED_PREFIX = PROBE_DIR + 'e2ee-v1/';
@@ -16,8 +18,18 @@ const WRITE_PROBE = PROBE_DIR + 'probe-v1';
 const PROBE_MISMATCH = '"vault-s3-sync-invalid-etag"';
 
 export async function sha256(bytes) {
+  const hashed = nativeHash('sha256', bytes);
+  if (hashed) return hashed;
   const digest = await crypto.subtle.digest('SHA-256', bytes);
-  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+  return hex(digest);
+}
+
+export function md5Base64(bytes) {
+  const raw = nativeHash('md5', bytes, 'base64');
+  if (raw) return raw;
+  const view = asBytes(bytes);
+  const buffer = view.byteOffset === 0 && view.byteLength === view.buffer.byteLength ? view.buffer : view.slice().buffer;
+  return btoa(SparkMD5.ArrayBuffer.hash(buffer, true));
 }
 
 function component(value) {
@@ -46,9 +58,11 @@ export function destination(settings) {
 }
 
 function xml(text) {
-  const doc = new DOMParser().parseFromString(text, 'application/xml');
-  if (!doc.documentElement || doc.getElementsByTagName('parsererror').length) throw Error('服务返回的 XML 无效，请核对 Endpoint。');
-  return doc.documentElement;
+  try {
+    return parseXml(text);
+  } catch {
+    throw Error('服务返回的 XML 无效，请核对 Endpoint。');
+  }
 }
 
 function field(node, key) {
@@ -91,9 +105,11 @@ export class S3 {
   async send(method, key, { query, headers = {}, body } = {}) {
     const url = new URL(this.root + (key === null ? '/' : '/' + (this.prefix + key).split('/').map(component).join('/')));
     for (const [name, value] of Object.entries(query || {})) url.searchParams.set(name, value);
-    const signed = await new AwsV4Signer({ ...this.signing, method, url: url.href,
-      headers: { ...headers, 'x-amz-content-sha256': body ? await sha256(body) : 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' }, body }).sign();
-    return this.request({ method, url: signed.url.href, headers: Object.fromEntries(signed.headers), body, throw: false });
+    const signed = await signS3({
+      ...this.signing, method, url: url.href, body,
+      headers: { ...headers, 'x-amz-content-sha256': body ? await sha256(body) : 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' }
+    });
+    return this.request({ method, url: signed.url, headers: signed.headers, body, throw: false });
   }
 
   async page(token, max = '1000', subdir = '') {
@@ -106,29 +122,28 @@ export class S3 {
       return response.text;
     };
     const rawListing = await read(query);
-    let root;
+    let listing;
     try {
-      root = xml(rawListing);
+      listing = scanListBucket(rawListing);
     } catch {
       // Some S3 keys contain characters that cannot appear in XML 1.0.
-      root = xml(await read({ ...query, 'encoding-type': 'url' }));
+      listing = scanListBucket(await read({ ...query, 'encoding-type': 'url' }));
     }
-    if (root.localName !== 'ListBucketResult') throw Error('Endpoint 未返回 S3 对象列表。');
-    const encoded = field(root, 'EncodingType') === 'url';
+    if (listing.root !== 'ListBucketResult') throw Error('Endpoint 未返回 S3 对象列表。');
     const files = new Map();
-    for (const entry of root.getElementsByTagName('Contents')) {
-      const raw = field(entry, 'Key');
+    for (const entry of listing.files) {
+      const raw = entry.key;
       // Form-encoded listings use "+" for space and "%2B" for a literal plus.
-      const key = encoded ? decodeURIComponent(raw.replace(/\+/g, ' ')) : raw;
+      const key = listing.encoded ? decodeURIComponent(raw.replace(/\+/g, ' ')) : raw;
       if (!key.startsWith(this.prefix + subdir)) throw Error('服务返回了远端目录以外的对象。');
       if (key.endsWith('/')) continue;
-      const etag = field(entry, 'ETag');
-      const sizeText = field(entry, 'Size');
+      const etag = entry.etag;
+      const sizeText = entry.sizeText;
       const size = Number(sizeText);
       if (!etag || !sizeText || !Number.isSafeInteger(size) || size < 0) throw Error('S3 对象信息不完整。');
       files.set(key.slice(this.prefix.length), { etag, size });
     }
-    const next = field(root, 'IsTruncated') === 'true' ? field(root, 'NextContinuationToken') : null;
+    const next = listing.truncated === 'true' ? listing.nextToken : null;
     if (next === '') throw Error('S3 分页信息不完整。');
     return { files, next };
   }
@@ -404,31 +419,32 @@ export class S3 {
       const res = await this.send('GET', null, { query });
       if (res.status === 403) throw Error('查看回收站需要 OSS 权限 oss:ListObjectVersions。');
       expected(res, [200]);
-      const root = xml(res.text);
-      const truncated = field(root, 'IsTruncated');
-      if (root.localName !== 'ListVersionsResult' || field(root, 'Prefix') !== prefix ||
+      const listing = scanListVersions(res.text);
+      const truncated = listing.truncated;
+      if (listing.root !== 'ListVersionsResult' || listing.prefix !== prefix ||
           !['true', 'false'].includes(truncated)) throw Error('OSS 返回的版本列表与当前同步目录不符。');
       // A key can span pages. Only its current delete marker puts it in the bin.
-      for (const node of root.getElementsByTagName('DeleteMarker')) {
-        if (field(node, 'IsLatest') !== 'true') continue;
-        const key = field(node, 'Key'), id = field(node, 'VersionId');
+      for (const node of listing.entries) {
+        if (!node.deleted || node.latest !== 'true') continue;
+        const key = node.key, id = node.id;
         if (!key.startsWith(prefix) || !id) throw Error('OSS 删除标记不完整或超出同步目录。');
         const path = decode(key.slice(this.prefix.length));
         if (!isHistoryPath(path)) continue;
         notes.set(key, { path, marker: { id, deleted: true },
-          deletedAt: Date.parse(field(node, 'LastModified')), versions: [] });
+          deletedAt: Date.parse(node.modified), versions: [] });
       }
-      for (const node of root.getElementsByTagName('Version')) {
-        const key = field(node, 'Key'), note = notes.get(key);
+      for (const node of listing.entries) {
+        if (node.deleted) continue;
+        const key = node.key, note = notes.get(key);
         if (!note) continue;
-        if (field(node, 'IsLatest') === 'true') { notes.delete(key); continue; }
-        const id = field(node, 'VersionId'), etag = field(node, 'ETag'), raw = field(node, 'Size');
+        if (node.latest === 'true') { notes.delete(key); continue; }
+        const id = node.id, etag = node.etag, raw = node.sizeText;
         const size = Number(raw);
         if (!id || !etag || !raw || !Number.isSafeInteger(size) || size < 0) throw Error('OSS 历史版本信息不完整。');
-        note.versions.push({ id, etag, size, modified: Date.parse(field(node, 'LastModified')) });
+        note.versions.push({ id, etag, size, modified: Date.parse(node.modified) });
       }
       if (truncated === 'false') break;
-      const key = field(root, 'NextKeyMarker'), version = field(root, 'NextVersionIdMarker');
+      const key = listing.nextKey, version = listing.nextVersion;
       const token = JSON.stringify([key, version]);
       if (!key || !key.startsWith(prefix) || seen.has(token)) throw Error('OSS 回收站分页标记异常。');
       seen.add(token);
@@ -451,36 +467,35 @@ export class S3 {
     const res = await this.send('GET', null, { query });
     if (res.status === 403) throw Error('需要 OSS 权限 oss:ListObjectVersions 才能核对远端版本。');
     expected(res, [200]);
-    const root = xml(res.text);
-    const truncated = field(root, 'IsTruncated');
-    if (root.localName !== 'ListVersionsResult' || field(root, 'Prefix') !== key || !['true', 'false'].includes(truncated)) {
+    const listing = scanListVersions(res.text);
+    const truncated = listing.truncated;
+    if (listing.root !== 'ListVersionsResult' || listing.prefix !== key || !['true', 'false'].includes(truncated)) {
       throw Error('OSS 返回的版本列表与目标路径不符。');
     }
     const versions = [];
     let listed = 0;
-    for (const node of root.childNodes) {
-      if (node.localName !== 'Version' && node.localName !== 'DeleteMarker') continue;
-      const name = field(node, 'Key');
+    for (const node of listing.entries) {
+      const name = node.key;
       if (!name.startsWith(key)) throw Error('OSS 返回了目标前缀以外的版本。');
       listed++;
       if (name !== key) continue;
-      const id = field(node, 'VersionId');
-      const deleted = node.localName === 'DeleteMarker';
-      const etag = field(node, 'ETag');
-      const rawSize = field(node, 'Size');
+      const id = node.id;
+      const deleted = node.deleted;
+      const etag = node.etag;
+      const rawSize = node.sizeText;
       const size = Number(rawSize);
-      if (!id || field(node, 'IsLatest') !== String(!cursor && versions.length === 0) ||
+      if (!id || node.latest !== String(!cursor && versions.length === 0) ||
           (!deleted && (!etag || !rawSize || !Number.isSafeInteger(size) || size < 0))) {
         throw Error('OSS 返回的版本信息不完整，请重新预览。');
       }
-      const modified = Date.parse(field(node, 'LastModified'));
+      const modified = Date.parse(node.modified);
       versions.push({ id, deleted, etag, size, modified });
     }
     if (truncated === 'true' && listed < 2 && limit === 2) throw Error('OSS 版本页不完整，请重新预览。');
     let next = null;
     if (limit !== 2 && truncated === 'true' && listed === versions.length) {
-      next = field(root, 'NextVersionIdMarker');
-      if (!next || next === cursor || field(root, 'NextKeyMarker') !== key) throw Error('OSS 历史分页信息不完整。');
+      next = listing.nextVersion;
+      if (!next || next === cursor || listing.nextKey !== key) throw Error('OSS 历史分页信息不完整。');
     }
     return { versions, next };
   }
@@ -500,7 +515,7 @@ export class S3 {
   }
 
   async putOssVersion(path, bytes, previous, mtime) {
-    const md5 = btoa(SparkMD5.ArrayBuffer.hash(bytes, true));
+    const md5 = md5Base64(bytes);
     await this.checkOssVersioning();
     const [before] = await this.ossVersions(path);
     const existed = !!before && !before.deleted;
