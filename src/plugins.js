@@ -3,6 +3,8 @@ import { MIB, pathIssue } from './sync.js';
 
 const names = ['main.js', 'styles.css', 'manifest.json'];
 const root = local => local.configDir + '/plugins';
+const backupRoot = local => local.configDir + '/yunjian-plugin-backups';
+const installKey = 'vault-s3-sync-install-v1';
 const objectKey = id => PLUGIN_PREFIX + id + '.json';
 const preferenceKey = scope => 'vault-s3-sync-plugins-v1-' + scope;
 const recordKey = (scope, id) => 'vault-s3-sync-package-v1-' + JSON.stringify([scope, id]);
@@ -10,7 +12,7 @@ const infoKey = (scope, id) => 'vault-s3-sync-manifest-v1-' + JSON.stringify([sc
 const previews = new WeakMap();
 const limit = (settings, direction) => settings[direction + 'LimitMiB'] * MIB;
 
-function validId(id) {
+export function validId(id) {
   return typeof id === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(id) &&
     !pathIssue(id) && id.toLowerCase() !== 'yunjian-vault-sync';
 }
@@ -52,7 +54,7 @@ function compareVersions(local, cloud) {
   return x.length - y.length;
 }
 
-function manifest(id, text) {
+export function manifest(id, text) {
   const data = JSON.parse(text.replace(/^\uFEFF/, ''));
   if (data?.id !== id || typeof data.name !== 'string' || !data.name.trim() ||
       typeof data.version !== 'string' || !data.version.trim()) throw Error('插件清单与目录不匹配');
@@ -134,18 +136,19 @@ async function pack(id, files) {
   return { files: ordered, bytes, hash: await sha256(bytes), info };
 }
 
+// Do not read or replace files in a linked development checkout.
+export async function checkLink(local, path) {
+  if (local.fs && (await local.fs.promises.lstat(local.vault.adapter.getFullPath(path))).isSymbolicLink()) {
+    throw Error('本机使用符号链接，保留原文件');
+  }
+}
+
 async function localPackage(local, id, max) {
   const { adapter } = local.vault;
   const dir = root(local) + '/' + id;
   if (!await adapter.exists(dir)) return null;
-  // Do not read or replace files in a linked development checkout.
-  const checkLink = async path => {
-    if (local.fs && (await local.fs.promises.lstat(adapter.getFullPath(path))).isSymbolicLink()) {
-      throw Error('本机使用符号链接，保留原插件');
-    }
-  };
-  await checkLink(root(local));
-  await checkLink(dir);
+  await checkLink(local, root(local));
+  await checkLink(local, dir);
   const files = {};
   let size = 0;
   for (const name of names) {
@@ -153,7 +156,7 @@ async function localPackage(local, id, max) {
     const stat = await adapter.stat(path);
     if (!stat && name === 'styles.css') continue;
     if (stat?.type !== 'file') throw Error('本机插件目录不完整 · ' + name);
-    await checkLink(path);
+    await checkLink(local, path);
     size += stat.size;
     if (size > max) throw Error('本机插件包超过传输上限');
     files[name] = await adapter.read(path);
@@ -188,6 +191,7 @@ export async function planPlugins(plugin, remote, entries, ids, active, manual =
     const entry = entries.get(objectKey(id));
     const row = { id, path: '插件/' + id, entry, choice: 'skip' };
     try {
+      await recoverPluginInstall(plugin, id);
       const base = app.loadLocalStorage(recordKey(remote.scope, id));
       const here = await localPackage(local, id, limit(settings, 'upload'));
       if (!here && !entry) throw Error('本机和云端均未找到此插件');
@@ -238,9 +242,10 @@ async function ensureDir(adapter, path) {
 
 async function backupDir(local, id) {
   const { adapter } = local.vault;
-  const backups = local.configDir + '/yunjian-plugin-backups';
+  const backups = backupRoot(local);
   const dir = backups + '/' + id + '-' + crypto.randomUUID();
   await ensureDir(adapter, backups);
+  await checkLink(local, backups);
   await adapter.mkdir(dir);
   return dir;
 }
@@ -253,12 +258,99 @@ async function writeFiles(adapter, dir, files) {
   }
 }
 
+const fileHash = text => text === undefined ? null : sha256(new TextEncoder().encode(text));
+const hashes = files => Promise.all(names.map(name => fileHash(files[name])));
+
+async function installedHash(local, path) {
+  const { adapter } = local.vault;
+  const stat = await adapter.stat(path);
+  if (!stat) return null;
+  if (stat.type !== 'file') throw Error('插件文件类型已变化');
+  await checkLink(local, path);
+  return fileHash(await adapter.read(path));
+}
+
+async function moveChecked(local, from, to, expected) {
+  const { adapter } = local.vault;
+  if (await installedHash(local, from) !== expected || await adapter.exists(to)) {
+    throw Error('插件文件已变化，请核对本机和备份');
+  }
+  await adapter.rename(from, to);
+}
+
+function installations(app) {
+  const records = app.loadLocalStorage(installKey) ?? [];
+  if (!Array.isArray(records)) throw Error('未完成的插件安装记录无效');
+  return records;
+}
+
+function saveInstall(app, pending, done = false) {
+  const records = installations(app).filter(item => item.backup !== pending.backup);
+  if (!done) {
+    if (records.some(item => item.id === pending.id)) throw Error('此插件有未完成的安装，请先核对备份');
+    records.push(pending);
+  }
+  app.saveLocalStorage(installKey, records.length ? records : null);
+  if (JSON.stringify(installations(app)) !== JSON.stringify(records)) throw Error('本机未能保存插件安装记录');
+}
+
+export async function recoverPluginInstall({ app, local }, onlyId) {
+  const recovered = [], errors = [];
+  for (const pending of installations(app)) {
+    if (onlyId && pending?.id !== onlyId) continue;
+    try {
+      await recoverFiles(local, pending);
+      saveInstall(app, pending, true);
+      recovered.push(pending.id);
+    } catch (error) { errors.push(error.message); }
+  }
+  if (errors.length) throw Error(errors.join(' · '));
+  return recovered.join('、') || undefined;
+}
+
+// Infer progress from the files, so a crash between a rename and a storage
+// update cannot hide a partial swap. Never act on an arbitrary stored path.
+async function recoverFiles(local, pending) {
+  const { id, backup, before, after } = pending;
+  const prefix = backupRoot(local) + '/' + id + '-';
+  const valid = values => Array.isArray(values) && names.every((name, i) =>
+    (name === 'styles.css' && values[i] === null) || typeof values[i] === 'string' && /^[0-9a-f]{64}$/.test(values[i]));
+  if (!validId(id) || typeof backup !== 'string' || !backup.startsWith(prefix) ||
+      !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(backup.slice(prefix.length)) ||
+      !valid(before) || !valid(after)) throw Error('未完成的插件安装记录无效');
+  const dir = root(local) + '/' + id, stage = backup + '/incoming';
+  for (const path of [root(local), dir, backupRoot(local), backup, stage]) await checkLink(local, path);
+  const undo = [];
+  let complete = true;
+  for (const [i, name] of names.entries()) {
+    const live = dir + '/' + name, saved = backup + '/' + name, staged = stage + '/' + name;
+    const current = await installedHash(local, live);
+    const old = await installedHash(local, saved);
+    const incoming = await installedHash(local, staged);
+    // Preflight every file before moving any. The same states also cover a
+    // second interruption while undoing an incomplete installation.
+    if (old === before[i] && current === after[i] && incoming === null) {
+      if (current) undo.push([live, staged, current]);
+    } else {
+      complete = false;
+      if (old === null && current === before[i] && incoming === after[i]) continue;
+      if (old !== before[i] || current !== null || incoming !== after[i]) {
+        throw Error(id + ' 安装未完成，文件已变化，请核对本机和备份');
+      }
+    }
+    if (old) undo.push([saved, live, old]);
+  }
+  if (!complete) for (const move of undo) await moveChecked(local, ...move);
+}
+
 // Stage and verify the package before replacing any file. Keep previous files
 // outside the active plugin directory. Never move data.json or the enable list.
-async function install(local, id, next, previous, active) {
+async function install(plugin, id, next, previous, active) {
+  const { app, local } = plugin;
   const { adapter } = local.vault;
   const dir = root(local) + '/' + id;
   await ensureDir(adapter, root(local));
+  await checkLink(local, root(local));
   const backup = await backupDir(local, id);
   const stage = previous ? backup + '/incoming' : backup;
   if (previous) await adapter.mkdir(stage);
@@ -269,25 +361,21 @@ async function install(local, id, next, previous, active) {
     await adapter.rename(stage, dir);
     return;
   }
-  const undo = [];
-  const move = async (from, to) => {
-    await adapter.rename(from, to);
-    undo.push([to, from]);
-  };
+  const pending = { id, backup, before: await hashes(previous.files), after: await hashes(next.files) };
+  active();
+  saveInstall(app, pending);
   try {
-    for (const name of names) {
+    for (const [i, name] of names.entries()) {
       const path = dir + '/' + name;
-      const before = previous.files[name];
-      if (before !== undefined ? await adapter.read(path) !== before : await adapter.exists(path)) {
-        throw Error('本机插件已变化，请重新预览');
-      }
-      if (before !== undefined) await move(path, backup + '/' + name);
-      if (next.files[name] !== undefined) await move(stage + '/' + name, path);
+      if (pending.before[i]) await moveChecked(local, path, backup + '/' + name, pending.before[i]);
+      else if (await adapter.exists(path)) throw Error('本机插件已变化，请重新预览');
+      if (pending.after[i]) await moveChecked(local, stage + '/' + name, path, pending.after[i]);
     }
   } catch (error) {
-    for (const [from, to] of undo.reverse()) await adapter.rename(from, to);
+    await recoverPluginInstall(plugin, id);
     throw error;
   }
+  saveInstall(app, pending, true);
 }
 
 export async function applyPlugins(plugin, remote, rows, active, record) {
@@ -325,7 +413,7 @@ export async function applyPlugins(plugin, remote, rows, active, record) {
         const there = await recheckPackage(remote, row, limit(settings, 'download'));
         if (there.hash !== row.cloudHash || (local.mobile && there.info.isDesktopOnly)) throw Error('云端插件已变化或不兼容');
         active();
-        await install(local, id, there, here, active);
+        await install(plugin, id, there, here, active);
         hash = there.hash;
         etag = entry.etag;
         down++;

@@ -1,3 +1,4 @@
+import { CONFIG_PREFIX } from './config-schema.js';
 import { PLUGIN_PREFIX, sha256 } from './s3.js';
 import { prepareMerge, mergedText, commitNote } from './merge.js';
 import { DigestCache } from './digests.js';
@@ -61,7 +62,7 @@ function matchesListing(md5, size, entry) {
 // for detecting moves and one-sided edits, never the old mode's ETag.
 export function carryBaselines(baseline, previous, versions) {
   for (const [path, old] of previous) {
-    if (!/^[a-f0-9]{64}$/.test(old?.hash) || path.startsWith(PLUGIN_PREFIX) || baseline.has(path)) continue;
+    if (!/^[a-f0-9]{64}$/.test(old?.hash) || path.startsWith(PLUGIN_PREFIX) || path.startsWith(CONFIG_PREFIX) || baseline.has(path)) continue;
     const entry = versions.get(path);
     const next = { ...old, etag: entry?.digest === old.hash ? entry.etag : null };
     // A skipped removal inferred across modes still needs manual approval.
@@ -106,6 +107,42 @@ function collisionIndex(files, folders) {
   };
 }
 
+// Never merge an interrupted restore with the very edits it discarded.
+async function planPendingNote(row, pending, local, remote, cache, active) {
+  const { path, localSize, entry, blocked } = row;
+  if (blocked) {
+    row.action = 'skip';
+    row.reason = blocked.up || blocked.down;
+    return;
+  }
+  const { hash, stamp } = await cache.get(local, path, localSize, { force: true });
+  row.hash = hash;
+  row.stamp = stamp;
+  if ((hash === pending.before || hash === pending.result) && entry.size === pending.size) {
+    active();
+    let cloudHash;
+    try { cloudHash = await sha256(await remote.get(path, entry)); }
+    catch (error) {
+      active();
+      row.action = 'skip';
+      row.reason = '未能核对上次' + pending.operation + '的结果 · ' + error.message;
+      return;
+    }
+    active();
+    if (cloudHash === pending.result) {
+      if (hash === pending.result) row.action = 'same';
+      else {
+        row.action = 'down';
+        row.expectedHash = pending.result;
+        row.reason = '上次' + pending.operation + '已写入云端，补写本地';
+      }
+      return;
+    }
+  }
+  row.action = 'review';
+  row.reason = '上次' + pending.operation + '未完成，内容已变化，请核对两端版本';
+}
+
 export async function planSync(local, remote, baseline, active = () => {}, cache = new DigestCache(), settings = {}) {
   const { uploadLimitMiB = DEFAULT_LIMIT_MIB, downloadLimitMiB = DEFAULT_LIMIT_MIB } = settings;
   const uploadLimit = uploadLimitMiB * MIB;
@@ -118,10 +155,11 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
     active();
     if (progress) await progress.step({ stage: 'list', done });
   }, '', scan);
-  // Plugin packages never enter the note index, rename matching or deletion logic.
+  // Plugin packages and selected settings never enter the note index, rename matching or deletion logic.
   for (const [path, entry] of cloud) {
-    if (!path.startsWith(PLUGIN_PREFIX)) continue;
-    settings.pluginEntries?.set(path, entry);
+    if (path.startsWith(PLUGIN_PREFIX)) settings.pluginEntries?.set(path, entry);
+    else if (path.startsWith(CONFIG_PREFIX)) settings.configEntries?.set(path, entry);
+    else continue;
     cloud.delete(path);
   }
   active();
@@ -149,6 +187,7 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
     return false;
   }) : paths;
   candidates.sort();
+  const recheck = local.mobile && !settings.forceDigests ? scan?.mobileRechecks(candidates, files, uploadLimit, excluded) : null;
   // Re-encrypting unchanged bytes produces a new ETag. The adapter only
   // attaches a digest authenticated for this exact path, ETag and size.
   const cloudUnchanged = (base, entry) => base && entry && (base.etag && base.etag === entry.etag ||
@@ -179,6 +218,10 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
     if (row.localSize > uploadLimit) blocked.up = `本地约 ${displayMiB(row.localSize)}，超过 ${uploadLimitMiB} MiB 上传上限`;
     if (entry?.size > downloadLimit) blocked.down = `云端约 ${displayMiB(entry.size)}，超过 ${downloadLimitMiB} MiB 下载上限`;
     if (blocked.up || blocked.down) row.blocked = blocked;
+    if (base?.pendingNote && file && entry) {
+      await planPendingNote(row, base.pendingNote, local, remote, cache, active);
+      continue;
+    }
     // An absent local copy outside the download limit is not a deletion request.
     if (!file && blocked.down) {
       row.action = 'skip';
@@ -210,7 +253,8 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
     if (file && !digest) {
       // Desktop can compare a large OSS file without buffering it or transferring it.
       const streamComparison = canStreamComparison && (cloudCrc64 != null || base?.etag === entry.etag);
-      digest = await cache.get(local, path, file.size, { cachedOnly: overBothLimits && !streamComparison, crc64: cloudCrc64 != null });
+      digest = await cache.get(local, path, file.size, { cachedOnly: overBothLimits && !streamComparison,
+        crc64: cloudCrc64 != null, force: !blocked.up && (settings.forceDigests || recheck?.has(path)) });
     }
     if (digest) { row.hash = digest.hash; row.stamp = digest.stamp; row.md5 = digest.md5; }
     const crc64Match = cloudCrc64 != null && typeof digest?.crc64 === 'string' ? cloudCrc64 === digest.crc64 : null;
@@ -251,13 +295,17 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
         active();
         row.action = cloudHash === digest.hash ? 'same' : 'conflict';
       }
+    } else if (settings.manual && remote.encrypted && !remote.oss && !entry.digest && base?.etag && file.size === entry.size) {
+      row.action = 'review';
     } else if (crc64Match === false || base || file.size !== entry.size) {
       row.action = 'conflict';
       if (crc64Match === false) row.reason = '两端 CRC-64 校验值不同';
     } else row.action = 'review';
     if (row.action === 'conflict' && base?.etag && !row.blocked && /\.md$/i.test(path) && remote.oss && remote.versionPage) {
       try {
-        row.plan = await prepareMerge(row, base, file, local, remote, Math.min(uploadLimit, downloadLimit), active);
+        const plan = await prepareMerge(row, base, file, local, remote, Math.min(uploadLimit, downloadLimit), active);
+        if (plan === null) { row.action = 'same'; continue; }
+        row.plan = plan;
         row.action = 'merge';
         row.reason = row.plan.conflicts ? row.plan.conflicts + ' 处重叠，默认采用较新的' +
           (row.plan.newer === 'local' ? '本地' : '云端') + '段落' : '两端改动可自动合并';
@@ -507,6 +555,7 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
         } else if (action === 'down') {
           const bytes = await remote.get(path, entry);
           const newHash = await sha256(bytes);
+          if (row.expectedHash && newHash !== row.expectedHash) throw Error('云端内容已变化，请重新预览。');
           active();
           await local.write(path, bytes, hash, needsVersionChoice(row.action), localSize);
           record(path, { hash: newHash, etag: entry.etag });

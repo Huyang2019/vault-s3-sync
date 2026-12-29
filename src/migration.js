@@ -1,3 +1,4 @@
+import { CONFIG_PREFIX, isConfigPath } from './config-schema.js';
 import { ENCRYPTED_PREFIX, PLUGIN_PREFIX, SWITCH_KEY, PLAIN_KEY, sha256 } from './s3.js';
 import { headerKey, headerSize, manifestKey, objects, encryptedPath, openRemote, setupEncryption } from './encryption.js';
 import { MIB, pathIssue, fold } from './sync.js';
@@ -14,7 +15,7 @@ const marker = task => new TextEncoder().encode(JSON.stringify([task.token, task
 function plainFiles(inventory, configDir) {
   const files = new Map();
   for (const [path, item] of inventory) {
-    if (pluginPath(path) || !pathIssue(path, configDir)) files.set(path, item);
+    if (pluginPath(path) || isConfigPath(path) || !pathIssue(path, configDir)) files.set(path, item);
   }
   return files;
 }
@@ -87,7 +88,7 @@ export async function planSwitch(raw, storage, options, pending) {
   const plain = plainFiles(inventory, configDir);
   const encrypted = secure ? await secure.decodeListing(inventory) : new Map();
   for (const path of encrypted.keys()) {
-    if (!pluginPath(path) && pathIssue(path, configDir)) throw Error('无法安全迁移此加密路径 · ' + path);
+    if (!pluginPath(path) && !isConfigPath(path) && pathIssue(path, configDir)) throw Error('无法安全迁移此加密路径 · ' + path);
   }
   const source = encrypt ? plain : encrypted;
   const target = encrypt ? encrypted : plain;
@@ -120,6 +121,19 @@ async function verifyPair(path, bytes, to, item, existing = false) {
 // Keep copies in the destination's normal, syncable file namespace. A
 // duplicate plugin package must never appear as another installable plugin.
 async function copyName(path, side, beside, plan, occupied) {
+  // A settings conflict can contain private preferences. Never place a
+  // duplicate among notes, or give it the key of an active setting.
+  if (isConfigPath(path)) {
+    const base = CONFIG_PREFIX + 'backup-' + (await sha256(encoder.encode(path))).slice(0, 16) + '-' + side;
+    for (let i = 1; ; i++) {
+      const name = base + '-' + i + '.json';
+      if (occupied.files.has(fold(name)) || occupied.dirs.has(fold(name))) continue;
+      if (plan.encrypt) encryptedPath(plan.raw.prefix, name);
+      else if (encoder.encode(plan.raw.prefix + name).length > 1024) throw Error('设置副本路径过长，请缩短远端目录。');
+      occupied.files.add(fold(name));
+      return name;
+    }
+  }
   const plugin = pluginPath(path);
   const relative = plugin ? '插件包/' + path.slice(PLUGIN_PREFIX.length) : path;
   const label = side === 'plain' ? '明文' : '加密';

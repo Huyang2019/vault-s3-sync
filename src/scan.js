@@ -1,3 +1,5 @@
+import { isHistoryPath } from './history.js';
+
 // Session-only. A missed vault event must not suppress checks indefinitely.
 const refreshAfter = 10 * 60 * 1000;
 
@@ -32,12 +34,33 @@ export class ScanSession {
     const key = JSON.stringify([scope, configDir, settings.downloadLimitMiB, settings.uploadLimitMiB,
       settings.excludedFolders, settings.excludedExtensions]);
     const now = Date.now();
-    if (this.key !== key || now < this.started || now - this.started >= refreshAfter) {
+    this.refreshNotes = this.key === key && this.started > 0 && now - this.started >= refreshAfter;
+    if (this.key !== key || settings.forceDigests) this.noteOffset = 0;
+    if (this.key !== key || settings.forceDigests || !this.started || now < this.started || this.refreshNotes) {
       this.reset();
       this.key = key;
       this.started = now;
     }
     return this.revision;
+  }
+
+  // Mobile storage can preserve all three stat fields after a silent edit.
+  // Rotate through small notes only when the ordinary session cache expires.
+  mobileRechecks(paths, files, limit, excluded) {
+    if (!this.refreshNotes) return;
+    let budget = 2 * 1024 * 1024;
+    const notes = paths.filter(path => isHistoryPath(path) && files.get(path)?.size <= Math.min(limit, budget) && !excluded(path));
+    const checks = new Set();
+    if (this.noteOffset >= notes.length) this.noteOffset = 0;
+    while (this.noteOffset < notes.length && checks.size < 64) {
+      const path = notes[this.noteOffset];
+      const size = files.get(path).size;
+      if (size > budget) break;
+      budget -= size;
+      checks.add(path);
+      this.noteOffset++;
+    }
+    return checks;
   }
 
   // Only reuse a settled pair. Pending removals, conflicts and one-sided

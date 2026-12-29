@@ -80,6 +80,21 @@ test('批量写入中途发生结构化克隆错误时，之前排队的更新�
   assert.deepEqual(await index.load(), original);
 });
 
+test('笔记中断记录写入失败时，历史归档和原同步记录一起回滚', async t => {
+  const index = await openIndex(crypto.randomUUID(), 'plain');
+  t.after(() => index.close());
+  await index.save(new Map([[path, base]]));
+  const put = IDBObjectStore.prototype.put;
+  t.mock.method(IDBObjectStore.prototype, 'put', function (value, key) {
+    const request = put.call(this, value, key);
+    if (value.pendingNote) request.onsuccess = () => this.transaction.abort();
+    return request;
+  });
+  await assert.rejects(index.archive(path, { text: '原稿' }, { before: base.hash, result: 'b'.repeat(64) }), /保存失败/);
+  assert.equal((await index.history(path)).size, 0);
+  assert.deepEqual((await index.load()).get(path), base);
+});
+
 test('摘要事务在请求成功后被中止时仍报告失败，保留原值', async t => {
   const index = await openIndex(crypto.randomUUID(), 'plain');
   t.after(() => index.close());

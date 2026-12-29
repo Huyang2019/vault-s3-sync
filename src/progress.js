@@ -71,7 +71,7 @@ export function progressText(info, state) {
   const { stage, done, total, bytes, totalBytes, path, source, action } = info;
   const label = { pausing: '当前项完成后暂停', paused: '已暂停', stopping: '正在结束', done: '已完成' }[state] ||
     (stage === 'switch' ? (action === 'finish' ? '核对迁移结果' : action === 'resolve' ? '处理迁移冲突' : '切换加密模式') :
-      stage === 'list' ? '读取云端清单' : stage === 'scan' ? '比较文件' : stage === 'plugins' ? '检查插件' : '同步中');
+      stage === 'list' ? '读取云端清单' : stage === 'scan' ? '比较文件' : stage === 'settings' ? '检查设置' : stage === 'plugins' ? '检查插件' : '同步中');
   const count = stage === 'list' ? done + ' 项' : done + '/' + total;
   const detail = stage === 'scan' ? '复用 ' + info.hits + ' · 读取 ' + info.reads :
     stage === 'sync' && totalBytes ? size(bytes) + ' / ' + size(totalBytes) : '';

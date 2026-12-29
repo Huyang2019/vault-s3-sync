@@ -20,7 +20,7 @@ class Preview extends SyncModal {
     this.batchApproved = false;
   }
   onOpen() {
-    this.setTitle(this.stats.pluginsOnly ? '插件同步预览' : '同步预览');
+    this.setTitle(this.stats.settingsOnly ? 'Obsidian 设置同步预览' : this.stats.pluginsOnly ? '插件同步预览' : '同步预览');
     this.contentEl.createEl('p', { cls: 'yj-target', text: this.target });
     this.summary = this.contentEl.createEl('p', { cls: 'yj-summary', attr: { 'aria-live': 'polite' } });
     this.filterNotice = this.contentEl.createDiv({ cls: 'yj-alert', attr: { 'aria-live': 'polite' } });
@@ -37,11 +37,24 @@ class Preview extends SyncModal {
     decorate(this.deleteReview, 'yj-review');
     this.actions = decorate(controls, 'yj-actions');
     const unchanged = this.stats.unchanged ? '跳过未变化文件 ' + this.stats.unchanged + ' 个，' : '';
-    if (!this.stats.pluginsOnly) this.contentEl.createEl('p', { text: unchanged + '复用本地校验结果 ' + this.stats.hits + ' 个，本次读取 ' + this.stats.reads + ' 个文件。' });
+    if (!this.stats.pluginsOnly && !this.stats.settingsOnly) this.contentEl.createEl('p', { text: unchanged + '复用本地校验结果 ' + this.stats.hits + ' 个，本次读取 ' + this.stats.reads + ' 个文件。' });
     if (this.stats.digestMatches) this.contentEl.createEl('p', {
       text: `加密摘要核对一致，已免下载 ${this.stats.digestMatches} 个文件。`
     });
     if (this.stats.digestWarning) this.contentEl.createEl('p', { cls: 'yj-alert', text: this.stats.digestWarning });
+    if (this.stats.configs?.length) {
+      if (!this.stats.settingsOnly) this.contentEl.createEl('h3', { text: 'Obsidian 设置同步' });
+      this.contentEl.createEl('p', { text: '按项目替换所选设置，覆盖前会在本机备份。首次两端不同或双方都改过时默认跳过。下载后可能需要重启。' });
+      for (const row of this.stats.configs) {
+        const item = new Setting(this.contentEl).setName(row.name).setDesc(row.reason);
+        if (row.up || row.down) item.addDropdown(d => {
+          d.addOption('skip', '跳过本次');
+          if (row.up) d.addOption('up', '采用本机 · 上传');
+          if (row.down) d.addOption('down', '采用云端 · 下载');
+          d.setValue(row.choice).onChange(value => { row.choice = value; this.updateDeleteReview(); });
+        });
+      }
+    }
     if (this.stats.plugins?.length) {
       this.contentEl.createEl('h3', { text: '插件同步' });
       this.contentEl.createEl('p', { text: '插件可执行代码。仅安装来源可信的版本。更新后请重启 Obsidian，新插件需手动启用。' });
@@ -192,9 +205,12 @@ class Preview extends SyncModal {
       '筛选仅用于查看，同步将按完整清单执行。' + (hidden ? `筛选外另有 ${hidden} 项已选移除或云端移动。` : ''));
     const summary = [...counts].map(([key, n]) => (pending && (key === 'move' || key === 'trashLocal') ? '待确认' : '') + labels[key] + ' ' + n);
     const plugins = this.stats.plugins || [];
+    const configs = this.stats.configs || [];
     for (const action of ['up', 'down', 'skip']) {
       const count = plugins.filter(p => p.choice === action).length;
       if (count) summary.push('插件' + labels[action] + ' ' + count);
+      const configCount = configs.filter(c => c.choice === action).length;
+      if (configCount) summary.push('设置' + labels[action] + ' ' + configCount);
     }
     if (pending && selected) summary.push(`待确认删除 ${selected} · 本次删除 0`);
     else if (selected) summary.push(`删除云端 ${selected}`);
@@ -208,7 +224,7 @@ class Preview extends SyncModal {
     else if (trash) label = selected || moves ? '同步并移除 ' + affected + ' 项' : '同步并移入废纸篓 ' + trash + ' 项';
     else if (moves) label = `同步并移除 ${affected} 个云端旧路径`;
     else if (selected) label = `同步并删除云端 ${selected} 项`;
-    if (plugins.some(p => p.choice !== 'skip') && label === '确认完成') label = '执行同步';
+    if ([...plugins, ...configs].some(p => p.choice !== 'skip') && label === '确认完成') label = '执行同步';
     if (plugins.some(p => p.choice === 'down') && (this.stats.pluginsOnly || label === '执行同步')) {
       label = plugins.some(p => p.choice === 'down' && !p.localHash) ? '确认安装并同步' : '确认更新并同步';
     }

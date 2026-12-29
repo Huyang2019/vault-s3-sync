@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PLUGIN_PREFIX } from '../src/s3.js';
 import { planSync, MIB } from '../src/sync.js';
-import { applyPlugins, planPlugins, pluginCatalog, readSelection, saveSelection } from '../src/plugins.js';
+import { applyPlugins, planPlugins, pluginCatalog, readSelection, saveSelection, recoverPluginInstall } from '../src/plugins.js';
 
 const id = 'example', dir = 'config/plugins/', key = PLUGIN_PREFIX + id + '.json';
 const noop = () => {};
@@ -42,7 +42,7 @@ function device() {
   };
   const select = (ids, enabled = true) => saveSelection(app, 'target', { enabled, ids });
   select([id]);
-  return { plugin, app, local, adapter, files, reads, set, select };
+  return { plugin, app, local, adapter, files, dirs, storage, reads, set, select };
 }
 
 function service() {
@@ -185,6 +185,114 @@ test('预选云端新版，更新保留本机配置和备份，可撤销选择�
   assert.equal(d.files.get(dir + id + '/data.json'), 'local');
   assert.ok(!d.files.has(dir + id + '/styles.css'));
   assert.ok([...d.files].some(([p, v]) => p.startsWith('config/yunjian-plugin-backups/') && v === '// 程序 1'));
+});
+
+async function interruptedUpdates(before, after) {
+  const d = device(), s = service(), snapshots = [];
+  d.set({ ...before, 'data.json': '本机设置' });
+  s.publish(after);
+  const rows = await s.plan(d);
+  rows[0].choice = 'down';
+  const move = d.adapter.rename;
+  d.adapter.rename = (from, to) => {
+    move(from, to);
+    // Simulate abrupt termination, without executing the error handler.
+    const restart = device();
+    for (const p of d.dirs) restart.dirs.add(p);
+    for (const [p, v] of d.files) restart.files.set(p, v);
+    for (const [k, v] of d.storage) restart.storage.set(k, structuredClone(v));
+    snapshots.push(restart);
+  };
+  await s.apply(d, rows);
+  return { snapshots, s };
+}
+
+test('覆盖安装在任一步中断，重启后恢复完整插件，同版本仍需手动选择', async () => {
+  for (const [oldStyle, newStyle] of [[true, true], [true, false], [false, true], [false, false]]) {
+    for (const upgrade of [true, false]) {
+      const before = program('1', oldStyle);
+      const after = { ...program('2', newStyle) };
+      if (!upgrade) after['manifest.json'] = before['manifest.json'];
+      const { snapshots, s } = await interruptedUpdates(before, after);
+      assert.equal(snapshots.length, 4 + Number(oldStyle) + Number(newStyle));
+      for (const [step, restart] of snapshots.entries()) {
+        const done = step === snapshots.length - 1;
+        const expected = done ? after : before;
+        const rows = await planPlugins(restart.plugin, s.remote, s.entries, [id], noop, false);
+        for (const name of ['main.js', 'styles.css', 'manifest.json']) {
+          assert.equal(restart.files.get(dir + id + '/' + name), expected[name], '第 ' + (step + 1) + ' 次移动后 ' + name);
+        }
+        assert.equal(restart.files.get(dir + id + '/data.json'), '本机设置');
+        assert.equal(rows[0]?.choice, done ? undefined : upgrade ? 'down' : 'skip');
+        const manual = await s.plan(restart);
+        if (!done) assert.equal(manual[0].down, true);
+        assert.ok(!restart.reads.some(p => p.endsWith('/data.json')));
+      }
+    }
+  }
+});
+
+test('覆盖安装中断后本机或暂存稿被改动，禁止回滚或继续覆盖', async () => {
+  const { snapshots, s } = await interruptedUpdates(program('1'), program('2'));
+  for (const [index, suffix] of [[1, 'plugins/example/main.js'], [2, 'incoming/manifest.json'], [3, '/main.js']]) {
+    const restart = snapshots[index];
+    const path = [...restart.files.keys()].find(p => p.endsWith(suffix) && (index !== 3 || p.includes('backups')));
+    assert.ok(path);
+    restart.files.set(path, '外部修改');
+    const before = new Map(restart.files);
+    const [row] = await s.plan(restart);
+    assert.equal(row.choice, 'skip');
+    assert.ok(!row.up && !row.down);
+    assert.match(row.reason, /未完成|变化|校验/);
+    assert.deepEqual(restart.files, before);
+  }
+});
+
+test('一个插件异常待处理时，另一个所选插件仍可安全更新', async () => {
+  const { snapshots, s } = await interruptedUpdates(program('1'), program('2'));
+  const d = snapshots[1], other = 'other';
+  d.files.set(dir + id + '/main.js', '用户改动');
+  const pack = version => ({ ...program(version), 'manifest.json': JSON.stringify({ id: other, name: other, version }) });
+  d.set(pack('1'), other);
+  d.select([id, other]);
+  s.remote.put(PLUGIN_PREFIX + other + '.json', new TextEncoder().encode(JSON.stringify(pack('2'))).buffer);
+  const rows = await s.plan(d);
+  assert.deepEqual(rows.map(row => row.choice), ['skip', 'down']);
+  assert.equal((await s.apply(d, rows)).down, 1);
+  assert.equal(d.files.get(dir + other + '/main.js'), pack('2')['main.js']);
+  assert.equal(d.files.get(dir + id + '/main.js'), '用户改动');
+  assert.match((await s.plan(d))[0].reason, /未完成/);
+});
+
+test('安装记录写入失败时不移动原件，恢复再次中断可续，错误路径和链接不进入恢复', async () => {
+  const d = device(), s = service();
+  d.set(program('1'));
+  s.publish(program('2'));
+  const rows = await s.plan(d);
+  d.app.saveLocalStorage = noop;
+  d.adapter.rename = assert.fail;
+  await assert.rejects(s.apply(d, rows), /安装记录/);
+  const { snapshots } = await interruptedUpdates(program('1'), program('2'));
+  const restart = snapshots[4], move = restart.adapter.rename;
+  let n = 0;
+  restart.adapter.rename = (from, to) => {
+    if (++n === 2) throw Error('再次中断');
+    move(from, to);
+  };
+  await assert.rejects(recoverPluginInstall(restart.plugin), /再次中断/);
+  assert.equal(await recoverPluginInstall(restart.plugin), id);
+  assert.equal(await recoverPluginInstall(restart.plugin), undefined);
+  for (const [name, value] of Object.entries(program('1'))) assert.equal(restart.files.get(dir + id + '/' + name), value);
+  const invalid = snapshots[0];
+  const marker = [...invalid.storage.values()].flat().find(v => v?.backup);
+  marker.backup += '/../elsewhere';
+  await assert.rejects(recoverPluginInstall(invalid.plugin), /记录无效/);
+  assert.equal(invalid.reads.length, 0);
+  const linked = snapshots[1];
+  linked.adapter.getFullPath = path => path;
+  linked.local.fs = { promises: { lstat: path => ({ isSymbolicLink: () => path.endsWith('/incoming') }) } };
+  await assert.rejects(recoverPluginInstall(linked.plugin), /符号链接/);
+  assert.equal(linked.reads.length, 0);
 });
 
 test('预览后本机、云端变化均中止，超限、桌面专用、清单不匹配或附加文件禁止安装', async () => {

@@ -5,7 +5,9 @@ import { noteText, commitNote } from './merge.js';
 import { S3, sha256, destination, PLUGIN_PREFIX } from './s3.js';
 import { openRemote, setupEncryption } from './encryption.js';
 import { hasLegacyPlaintext, planSwitch, runSwitch } from './migration.js';
-import { pluginCatalog, readSelection, saveSelection, planPlugins, applyPlugins } from './plugins.js';
+import { CONFIG_PREFIX } from './config-schema.js';
+import { configCatalog, readConfigSelection, saveConfigSelection, planConfig, applyConfig } from './config-sync.js';
+import { pluginCatalog, readSelection, saveSelection, planPlugins, applyPlugins, recoverPluginInstall } from './plugins.js';
 import { MIB, DEFAULT_LIMIT_MIB, DEFAULT_DELETE_BATCH_LIMIT, validLimitMiB, validDeleteBatchLimit, compileExclusions, pathIssue, carryBaselines, planSync, applyPlan } from './sync.js';
 import { LocalVault } from './local.js';
 import { openIndex, forgetMatchingBaselines } from './state.js';
@@ -13,7 +15,7 @@ import { DigestCache } from './digests.js';
 import { ScanSession } from './scan.js';
 import { readActivity, saveActivity, startActivity } from './activity.js';
 import { eligibleNote, restoreDeletedNote } from './recycle.js';
-import { SyncSettings, recyclePage, preview, confirmSwitch, resolveSwitchConflicts, historyPage, ActivityPage, NotePicker, CloudFilesPage, PluginPicker } from './ui.js';
+import { SyncSettings, recyclePage, preview, confirmSwitch, resolveSwitchConflicts, historyPage, ActivityPage, NotePicker, CloudFilesPage, PluginPicker, ConfigPicker } from './ui.js';
 import { CloudPlaceholders } from './placeholders.js';
 import { SyncScheduler } from './scheduler.js';
 import { ProgressPanel, SyncCancelled } from './progress.js';
@@ -39,6 +41,10 @@ export default class VaultS3Sync extends Plugin {
     this.vaultId = this.app.loadLocalStorage(NS + 'device-vault') || crypto.randomUUID();
     this.app.saveLocalStorage(NS + 'device-vault', this.vaultId);
     this.local = new LocalVault(this.app.vault);
+    try {
+      const recovered = await recoverPluginInstall(this);
+      if (recovered) new Notice('云笺已核对并恢复插件文件 · ' + recovered + '，请重启 Obsidian。', 9000);
+    } catch (error) { new Notice('云笺 · ' + error.message, 10000); }
     this.scan = new ScanSession();
     if (this.local.mobile) {
       const open = files => {
@@ -79,12 +85,11 @@ export default class VaultS3Sync extends Plugin {
     }
     this.addRibbonIcon('cloud-upload', '云笺 · 预览同步', () => this.run(true));
     this.addCommand({ id: 'preview-sync', name: '预览并同步', callback: () => this.run(true) });
-    this.addCommand({ id: 'full-preview-sync', name: '完整检查并预览同步', callback: () => {
-      this.scan.reset();
-      return this.run(true);
-    } });
+    this.addCommand({ id: 'full-preview-sync', name: '完整检查并预览同步',
+      callback: () => this.run(true, false, undefined, true) });
     this.addCommand({ id: 'sync-history', name: '同步历史记录', callback: () => this.showActivity() });
     this.addCommand({ id: 'sync-plugins', name: '选择并同步插件', callback: () => this.pickPlugins() });
+    this.addCommand({ id: 'sync-settings', name: '选择并同步 Obsidian 设置', callback: () => this.pickConfig() });
     this.addCommand({ id: 'cloud-recycle-bin', name: '云端回收站', callback: () => this.recycleBin() });
     this.addCommand({ id: 'restore-note', name: '历史版本恢复', callback: () => this.pickHistory() });
     this.addCommand({ id: 'note-history', name: '历史版本与合并', callback: () => this.history(this.app.workspace.getActiveFile()) });
@@ -310,6 +315,29 @@ export default class VaultS3Sync extends Plugin {
       this.scheduler.configure(this.settings);
     });
   }
+  configSelection() {
+    try { return readConfigSelection(this.app, destination(this.settings).scope); }
+    catch { return; }
+  }
+  async pickConfig(refresh) {
+    if (this.pendingSwitch()) return new Notice('请先在云笺设置中继续切换加密模式。');
+    if (this.busy || this.loadingPlugins) return new Notice('云笺正在处理其他操作，请稍后重试。');
+    this.loadingPlugins = true;
+    try {
+      const { scope } = this.client();
+      const selected = readConfigSelection(this.app, scope);
+      const catalog = await configCatalog(this.local, selected.ids);
+      if (this.stopped) return;
+      this.browserPage = new ConfigPicker(this, selected, catalog, value => {
+        if (this.busy || this.stopped) throw Error('请等待本轮同步结束。');
+        if (this.client().scope !== scope) throw Error('同步目标已变化，请重新选择设置。');
+        saveConfigSelection(this.app, scope, value);
+        refresh?.();
+      });
+      this.browserPage.open();
+    } catch (error) { if (!this.stopped) new Notice('Obsidian 设置同步 · ' + error.message); }
+    finally { this.loadingPlugins = false; }
+  }
   pluginSelection() {
     if (!this.settings.bucket) return;
     try { return readSelection(this.app, destination(this.settings).scope); }
@@ -451,7 +479,7 @@ export default class VaultS3Sync extends Plugin {
       index?.close();
     }
   }
-  async run(manual, pluginsOnly = false, beforePreview) {
+  async run(manual, only = false, beforePreview, forceDigests = false) {
     if (this.stopped) return;
     if (this.busy) {
       if (manual && this.progress) this.progress.show();
@@ -462,9 +490,10 @@ export default class VaultS3Sync extends Plugin {
       if (manual) new Notice('加密模式切换未完成，请在云笺设置中点「继续切换」。');
       return;
     }
-    return this.withTask(() => this.sync(manual, pluginsOnly, beforePreview));
+    return this.withTask(() => this.sync(manual, only, beforePreview, forceDigests));
   }
-  async sync(manual, pluginsOnly, beforePreview) {
+  async sync(manual, only, beforePreview, forceDigests) {
+    const pluginsOnly = only === true, settingsOnly = only === 'settings';
     let index;
     const activity = startActivity(manual ? 'manual' : 'auto');
     const active = () => { if (this.stopped) throw Error('插件已停用。'); };
@@ -478,16 +507,21 @@ export default class VaultS3Sync extends Plugin {
       // The settings button shows progress during this check instead of a second notice.
       if (beforePreview) this.progress.hide();
       this.status?.setText('云笺 · 正在比较');
-      const remote = await openRemote(raw, this.app.secretStorage, this.settings.encryptionId, !pluginsOnly);
+      const remote = await openRemote(raw, this.app.secretStorage, this.settings.encryptionId, !only);
       const selection = readSelection(this.app, remote.scope);
-      const ids = selection.enabled ? selection.ids : [];
+      const ids = !settingsOnly && selection.enabled ? selection.ids : [];
+      const config = readConfigSelection(this.app, remote.scope);
+      let configEntries = !pluginsOnly && config.enabled && config.ids.length ? new Map() : null;
+      if (settingsOnly && !configEntries) throw Error('请先选择要同步的 Obsidian 设置。');
       if (pluginsOnly && !ids.length) throw Error('请先选择要同步的插件。');
       let pluginEntries = ids.length ? new Map() : null;
       const cache = new DigestCache();
       const local = this.local;
       const progress = this.progress.job;
       let rows = [], baseline, previous;
-      if (pluginsOnly) {
+      if (settingsOnly) {
+        configEntries = await remote.list(done => progress.step({ stage: 'list', done }), CONFIG_PREFIX);
+      } else if (pluginsOnly) {
         pluginEntries = await remote.list(done => progress.step({ stage: 'list', done }), PLUGIN_PREFIX);
       } else {
         index = await openIndex(this.vaultId, remote.scope);
@@ -502,26 +536,32 @@ export default class VaultS3Sync extends Plugin {
         const since = lastSync || previous?.time;
         try {
           rows = await planSync(local, remote, baseline, active, cache,
-            { ...this.settings, manual, progress, scan: this.scan, loadDigests: index.loadDigests,
-              pluginEntries, previousBaseline: previous?.baseline, lastSync: Number.isFinite(since) ? since : 0 });
+            { ...this.settings, manual, progress, scan: this.scan, forceDigests, loadDigests: index.loadDigests,
+              pluginEntries, configEntries, previousBaseline: previous?.baseline, lastSync: Number.isFinite(since) ? since : 0 });
         } finally { await index.saveDigests(cache.changes); }
         active();
         this.placeholders?.update(rows, remote.scope);
       }
       const plugins = ids.length ? await planPlugins(this, remote, pluginEntries, ids, active, manual) : [];
       active();
+      const configs = configEntries ? await planConfig(this, remote, configEntries, active, manual) : [];
+      active();
       const checkpoint = changes => index.save(changes);
       const verified = rows.filter(row => row.action === 'same' && row.verifiedByOssCrc64);
       if (verified.length) await applyPlan(verified, local, remote, baseline, checkpoint, active);
       await progress.wait();
       active();
+      if (settingsOnly && !configs.length) {
+        new Notice('所选设置已一致或尚无自定义值。');
+        return;
+      }
       if (pluginsOnly && !plugins.length) {
         new Notice('所选插件已一致。');
         return;
       }
       // A settings check is not a confirmed first sync. 'forget' only refers
       // to an old index entry whose file is absent on both sides.
-      if (beforePreview && !plugins.length && rows.every(row => row.action === 'same' || row.action === 'forget')) {
+      if (beforePreview && !plugins.length && !configs.length && rows.every(row => row.action === 'same' || row.action === 'forget')) {
         new Notice('两端文件内容一致。' + (remote.digestWarning || ''));
         return;
       }
@@ -532,7 +572,7 @@ export default class VaultS3Sync extends Plugin {
         beforePreview?.();
         this.status?.setText('云笺 · 等待确认');
         approval = await preview(this.app, rows, (remote.encrypted ? '🔒 端到端加密 · ' : '') + remote.root + '/' + remote.prefix, this,
-          { plugins, pluginsOnly, hits: cache.hits, reads: cache.reads, unchanged: cache.unchanged, verifiedByOssCrc64: verified.length,
+          { plugins, pluginsOnly, configs, settingsOnly, hits: cache.hits, reads: cache.reads, unchanged: cache.unchanged, verifiedByOssCrc64: verified.length,
             digestMatches: cache.digestMatches, digestWarning: remote.digestWarning });
         if (!approval) {
           this.scheduler.configure(this.settings);
@@ -551,7 +591,7 @@ export default class VaultS3Sync extends Plugin {
       const syncNotes = () => applyPlan(rows, local, remote, baseline, checkpoint, active,
         { ...this.settings, manual, onFile: activity.record, archive: index.archive, batchApproved: approval?.batchApproved, progress: this.progress.job });
       let n;
-      if (!manual && !pluginsOnly) n = await syncNotes();
+      if (!manual && !only) n = await syncNotes();
       let packageSummary = '';
       if (plugins.length) {
         active();
@@ -560,9 +600,19 @@ export default class VaultS3Sync extends Plugin {
         packageSummary = '插件 ↑' + up + ' ↓' + down + ' · 跳过 ' + activity.run.skipped;
         if (down) new Notice('插件已下载。请重启 Obsidian，新插件需手动启用。', 9000);
       }
-      if (pluginsOnly) {
+      let configSummary = '', pendingConfig = 0;
+      if (configs.length) {
+        active();
+        const { up, down, skipped } = await applyConfig(this, remote, configs, active, activity.record);
+        pendingConfig = skipped;
+        activity.run.skipped = (activity.run.skipped || 0) + skipped;
+        configSummary = '设置 ↑' + up + ' ↓' + down + (skipped ? ' · 设置待确认或跳过 ' + skipped : '');
+        if (down) new Notice('Obsidian 设置已下载。若未生效，请重启 Obsidian。', 9000);
+        if (skipped && !manual && !this.summary.includes(configSummary)) new Notice('有设置待确认或已跳过，请查看同步预览。');
+      }
+      if (only) {
         this.logActivity(activity, 'ok');
-        new Notice(packageSummary);
+        new Notice(settingsOnly ? configSummary : packageSummary);
         return;
       }
       active();
@@ -589,11 +639,11 @@ export default class VaultS3Sync extends Plugin {
         (n.skip ? ' · 跳过 ' + n.skip : '') + (n.excluded ? ' · 按规则排除 ' + n.excluded : '') +
         (verified.length ? ' · OSS 校验一致 ' + verified.length : '') +
         (cache.digestMatches ? ' · 加密摘要一致 ' + cache.digestMatches : '') +
-        (packageSummary ? ' · ' + packageSummary : '') + pending +
+        (packageSummary ? ' · ' + packageSummary : '') + (configSummary ? ' · ' + configSummary : '') + pending +
         (remote.digestWarning ? ' · ' + remote.digestWarning : '');
       this.app.saveLocalStorage(NS + 'summary', this.summary);
       activity.run.skipped = (activity.run.skipped || 0) + n.skip + n.excluded;
-      activity.run.pending = n.conflict + n.review + n.missing + n.pendingDelete + n.pendingTrash + n.pendingMove;
+      activity.run.pending = pendingConfig + n.conflict + n.review + n.missing + n.pendingDelete + n.pendingTrash + n.pendingMove;
       this.logActivity(activity, 'ok');
       if (manual) new Notice(this.summary);
     } catch (err) {

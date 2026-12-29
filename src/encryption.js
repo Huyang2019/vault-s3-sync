@@ -1,4 +1,5 @@
 import { aessiv } from '@noble/ciphers/aes.js';
+import { CONFIG_PREFIX } from './config-schema.js';
 import { ENCRYPTED_PREFIX, PLUGIN_PREFIX, SWITCH_KEY, PLAIN_KEY, headerKey, headerSize, sha256 } from './s3.js';
 
 const manifestKey = ENCRYPTED_PREFIX + 'digests-v1';
@@ -208,7 +209,7 @@ class EncryptedRemote {
       }
       const path = this.path(key);
       const item = logical(entry, path);
-      if (key.startsWith(notes)) {
+      if (key.startsWith(notes) && !path.startsWith(CONFIG_PREFIX)) {
         const record = this.manifest?.get(path);
         if (record && record.etag === item.etag && record.size === item.size) item.digest = record.hash;
         this.files.set(path, item);
@@ -305,7 +306,7 @@ class EncryptedRemote {
       body.set(tail, main.byteLength);
     }
     const etag = await this.raw.put(key, body.buffer, physical(path, previous));
-    if (!path.startsWith(PLUGIN_PREFIX)) this.files.set(path, { etag, size: bytes.byteLength });
+    if (!path.startsWith(PLUGIN_PREFIX) && !path.startsWith(CONFIG_PREFIX)) this.files.set(path, { etag, size: bytes.byteLength });
     return etag;
   }
   async read(path, item, version) {

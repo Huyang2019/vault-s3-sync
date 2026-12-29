@@ -44,7 +44,7 @@ export async function openIndex(vaultId, scope) {
     await finish(tx);
     return new Map(keys.result.map((key, i) => [key[1], values.result[i]]));
   }
-  async function save(group, changes) {
+  async function save(group, changes, pending) {
     if (!changes.size) return;
     const tx = db.transaction('files', 'readwrite');
     const store = tx.objectStore('files');
@@ -53,6 +53,8 @@ export async function openIndex(vaultId, scope) {
         if (value === null) store.delete([group, path]);
         else store.put(value, [group, path]);
       }
+      // Replaced by the settled baseline only after both writes succeed.
+      if (pending) store.put({ pendingNote: pending.note }, [scope, pending.path]);
     } catch (error) {
       // A synchronous put/delete error does not abort already queued requests.
       tx.abort();
@@ -70,8 +72,8 @@ export async function openIndex(vaultId, scope) {
     },
     save: changes => save(scope, changes),
     history: path => load('history:' + JSON.stringify([scope, path])),
-    archive: (path, snapshot) => save('history:' + JSON.stringify([scope, path]),
-      new Map([[crypto.randomUUID(), { ...snapshot, time: Date.now() }]])),
+    archive: (path, snapshot, note) => save('history:' + JSON.stringify([scope, path]),
+      new Map([[crypto.randomUUID(), { ...snapshot, time: Date.now() }]]), note && { path, note }),
     loadDigests: () => load(digestGroup),
     saveDigests: changes => save(digestGroup, changes)
   };

@@ -1,3 +1,4 @@
+import { configGroups } from './config-schema.js';
 import { isHistoryPath, isCanvas, canvasSummary } from './history.js';
 import { mergedText } from './merge.js';
 import { Notice, PluginSettingTab, Setting } from 'obsidian';
@@ -22,10 +23,10 @@ export function confirmSwitch(plugin, { raw, encrypt, pending, source, skipped =
         const items = [...source].filter(([path]) => !skipped.has(path));
         const size = items.reduce((sum, [, item]) => sum + item.size, 0);
         el.createEl('p', { text: raw.root + '/' + raw.prefix });
-        el.createEl('p', { text: `待处理 ${items.length} 个云端文件，共 ${(size / MIB).toFixed(2)} MiB。包含仅在云端的文件、按本机规则排除的文件和插件包。` });
+        el.createEl('p', { text: `待处理 ${items.length} 个云端文件，共 ${(size / MIB).toFixed(2)} MiB。包含仅在云端的文件、按本机规则排除的文件、插件包和已同步的设置。` });
         if (skipped.size) el.createEl('p', { text: '自动跳过 ' + skipped.size + ' 个超限文件。' +
           (encrypt ? '这些文件的路径和内容仍以明文保存在云端。' : '这些文件仍为密文，再次开启加密时需使用原密码。') });
-        if (!encrypt) el.createEl('p', { text: '关闭加密后，存储服务可读取文件路径、正文、附件和插件包。' });
+        if (!encrypt) el.createEl('p', { text: '关闭加密后，存储服务可读取文件路径、正文、附件、插件包和已同步的设置。' });
         el.createEl('p', { text: '请先备份并暂停其他设备同步。同名冲突会留到最后集中处理。每个目标文件回读校验一致后，才清理对应的云端原件。本地文件和云端历史版本保持不变。中断后请在本机继续。' });
         const list = el.createDiv();
         Object.assign(list.style, { maxHeight: '32vh', overflow: 'auto', overflowWrap: 'anywhere' });
@@ -93,7 +94,7 @@ class SwitchConflictPanel extends SyncModal {
     this.setTitle('迁移冲突 · ' + conflicts.length + ' 项');
     const el = this.contentEl, choices = new Map(), drafts = new Map();
     const target = encrypt ? '加密' : '明文';
-    el.createEl('p', { text: '无冲突文件已处理。保留两个版本时，' + target + '版沿用原名，另一份在原目录另存。采用单一版本或手动合并时，原件会按需存入「云笺迁移备份」。插件包副本也放入该目录。所有副本均按' + target + '模式保存。' });
+    el.createEl('p', { text: '无冲突文件已处理。保留两个版本时，' + target + '版沿用原名，另一份在原目录另存。采用单一版本或手动合并时，原件会按需存入「云笺迁移备份」。插件包副本也放入该目录，设置副本仅保存在云端设置目录。所有副本均按' + target + '模式保存。' });
     const summary = new Setting(el);
     let confirm, query = '', matches, batch = 'both';
     const refresh = () => {
@@ -182,6 +183,71 @@ export function resolveSwitchConflicts(plugin, details) {
     plugin.dialog = new SwitchConflictPanel(plugin, details, resolve);
     plugin.dialog.open();
   });
+}
+
+export class ConfigPicker extends SyncModal {
+  constructor(plugin, selection, catalog, save) {
+    super(plugin.app);
+    Object.assign(this, { plugin, selection, catalog, save });
+  }
+  onOpen() {
+    this.setTitle('Obsidian 设置同步');
+    const root = this.contentEl;
+    const toggles = new Map();
+    const refresh = () => {
+      const { enabled, ids } = this.selection;
+      master.setDesc((enabled ? '已开启' : '已关闭') + ' · 已选 ' + ids.length + ' 项，选择自动保存');
+      this.toggle.setValue(enabled);
+      this.preview.setDisabled(!enabled || !ids.length);
+      for (const [id, t] of toggles) t.setValue(ids.includes(id));
+    };
+    const change = (enabled, ids) => {
+      try {
+        this.save({ enabled, ids });
+        this.selection = { enabled, ids };
+      } catch (error) { new Notice('未能自动保存 · ' + error.message); }
+      refresh();
+    };
+    const master = new Setting(root).setName('启用设置同步').addToggle(t => {
+      this.toggle = t.onChange(value => change(value, this.selection.ids));
+    });
+    root.createEl('p', { text: '请在电脑和手机上勾选相同项目。所选设置随笔记同步，窗口布局、云笺配置和密钥留在本机。' });
+    const actions = new Setting(root).addButton(b => b.setButtonText('完成').onClick(() => this.close()))
+      .addButton(b => { this.preview = b.setCta().setButtonText('只预览所选设置').onClick(() => {
+        this.close();
+        this.plugin.app.setting?.close();
+        this.plugin.run(true, 'settings');
+      }); });
+    decorate(actions, 'yj-actions');
+    const add = (id, name, desc, blocked) => {
+      new Setting(root).setName(name).setDesc(blocked || desc).addToggle(t => {
+        toggles.set(id, t);
+        const disable = () => t.setDisabled(Boolean(blocked && !this.selection.ids.includes(id)));
+        disable();
+        t.onChange(checked => {
+          const ids = new Set(this.selection.ids);
+          if (checked && !blocked) ids.add(id);
+          else ids.delete(id);
+          change(checked || this.selection.enabled, [...ids]);
+          disable();
+        });
+      });
+    };
+    for (const group of configGroups) add(...group);
+    root.createEl('h3', { text: '第三方插件设置' });
+    const { items, warning } = this.catalog;
+    if (warning || !items.length) root.createEl('p', { text: warning || '本机暂无可选插件。' });
+    if (items.length) {
+      root.createEl('p', { cls: 'yj-alert', text: '仅勾选可信插件。整个 data.json 可能包含私人数据或凭据，检测无法覆盖所有格式。' +
+        (this.plugin.settings.encryptionId ? '' : '当前为明文同步。') });
+      for (const item of items) add(item.id, item.name, item.desc, item.blocked);
+    }
+    refresh();
+  }
+  onClose() {
+    if (this.plugin.browserPage === this) this.plugin.browserPage = null;
+    this.contentEl.empty();
+  }
 }
 
 export class PluginPicker extends SyncModal {
@@ -415,12 +481,11 @@ export class SyncSettings extends PluginSettingTab {
       lock.setDesc(pending ? '常规同步已暂停。请在本机继续切换为' + (pending.encrypt ? '端到端加密' : '明文同步') + '，已完成的文件无需重传。' :
         encryption.enabled ? (!setupKey ?
         (unlocking ? '填写原加密密码后保存。' : '已开启，新增同步文件将加密。') :
-        '填写密码并保存，可在当前目录加密文件名、笔记、附件和插件包。已有明文时会先显示迁移清单。') :
+        '填写密码并保存，可加密文件名、笔记、附件、插件包和所选设置。已有明文时会先显示迁移清单。') :
         (saved ? '保存并确认后，当前目录将转为明文同步。' : '未开启。开启后请填写密码并保存。'));
     };
     refreshLock();
     checkMigration();
-    let quickPreview;
     const dirty = () => encryption.enabled !== Boolean(plugin.settings.encryptionId) ||
       Boolean(encryption.password || encryption.confirmation) ||
       Object.keys(draft).some(k => draft[k] !== plugin.settings[k]) ||
@@ -428,31 +493,44 @@ export class SyncSettings extends PluginSettingTab {
     const closeForPreview = () => {
       if (this.page === el && !dirty()) this.app.setting?.close();
     };
-    const packages = new Setting(el).setName('插件同步')
-      .addButton(b => b.setButtonText('选择插件').onClick(() => {
-        if (pending || dirty()) return new Notice(pending ? '请先完成加密模式切换。' : '请先点顶部的「保存并预览」。');
-        plugin.pickPlugins(refreshPlugins);
-      }))
-      .addButton(b => {
-        quickPreview = b.setButtonText('同步已选插件').onClick(async () => {
-          if (pending || dirty()) return new Notice(pending ? '请先完成加密模式切换。' : '请先点顶部的「保存并预览」。');
-          b.setDisabled(true).setButtonText('正在检查…');
-          try {
-            await plugin.run(true, true, closeForPreview);
-          } finally {
-            b.setButtonText('同步已选插件');
-            if (this.page === el) refreshPlugins();
-          }
+    const syncPicker = (title, type, glyph, mode, selection, pick, describe) => {
+      const checkSaved = () => {
+        if (!pending && !dirty()) return true;
+        new Notice(pending ? '请先完成加密模式切换。' : '请先点顶部的「保存并预览」。');
+        return false;
+      };
+      let quickPreview;
+      const label = '同步已选' + type;
+      const row = new Setting(el).setName(title)
+        .addButton(b => b.setButtonText('选择' + type).onClick(() => { if (checkSaved()) pick(update); }))
+        .addButton(b => {
+          quickPreview = b.setButtonText(label).onClick(async () => {
+            if (!checkSaved()) return;
+            b.setDisabled(true).setButtonText('正在检查…');
+            try { await plugin.run(true, mode, closeForPreview); }
+            finally {
+              b.setButtonText(label);
+              if (this.page === el) update();
+            }
+          });
         });
-      });
-    decorate(packages, 'yj-packages', 'blocks');
-    const refreshPlugins = () => {
-      const selection = plugin.pluginSelection?.();
-      quickPreview.setDisabled(!selection?.enabled || !selection.ids.length);
-      packages.setDesc(!selection?.enabled ? '已关闭。选择插件后可随笔记同步。' :
-        selection.ids.length ? '已选 ' + selection.ids.length + ' 个，随笔记同步，高版本优先。' : '已开启，请选择要同步的插件。');
+      decorate(row, 'yj-packages', glyph);
+      const update = () => {
+        const selected = selection();
+        quickPreview.setDisabled(!selected?.enabled || !selected.ids.length);
+        row.setDesc(describe(selected));
+      };
+      update();
+      return update;
     };
-    refreshPlugins();
+    const refreshPlugins = syncPicker('插件同步', '插件', 'blocks', true,
+      () => plugin.pluginSelection?.(), update => plugin.pickPlugins(update),
+      selection => !selection?.enabled ? '已关闭。选择插件后可随笔记同步。' :
+        selection.ids.length ? '已选 ' + selection.ids.length + ' 个，随笔记同步，高版本优先。' : '已开启，请选择要同步的插件。');
+    const refreshConfig = syncPicker('Obsidian 设置同步', '设置', 'sliders-horizontal', 'settings',
+      () => plugin.configSelection?.(), update => plugin.pickConfig(update),
+      selection => !selection?.enabled ? '已关闭。可按需同步编辑器、外观和插件设置等。' :
+        selection.ids.length ? '已选 ' + selection.ids.length + ' 项，随笔记同步。' : '已开启，请选择要同步的设置。');
 
     const limitsRequested = Boolean(plugin.openLimits);
     plugin.openLimits = false;
@@ -478,6 +556,7 @@ export class SyncSettings extends PluginSettingTab {
       syncStatus.setText(configured ? bindCounts((plugin.summary || '').replace(/^云笺 · /, '')) : '');
       summaries.forEach(update => update());
       refreshPlugins();
+      refreshConfig();
     };
     const connection = () => section('存储连接与密钥', 'server', s =>
       s.bucket ? s.bucket + ' · 测试连接与管理凭据' : '填写存储桶、服务地址和密钥', setup && !limitsRequested);

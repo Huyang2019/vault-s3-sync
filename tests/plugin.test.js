@@ -5,6 +5,8 @@ import { runInNewContext } from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { destination, sha256, PLUGIN_PREFIX, ENCRYPTED_PREFIX, SWITCH_KEY, PLAIN_KEY, headerKey, headerSize } from '../src/s3.js';
+import { CONFIG_PREFIX } from '../src/config-schema.js';
+import { saveConfigSelection } from '../src/config-sync.js';
 import { saveSelection } from '../src/plugins.js';
 import { setupEncryption } from '../src/encryption.js';
 import { SyncProgress, SyncCancelled } from '../src/progress.js';
@@ -66,7 +68,14 @@ async function harness(settings, ready = true, mobile = false) {
       if (app.indexes && !app.indexes.has(scope)) app.indexes.set(scope, new Map());
       const records = app.indexes?.get(scope);
       return {
-        load: () => new Map(records ?? app.baseline), loadDigests: () => new Map(), saveDigests() {},
+        load: () => new Map(records ?? app.baseline), loadDigests: () => new Map(app.digests),
+        saveDigests(changes) {
+          app.digests ??= new Map();
+          for (const [path, value] of changes) {
+            if (value === null) app.digests.delete(path);
+            else app.digests.set(path, value);
+          }
+        },
         save(changes) {
           if (records) for (const [path, value] of changes) {
             if (value === null) records.delete(path);
@@ -76,7 +85,7 @@ async function harness(settings, ready = true, mobile = false) {
         clear() { records?.clear(); }, close() { app.onIndexClose?.(); }
       };
     } },
-    './ui.js': { SyncSettings: class {}, PluginPicker: ui.PluginPicker, confirmSwitch: () => Boolean(app.approveSwitch),
+    './ui.js': { SyncSettings: class {}, PluginPicker: ui.PluginPicker, ConfigPicker: ui.ConfigPicker, confirmSwitch: () => Boolean(app.approveSwitch),
       resolveSwitchConflicts: (_plugin, details) => app.resolveSwitch?.(details), preview: (...args) => {
       if (app.preview) return app.preview(...args);
       return app.cancelPreview ? null : new Promise(resolve => { app.confirm = resolve; });
@@ -336,6 +345,31 @@ test('增量检查监听编辑，完整检查命令可立即绕过本轮缓存',
   plugin.unload();
 });
 
+test('手机漏收同大小同时间的编辑，完整检查命令重读正文并更新缓存，取消预览不上传', async () => {
+  const { plugin, app, file, data } = await harness({}, true, true);
+  app.ready();
+  const path = '笔记.md', etag = '"v1"';
+  Object.assign(file, { path, stat: { size: 2, mtime: 100, ctime: 50 } });
+  app.baseline = [[path, { hash: await sha256(data), etag }]];
+  let body = data, reads = 0;
+  const previews = [];
+  app.preview = (_, rows) => { previews.push(rows[0]?.action); return null; };
+  app.vault.getFiles = () => [file];
+  app.vault.readBinary = () => { reads++; return body; };
+  plugin.client = () => ({ scope: 'test', list: () => new Map([[path, { size: 2, etag }]]), put: assert.fail });
+  const preview = plugin.commands.get('preview-sync');
+  await preview();
+  body = new Uint8Array([8, 9]).buffer;
+  await preview();
+  assert.equal(reads, 1);
+  await plugin.commands.get('full-preview-sync')();
+  await preview();
+  assert.deepEqual(previews, ['same', undefined, 'up', 'up']);
+  assert.equal(reads, 2);
+  assert.equal(app.digests.get(path).hash, await sha256(body));
+  plugin.unload();
+});
+
 test('保存并预览仅在两端一致时跳过预览，支持空库、首次核对和增量检查', async () => {
   const { app, plugin, file, data } = await harness({}, false, true);
   app.ready();
@@ -530,7 +564,7 @@ test('手机自动同步不安装缺少的插件，插件上传失败不阻塞�
   plugin.unload();
 });
 
-for (const encrypted of [false, true]) test((encrypted ? '加密' : '普通') + '同步的插件预览与自动执行一致，电脑和手机双向升级不重复传输', async () => {
+async function pairedDevices(encrypted) {
   const pc = await harness({}, false), phone = await harness({}, false, true);
   const cloud = new Map(), entries = new Map(), writes = [], secrets = new Map();
   const list = (_, prefix = '') => new Map([...entries].filter(([key]) => key.startsWith(prefix)));
@@ -549,6 +583,11 @@ for (const encrypted of [false, true]) test((encrypted ? '加密' : '普通') + 
   const storage = { getSecret: k => secrets.get(k), setSecret: (k, v) => secrets.set(k, v) };
   const password = 'isolated sync test';
   const encryptionId = encrypted ? await setupEncryption(raw, storage, password, password) : undefined;
+  return { pc, phone, cloud, entries, writes, raw, storage, encryptionId };
+}
+
+for (const encrypted of [false, true]) test((encrypted ? '加密' : '普通') + '同步的插件预览与自动执行一致，电脑和手机双向升级不重复传输', async () => {
+  const { pc, phone, cloud, entries, writes, raw, storage, encryptionId } = await pairedDevices(encrypted);
   const path = '.custom/plugins/demo/', note = '笔记.md';
   for (const d of [pc, phone]) {
     const { app, plugin, file } = d;
@@ -872,4 +911,137 @@ test('同一目标保留同步摘要，切换存储目标后不再显示旧结�
   await plugin.configure({ ...plugin.settings, prefix: 'other' }, plugin.secrets(), {});
   assert.equal(plugin.summary, '');
   assert.equal(app.loadLocalStorage('vault-s3-sync-summary'), '');
+});
+
+for (const encrypted of [false, true]) test((encrypted ? '加密' : '普通') + '设置单独预览和随笔记同步，桌面手机双向变更、冲突、取消与范围隔离', async () => {
+  const { pc, phone, cloud, entries, writes, raw, storage, encryptionId } = await pairedDevices(encrypted);
+  const ids = ['editor', 'links', 'appearance', 'hotkeys', 'core', 'plugin:demo'];
+  const desktop = {
+    'app.json': { showLineNumber: true, tabSize: 4, promptDelete: true, attachmentFolderPath: '私人附件', showInlineTitle: false, ignored: '设备专属' },
+    'appearance.json': { cssTheme: 'Sea', baseFontSize: 17, translucency: true },
+    'daily-notes.json': { folder: '私密日记', template: '日记模板' },
+    'hotkeys.json': { bold: [{ modifiers: ['Mod'], key: 'B' }], 'yunjian-vault-sync:preview-sync': [] },
+    'plugins/demo/data.json': { color: 'blue' },
+    'workspace.json': { open: true }, 'plugins/yunjian-vault-sync/data.json': { secret: '不要上传' }
+  };
+  const mobile = {
+    'app.json': { showLineNumber: false, promptDelete: false, mobileOnly: 77 },
+    'appearance.json': { translucency: false }, 'workspace-mobile.json': { opened: 'local' },
+    'hotkeys.json': { 'yunjian-vault-sync:preview-sync': [{ modifiers: [], key: 'M' }] }
+  };
+  for (const d of [pc, phone]) {
+    const { app, plugin, file } = d;
+    app.indexes = new Map();
+    app.secretStorage = storage;
+    plugin.settings.encryptionId = encryptionId;
+    const target = destination(plugin.settings);
+    plugin.client = () => ({ ...raw, ...target });
+    const root = d === pc ? '.custom/' : '.obsidian/';
+    plugin.local.configDir = root.slice(0, -1);
+    app.vault.getFiles = () => file.path ? [file] : [];
+    const files = d.files = new Map();
+    const folders = new Set([root + 'plugins']);
+    const put = d.put = (key, value) => files.set(root + key, JSON.stringify(value));
+    d.get = key => JSON.parse(files.get(root + key));
+    for (const [key, value] of Object.entries(d === pc ? desktop : mobile)) put(key, value);
+    put('plugins/demo/manifest.json', { name: '示例', id: 'demo', version: '1' });
+    app.vault.adapter = {
+      exists: path => files.has(path) || folders.has(path), mkdir: path => folders.add(path),
+      list: () => ({ folders: [root + 'plugins/demo', root + 'plugins/yunjian-vault-sync'] }),
+      stat: key => files.has(key) && { type: 'file', size: files.get(key).length },
+      read: key => files.get(key), write: (key, value) => files.set(key, value),
+      process: (key, fn) => files.set(key, fn(files.get(key)))
+    };
+    app.preview = (_app, rows, _target, _plugin, stats) => {
+      d.preview = Object.fromEntries(stats.configs.map(row => [row.id, row.choice]));
+      d.notes = Array.from(rows, row => row.action);
+      for (const row of stats.configs) if (d.resolve?.[row.id]) row.choice = d.resolve[row.id];
+      return d.confirm ? {} : null;
+    };
+    app.ready();
+    d.scope = target.scope;
+    await plugin.pickConfig();
+    assert.equal(plugin.browserPage.catalog.items.length, 1);
+    assert.equal(plugin.browserPage.preview.disabled, true);
+    plugin.browserPage.close();
+    d.select = ids => saveConfigSelection(app, target.scope, { enabled: true, ids });
+    d.select(d === pc ? ids : ids.filter(id => id !== 'links'));
+  }
+  const count = writes.length;
+  await pc.app.vault.createBinary('笔记.md', pc.data);
+  await pc.plugin.run(true, 'settings');
+  assert.deepEqual(pc.notes, []);
+  assert.deepEqual(pc.preview, { editor: 'up', links: 'up', titles: 'up', appearance: 'up', 'daily-notes': 'up', hotkeys: 'up', 'plugin-demo': 'up' });
+  assert.equal(writes.length, count);
+  pc.confirm = true;
+  await pc.plugin.run(true, 'settings');
+  assert.equal(writes.length, count + 7, pc.plugin.summary);
+  assert.equal(pc.app.loadLocalStorage('vault-s3-sync-ready-' + pc.scope), undefined);
+  for (const [path, bytes] of cloud) {
+    assert.doesNotMatch(new TextDecoder().decode(bytes), /设备专属|不要上传|translucency|yunjian-vault-sync/);
+    if (encrypted) {
+      assert.ok(path.startsWith(ENCRYPTED_PREFIX) && !path.includes('editor'));
+      assert.doesNotMatch(new TextDecoder().decode(bytes), /showLineNumber|私人附件|私密日记/);
+    } else assert.ok(path.startsWith(CONFIG_PREFIX));
+  }
+  await pc.plugin.run(true);
+  assert.deepEqual(pc.preview, {});
+  assert.deepEqual(pc.notes, ['up']);
+  await phone.plugin.run(true);
+  assert.deepEqual(phone.preview, { editor: 'skip', titles: 'down', appearance: 'down', 'daily-notes': 'down', hotkeys: 'down', 'plugin-demo': 'down' });
+  assert.deepEqual(phone.get('app.json'), mobile['app.json']);
+  assert.equal(phone.file.path, undefined);
+  phone.resolve = { editor: 'down' };
+  phone.confirm = true;
+  await phone.plugin.run(true);
+  phone.resolve = null;
+  assert.equal(phone.file.path, '笔记.md', phone.plugin.summary);
+  assert.deepEqual(phone.get('app.json'), { showLineNumber: true, tabSize: 4, showInlineTitle: false, promptDelete: false, mobileOnly: 77 });
+  assert.deepEqual(phone.get('appearance.json'), { cssTheme: 'Sea', baseFontSize: 17, translucency: false });
+  assert.deepEqual(phone.get('plugins/demo/data.json'), { color: 'blue' });
+  assert.deepEqual(phone.get('hotkeys.json'), { ...mobile['hotkeys.json'], bold: desktop['hotkeys.json'].bold });
+  assert.deepEqual(phone.get('daily-notes.json'), desktop['daily-notes.json']);
+  assert.deepEqual(phone.get('workspace-mobile.json'), mobile['workspace-mobile.json']);
+  assert.ok([...phone.files.keys()].some(k => k.startsWith('.obsidian/yunjian-settings-backups/editor-local-')));
+  assert.ok([...phone.app.indexes.get(phone.scope).keys()].every(k => !k.startsWith(CONFIG_PREFIX)));
+  const before = writes.length;
+  await pc.plugin.run(false);
+  await phone.plugin.run(false);
+  assert.equal(writes.length, before);
+  phone.put('app.json', { ...phone.get('app.json'), tabSize: 2 });
+  await phone.plugin.run(false);
+  assert.equal(writes.length, before + 1, phone.plugin.summary);
+  pc.confirm = false;
+  await pc.plugin.run(true);
+  assert.deepEqual(pc.preview, { editor: 'down' });
+  assert.equal(pc.get('app.json').tabSize, 4);
+  await pc.plugin.run(false);
+  assert.deepEqual(pc.get('app.json'), { ...desktop['app.json'], tabSize: 2 });
+  pc.put('app.json', { ...pc.get('app.json'), tabSize: 5 });
+  phone.put('app.json', { ...phone.get('app.json'), tabSize: 3 });
+  await pc.plugin.run(false);
+  await phone.plugin.run(false);
+  assert.equal(phone.get('app.json').tabSize, 3);
+  assert.equal(writes.length, before + 2);
+  await phone.plugin.run(true, 'settings');
+  assert.deepEqual(phone.preview, { editor: 'skip' });
+  phone.resolve = { editor: 'up' };
+  await phone.plugin.run(true, 'settings');
+  await pc.plugin.run(false);
+  assert.equal(pc.get('app.json').tabSize, 3);
+  await phone.plugin.run(false);
+  assert.equal(writes.length, before + 3);
+  // A missing cloud object must not cause a local removal or silent reupload.
+  const key = writes.at(-1);
+  entries.delete(key);
+  cloud.delete(key);
+  await pc.plugin.run(false);
+  assert.equal(pc.get('app.json').tabSize, 3);
+  assert.equal(writes.length, before + 3);
+  saveConfigSelection(pc.app, pc.scope, { enabled: false, ids });
+  await pc.plugin.run(true);
+  assert.deepEqual(pc.preview, {});
+  assert.deepEqual(pc.get('workspace.json'), desktop['workspace.json']);
+  pc.plugin.unload();
+  phone.plugin.unload();
 });

@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import 'fake-indexeddb/auto';
+import { openIndex } from '../src/state.js';
 import { DOMParser } from '@xmldom/xmldom';
 import { S3, sha256, destination, PLUGIN_PREFIX, ENCRYPTED_PREFIX, SWITCH_KEY, PLAIN_KEY } from '../src/s3.js';
 import { openRemote, setupEncryption, headerKey, manifestKey, objects } from '../src/encryption.js';
@@ -7,7 +9,7 @@ import { hasLegacyPlaintext, planSwitch, runSwitch } from '../src/migration.js';
 import { planSync, applyPlan } from '../src/sync.js';
 import { ScanSession } from '../src/scan.js';
 import { DigestCache, digestBytes } from '../src/digests.js';
-import { prepareMerge, mergedText } from '../src/merge.js';
+import { prepareMerge, mergedText, commitNote } from '../src/merge.js';
 import { restoreDeletedNote } from '../src/recycle.js';
 import { ui } from './ui-harness.js';
 
@@ -439,6 +441,74 @@ async function sync(local, remote, baseline = new Map(), options = {}) {
   return { rows, counts, cache, baseline };
 }
 
+for (const encrypted of [false, true]) for (const merge of [false, true]) {
+  test((encrypted ? '加密' : '明文') + (merge ? '合并' : '恢复') + '只写成云端时，重启核对原稿再补写，不重复上传', async t => {
+    const env = await fixture(encrypted);
+    const remote = env.remote || env.raw;
+    env.raw.getOssCrc64 = () => null;
+    const vault = crypto.randomUUID();
+    let index = await openIndex(vault, remote.scope);
+    t.after(() => index.close());
+    const files = new Map([[note, data('A\nB')]]), local = device(files);
+    const { baseline } = await sync(local, remote);
+    await index.save(baseline);
+    const before = data('local\nB');
+    files.set(note, before);
+    local.write = () => { throw Error('磁盘已满'); };
+    const entry = (await remote.list(null, '')).get(note);
+    if (merge) {
+      await remote.put(note, data('A\nold'), entry);
+      const rows = await planSync(local, remote, baseline);
+      assert.equal(rows[0].action, 'merge');
+      await assert.rejects(applyPlan(rows, local, remote, baseline, index.save, noop,
+        { archive: index.archive, manual: false }), /磁盘已满/);
+    } else {
+      await assert.rejects(commitNote({ path: note, text: 'A\nold', hash: await sha256(before),
+        size: before.byteLength, entry }, local, remote, index.archive, noop, 1024), /磁盘已满/);
+    }
+    index.close();
+    index = await openIndex(vault, remote.scope);
+    const resumed = await index.load();
+    const versions = env.history.get(encrypted ? remote.key(note) : note);
+    const count = versions.length;
+    assert.equal([...(await index.history(note)).values()][0].text, 'local\nB');
+    const result = data(merge ? 'local\nold' : 'A\nold');
+    const preview = await planSync(local, remote, resumed, noop, undefined, { manual: true });
+    assert.equal(preview[0].action, 'down');
+    assert.deepEqual(files.get(note), before);
+    const originalGet = remote.get;
+    remote.get = () => { throw Error('403'); };
+    const unavailable = await planSync(local, remote, resumed);
+    assert.equal(unavailable[0].action, 'skip');
+    assert.match(unavailable[0].reason, /403/);
+    remote.get = assert.fail;
+    files.set(note, data('newer\nB'));
+    const changed = await planSync(local, remote, resumed);
+    assert.equal(changed[0].action, 'review');
+    await applyPlan(changed, local, remote, resumed, index.save, noop, { manual: false });
+    assert.equal(text(files.get(note)), 'newer\nB');
+    files.set(note, before);
+    remote.get = () => data('新云端稿');
+    await assert.rejects(applyPlan(preview, local, remote, resumed, index.save), /云端.*变/);
+    assert.equal((await planSync(local, remote, resumed))[0].action, 'review');
+    remote.get = originalGet;
+    files.set(note, result);
+    assert.equal((await planSync(local, remote, resumed))[0].action, 'same');
+    files.set(note, before);
+    local.write = async (path, body, hash) => {
+      assert.equal(hash, await sha256(files.get(path)));
+      files.set(path, body);
+    };
+    const retry = await planSync(local, remote, resumed);
+    const counts = await applyPlan(retry, local, remote, resumed, index.save, noop, { manual: false });
+    assert.equal(counts.down, 1);
+    assert.deepEqual(files.get(note), result);
+    assert.deepEqual((await index.load()).get(note), { hash: await sha256(result), etag: versions[0].etag });
+    assert.equal((await planSync(local, remote, resumed))[0].action, 'same');
+    assert.equal(env.history.get(encrypted ? remote.key(note) : note).length, count);
+  });
+}
+
 for (const encrypted of [false, true]) test((encrypted ? '加密' : '明文') + '改名保护贯穿电脑、云端、手机和预览确认', async () => {
   const env = await fixture(encrypted);
   const remote = env.remote || env.raw;
@@ -586,6 +656,56 @@ test('加密与明文手动预览对未核实的同名文件提供相同操作�
   assert.equal(result.verify, 1);
   assert.equal(base.get(note).hash, await sha256(bytes));
   assert.ok(reads.includes(remote.key(note)));
+});
+
+test('加密 OSS 缺摘要时已读到的两端原始字节相同，仅更新旧基线，混合换行不改写', async () => {
+  const old = data('a\nb\nc'), body = data('A\r\nb\nC');
+  for (const manual of [true, false]) {
+    const { remote, raw, stored, id, history } = await fixture();
+    const etag = await remote.put(note, old);
+    const current = await remote.put(note, body, (await remote.list()).get(note));
+    const key = remote.key(note);
+    const reader = await openRemote(raw, stored, id);
+    const baseline = new Map([[note, { hash: await sha256(old), etag }]]);
+    const other = device(new Map([[note, data('a\r\nB\nc')]]));
+    assert.equal((await planSync(other, reader, baseline))[0].action, 'merge');
+    const local = device(new Map([[note, body]]), manual);
+    const rows = await planSync(local, reader, baseline, noop, undefined, { manual });
+    assert.equal(rows[0].entry.digest, undefined);
+    assert.equal(rows[0].action, 'same');
+    const result = await applyPlan(rows, local, reader, baseline, noop, noop, { manual, archive: assert.fail });
+    assert.equal(result.merge + result.up + result.down, 0);
+    assert.deepEqual(baseline.get(note), { hash: await sha256(body), etag: current });
+    assert.deepEqual(await reader.get(note, rows[0].entry), body);
+    assert.equal(history.get(key).length, 2);
+    assert.equal((await reader.list()).get(note).digest, await sha256(body));
+  }
+});
+
+test('普通 S3 加密文件缺少新摘要、两端都变时可只核对，预览和后台不额外下载', async () => {
+  const initial = data('old'), body = data('new');
+  for (const same of [true, false]) {
+    const { remote, raw, stored, id, history, reads } = await fixture();
+    raw.oss = false;
+    const etag = await remote.put(note, initial);
+    const current = await remote.put(note, body, (await remote.list()).get(note));
+    const reader = await openRemote(raw, stored, id);
+    const baseline = new Map([[note, { hash: await sha256(initial), etag }]]);
+    const local = device(new Map([[note, same ? body : data('xyz')]]));
+    reads.length = 0;
+    const auto = await planSync(local, reader, baseline, noop, undefined, { manual: false });
+    await applyPlan(auto, local, reader, baseline, noop, noop, { manual: false });
+    const rows = await planSync(local, reader, baseline, noop, undefined, { manual: true });
+    assert.equal(rows[0].entry.digest, undefined);
+    assert.equal(rows[0].action, 'review');
+    assert.ok(!reads.includes(remote.key(note)));
+    rows[0].choice = 'verify';
+    const counts = await applyPlan(rows, local, reader, baseline, noop);
+    assert.equal(counts.verify, 1);
+    assert.equal(counts.conflict, Number(!same));
+    assert.equal(baseline.get(note).etag, same ? current : etag);
+    assert.equal(history.get(remote.key(note)).length, 2);
+  }
 });
 
 test('旧库从原设备已确认记录补建，不回下载也不重传；手机无清单时首次同大小默认待核对', async () => {
@@ -1283,4 +1403,41 @@ test('保留两份时避开同名目录，副本写入后丢失回执，继续�
   assert.equal(list.size, 3);
   assert.equal(text(await remote.get(backup, list.get(backup))), 'A');
   assert.ok(latest('原件.md').deleted);
+});
+
+test('设置对象参与明文与加密双向迁移，不进入笔记清单，原始 Obsidian 目录仍排除', async () => {
+  const env = await fixture(false);
+  const path = '.vault-s3-sync/settings-v1/editor.json', bytes = data('{"showLineNumber":true}');
+  env.raw.put(path, bytes);
+  env.raw.put('.obsidian/app.json', data('{"ignored":true}'));
+  const first = migrationTest(env, true);
+  assert.deepEqual([...(await first.preview()).source.keys()], [path]);
+  const { id } = await first.run();
+  const secure = await openRemote(env.raw, env.stored, id);
+  assert.ok(env.latest(path).deleted);
+  const list = await secure.list();
+  assert.deepEqual(await secure.get(path, list.get(path)), bytes);
+  assert.equal(secure.files.has(path), false);
+  env.pending = null;
+  assert.equal((await migrationTest(env, false, id).run()).count, 1);
+  assert.deepEqual(env.latest(path).bytes, bytes);
+  assert.equal(text(env.latest('.obsidian/app.json').bytes), '{"ignored":true}');
+});
+
+test('迁移时的设置冲突副本保留在专属目录，不作为笔记下载或覆盖当前设置', async () => {
+  const env = await fixture();
+  const prefix = '.vault-s3-sync/settings-v1/', key = prefix + 'editor.json';
+  env.raw.put(key, data('{"showLineNumber":true}'));
+  await env.remote.put(key, data('{"showLineNumber":false}'));
+  const migration = migrationTest(env, true);
+  migration.hooks.resolveConflicts = () => new Map([[key, { choice: 'both' }]]);
+  assert.equal((await migration.run()).count, 1);
+  const list = await env.remote.list();
+  const copy = [...list.keys()].find(k => k.startsWith(prefix + 'backup-'));
+  assert.equal(list.size, 2);
+  assert.ok(copy);
+  assert.equal(text(await env.remote.get(copy, list.get(copy))), '{"showLineNumber":true}');
+  assert.equal(text(await env.remote.get(key, list.get(key))), '{"showLineNumber":false}');
+  const local = { files: () => new Map(), folders: () => [], normal: p => p };
+  assert.deepEqual(await planSync(local, env.remote, new Map()), []);
 });

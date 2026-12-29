@@ -129,6 +129,31 @@ test('大文件占位保留，设置或目标变化、过期、待删除、文�
   assert.equal(excluded.rows.find(r => r.path === '视频.mov').action, 'excluded');
 });
 
+test('手机增量缓存过期后分批重读笔记，完整检查仍遵守排除规则和大文件限制', async () => {
+  const { run, scan, local, files, stats, cloud, baseline } = fixture(90);
+  local.mobile = true;
+  const options = { uploadLimitMiB: 1, downloadLimitMiB: 1, excludedFolders: '隐私' };
+  for (const path of ['隐私/笔记.md', '大文件.md']) {
+    const size = path.startsWith('隐私') ? 2 : MIB + 1;
+    files.set(path, { path, stat: { size, mtime: 1, ctime: 1 }, stamp: 'untouched' });
+    cloud.set(path, { size, etag: 'large' });
+    baseline.set(path, { hash, etag: 'large' });
+  }
+  await run(options);
+  assert.equal(stats.reads, 0);
+  files.get('89.md').data = new Uint8Array([3, 4]).buffer;
+  scan.started -= 600001;
+  await run(options);
+  assert.ok(stats.reads > 0 && stats.reads < 90);
+  scan.started -= 600001;
+  const next = await run(options);
+  assert.equal(next.rows.find(r => r.path === '89.md').action, 'up');
+  const full = await run({ ...options, forceDigests: true });
+  assert.equal(full.cache.reads, 90);
+  assert.equal(full.rows.find(r => r.path === '大文件.md').action, 'skip');
+  assert.equal(full.rows.find(r => r.path.startsWith('隐私')).action, 'excluded');
+});
+
 test('检查期间收到的编辑不能被结尾的快照覆盖，改名只重新比对新旧路径', async () => {
   const { run, remote, scan, files } = fixture();
   remote.copy = () => {};

@@ -1029,3 +1029,68 @@ test('筛选外移除保留醒目提示，单项操作标记随选择更新', as
   page.close();
   assert.equal(await result, null);
 });
+
+test('设置选择即时保存、返回保留、保存失败回退，空列表和不可用项均可退出', () => {
+  const state = { enabled: false, ids: [] };
+  const plugin = { settings: {}, app: {}, run: (...args) => { plugin.ran = args; } };
+  const open = (items = []) => {
+    const dialog = new ui.ConfigPicker(plugin, { ...state }, { items }, next => {
+      if (plugin.busy) throw Error('正在同步');
+      Object.assign(state, next);
+    });
+    plugin.browserPage = dialog;
+    dialog.open();
+    return dialog;
+  };
+  const field = (dialog, name) => dialog.contentEl.children.find(c => c.name === name).fields[0];
+  const first = open();
+  assert.equal(first.preview.disabled, true);
+  assert.ok(first.contentEl.children.some(c => c.text?.includes('暂无可选插件')));
+  field(first, '编辑器').change(true);
+  assert.equal(first.toggle.value, true);
+  assert.equal(first.preview.disabled, false);
+  first.close();
+  assert.equal(plugin.browserPage, null);
+  assert.deepEqual([...state.ids], ['editor']);
+  const second = open([{ id: 'plugin:demo', name: '示例' }, { id: 'plugin:old', name: '旧版', blocked: '已停用' }]);
+  assert.equal(field(second, '编辑器').value, true);
+  assert.equal(field(second, '旧版').disabled, true);
+  plugin.busy = true;
+  field(second, '文件与链接').change(true);
+  assert.equal(field(second, '文件与链接').value, false);
+  assert.match(Notice.messages.at(-1).text, /正在同步/);
+  plugin.busy = false;
+  field(second, '示例').change(true);
+  second.toggle.change(false);
+  assert.equal(second.preview.disabled, true);
+  assert.deepEqual([...state.ids], ['editor', 'plugin:demo']);
+  second.toggle.change(true);
+  second.preview.click();
+  assert.deepEqual(plugin.ran, [true, 'settings']);
+});
+
+test('设置单独预览与混合预览都能选版，已跳过的异常设置无覆盖入口，取消不确认', async () => {
+  for (const settingsOnly of [true, false]) {
+    const configs = [
+      { name: '编辑器', reason: '首次同步', choice: 'skip', up: true, down: true },
+      { name: '日记', reason: '已跳过', choice: 'skip' }
+    ];
+    const plugin = { settings: {} };
+    const result = preview({}, [], 'test', plugin, { settingsOnly, configs, hits: 0, reads: 0 });
+    const page = plugin.dialog;
+    const row = name => page.contentEl.children.find(c => c.name === name);
+    assert.equal(row('日记').fields.length, 0);
+    assert.equal(page.execute.text, '确认完成');
+    assert.match(summaryText(page.summary), /设置跳过 2/);
+    const choice = row('编辑器').fields[0];
+    assert.deepEqual(choice.options, ['skip', 'up', 'down']);
+    choice.change('down');
+    assert.equal(page.execute.text, '执行同步');
+    assert.equal(configs[0].choice, 'down');
+    assert.match(summaryText(page.summary), /设置下载 1/);
+    choice.change('up');
+    assert.match(summaryText(page.summary), /设置上传 1/);
+    page.close();
+    assert.equal(await result, null);
+  }
+});

@@ -107,6 +107,10 @@ export async function prepareMerge(row, base, file, local, remote, limit, active
   const data = await local.read(path, file.size);
   if (await sha256(data) !== row.hash) throw Error('本地笔记已变更。');
   const cloud = await remote.readVersion(path, current);
+  // Avoid normalizing mixed line endings when only the encrypted ETag changed.
+  if (remote.encrypted && !entry.digest && data.byteLength === cloud.byteLength && await sha256(cloud) === row.hash) {
+    return null;
+  }
   const newer = file.mtime > current.modified ? 'local' : 'cloud';
   const plan = mergeNotes(noteText(original), noteText(data), noteText(cloud), newer);
   if (plan.conflicts && (!Number.isFinite(file.mtime) || !Number.isFinite(current.modified))) throw Error('无法判断新旧。');
@@ -121,7 +125,9 @@ export async function commitNote({ path, text, hash, size, entry, plan }, local,
   const before = await local.read(path, size);
   if (await sha256(before) !== hash) throw Error('本地笔记已变化，请重新打开。');
   const result = await sha256(bytes);
-  await archive(path, { text: noteText(before), result, plan: plan?.conflicts ? plan : undefined });
+  // Persist the intended result with the draft before either endpoint changes.
+  await archive(path, { text: noteText(before), result, plan: plan?.conflicts ? plan : undefined },
+    { before: hash, result, size: bytes.byteLength, operation: plan ? '合并' : '恢复' });
   active();
   const etag = await remote.put(path, bytes, entry);
   active();
