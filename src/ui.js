@@ -357,9 +357,73 @@ export class PluginPicker extends SyncModal {
   }
 }
 
+function lanSettings(group, lan, refresh) {
+  let toggle, code, input, field, pair, copy, forget;
+  new Setting(group).setName('启用局域网加速').setDesc(lan.mobile ?
+    '在前台连接已配对的电脑，发现更新时自动执行双向同步。直传不可用时从云端下载。' :
+    '仅在可信网络开启。电脑上传后通知手机，提供已同步的笔记和附件。可在「自动同步」设置停止编辑后上传。')
+    .addToggle(t => {
+      toggle = t;
+      t.onChange(on => {
+        // Obsidian also fires onChange when a status refresh calls setValue.
+        if (on === !!lan.enabled) return;
+        try { lan.enable(on); }
+        catch (error) { t.setValue(!!lan.enabled); new Notice(error.message); }
+      });
+    });
+  const details = group.createDiv();
+  if (lan.mobile) {
+    field = new Setting(details).setName('电脑配对码').setDesc('请在电脑的同一笔记库复制配对码。')
+      .addText(t => {
+        input = t;
+        t.inputEl.type = 'password';
+        t.inputEl.autocomplete = 'off';
+        t.setPlaceholder('粘贴一次性配对码').onChange(value => { code = value; });
+      });
+    pair = new Setting(details).setName('连接电脑').addButton(b => b.setButtonText('配对').setCta().onClick(async () => {
+      b.setDisabled(true);
+      try {
+        await lan.pair(code || '');
+        new Notice('配对成功。');
+      } catch (error) { new Notice(error.message); }
+      finally { code = ''; input.setValue(''); b.setDisabled(false); }
+    }));
+  } else {
+    copy = new Setting(details).setName('配对手机').setDesc('配对码两分钟内有效，仅可使用一次。请勿分享给他人。')
+      .addButton(b => b.setButtonText('复制配对码').onClick(async () => {
+        try {
+          const invitation = lan.code();
+          try { await navigator.clipboard.writeText(invitation); }
+          catch { throw Error('无法复制，请允许剪贴板访问后重试。'); }
+          new Notice('已复制，请在手机云笺的「局域网加速」中粘贴。');
+        } catch (error) { new Notice(error.message); }
+      }));
+  }
+  forget = new Setting(details).setName('已配对设备').addButton(b => b.setButtonText('解除配对').onClick(() => {
+    try { lan.forget(); } catch (error) { new Notice(error.message); }
+  }));
+  lan.changed = () => {
+    toggle.setValue(!!lan.enabled);
+    details.style.display = lan.enabled ? '' : 'none';
+    const paired = !!lan.peer;
+    if (input) {
+      if (!lan.enabled || paired) { input.setValue(''); code = ''; }
+      field.settingEl.style.display = pair.settingEl.style.display = paired ? 'none' : '';
+    }
+    if (copy) copy.settingEl.style.display = paired ? 'none' : '';
+    forget.settingEl.style.display = paired ? '' : 'none';
+    forget.setDesc(lan.status);
+    refresh();
+  };
+  lan.changed();
+}
+
 export class SyncSettings extends PluginSettingTab {
   constructor(app, plugin) { super(app, plugin); this.plugin = plugin; }
-  hide() { this.legacyCheck = this.page = null; }
+  hide() {
+    if (this.plugin.lan) this.plugin.lan.changed = null;
+    this.legacyCheck = this.page = null;
+  }
   display() {
     const { plugin, containerEl } = this;
     containerEl.empty();
@@ -587,6 +651,7 @@ export class SyncSettings extends PluginSettingTab {
       s.autoOpen && '打开库', s.autoFocus && '回到前台', s.idleSeconds && '停止编辑 ' + s.idleSeconds + ' 秒后',
       s.minutes && '每 ' + s.minutes + ' 分钟'
     ].filter(Boolean).join(' · ') || '已关闭');
+    if (plugin.lan) lanSettings(section('局域网加速', 'wifi', () => plugin.lan.status), plugin.lan, refresh);
     const limits = section('传输与排除', 'arrow-up-down', s =>
       '上传 ' + s.uploadLimitMiB + ' MiB · 下载 ' + s.downloadLimitMiB + ' MiB · ' +
       (s.excludedFolders || s.excludedExtensions ? '已设置排除规则' : '无排除规则'), limitsRequested);

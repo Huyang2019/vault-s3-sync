@@ -9,6 +9,7 @@ import { CONFIG_PREFIX } from './config-schema.js';
 import { configCatalog, readConfigSelection, saveConfigSelection, planConfig, applyConfig } from './config-sync.js';
 import { pluginCatalog, readSelection, saveSelection, planPlugins, applyPlugins, recoverPluginInstall } from './plugins.js';
 import { MIB, DEFAULT_LIMIT_MIB, DEFAULT_DELETE_BATCH_LIMIT, validLimitMiB, validDeleteBatchLimit, compileExclusions, pathIssue, carryBaselines, planSync, applyPlan } from './sync.js';
+import { Lan, downloads } from './lan.js';
 import { LocalVault } from './local.js';
 import { openIndex, forgetMatchingBaselines } from './state.js';
 import { DigestCache } from './digests.js';
@@ -56,6 +57,7 @@ export default class VaultS3Sync extends Plugin {
       this.registerEvent(this.app.workspace.on('layout-change', () => this.placeholders.schedule()));
     }
     this.scheduler = new SyncScheduler(() => this.run(false));
+    this.lan = new Lan(this, requestUrl, () => ({ http: require('http'), os: require('os') }));
     const changed = (file, oldPath) => {
       this.scan.changed(file.path, oldPath, file instanceof TFolder);
       this.local.invalidate(file);
@@ -73,7 +75,7 @@ export default class VaultS3Sync extends Plugin {
       this.registerEvent(this.app.vault.on(event, file => changed(file)));
     }
     this.registerEvent(this.app.vault.on('rename', changed));
-    const foreground = () => { if (!document.hidden) this.scheduler.foreground(); };
+    const foreground = () => { if (!document.hidden) { this.scheduler.foreground(); this.lan.poll(); } };
     this.registerDomEvent(window, 'focus', foreground);
     this.registerDomEvent(document, 'visibilitychange', foreground);
     this.summary = this.app.loadLocalStorage(NS + 'summary') || '';
@@ -113,6 +115,7 @@ export default class VaultS3Sync extends Plugin {
       this.placeholders?.restore();
       this.scheduler.configure(this.settings);
       this.scheduler.opened();
+      this.lan.restore();
     });
   }
   onunload() {
@@ -120,6 +123,7 @@ export default class VaultS3Sync extends Plugin {
     this.placeholders?.close();
     this.browserPage?.close();
     this.dialog?.close();
+    this.lan?.stop();
     this.scheduler?.stop();
     this.progress?.job.cancel();
     this.progress?.hide();
@@ -140,6 +144,7 @@ export default class VaultS3Sync extends Plugin {
     this.app.saveLocalStorage(NS + 'settings', next);
     this.settings = next;
     if (key === 'pathStyle') {
+      this.lan.restore();
       this.resetSummary();
       this.placeholders?.restore();
     }
@@ -321,6 +326,7 @@ export default class VaultS3Sync extends Plugin {
         }
       }
       this.excluded = excluded;
+      if (!sameTarget || pinned !== draft.encryptionId || switched) this.lan.restore();
       this.placeholders?.restore();
       this.scheduler.configure(this.settings);
     });
@@ -599,7 +605,7 @@ export default class VaultS3Sync extends Plugin {
       if (previous && baseline.size) await index.save(baseline);
       // A failed background plugin update must not prevent syncing notes.
       const syncNotes = () => applyPlan(rows, local, remote, baseline, checkpoint, active,
-        { ...this.settings, manual, onFile: activity.record, archive: index.archive, batchApproved: approval?.batchApproved, progress: this.progress.job });
+        { ...this.settings, manual, lanDownload: downloads(this.lan, remote), onFile: activity.record, archive: index.archive, batchApproved: approval?.batchApproved, progress: this.progress.job });
       let n;
       if (!manual && !only) n = await syncNotes();
       let packageSummary = '';
@@ -632,6 +638,7 @@ export default class VaultS3Sync extends Plugin {
       }
       active();
       this.app.saveLocalStorage(readyKey, startedAt);
+      this.lan.published(remote.scope, baseline, n);
       const pending = (n.pendingTrash ? ' · 待确认移入废纸篓 ' + n.pendingTrash : '') +
         (n.pendingDelete ? ' · 待确认删除 ' + n.pendingDelete : '') +
         (n.pendingMove ? ' · 待确认云端移动 ' + n.pendingMove : '');
@@ -645,6 +652,7 @@ export default class VaultS3Sync extends Plugin {
         (n.merge ? ' · 合并 ' + n.merge : '') +
         (n.moveLocal ? ' · 本地移动 ' + n.moveLocal : '') +
         ' ↑' + n.up + ' ↓' + n.down + (n.move ? ' · 云端移动 ' + n.move : '') + (n.deleteRemote ? ' · 删除云端 ' + n.deleteRemote : '') + (n.conflict ? ' · 冲突 ' + n.conflict : '') +
+        (n.lan ? ' · 局域网直传 ' + n.lan : '') +
         (n.review ? ' · 待核对 ' + n.review : '') + (n.missing ? ' · 单侧移除 ' + n.missing : '') +
         (n.skip ? ' · 跳过 ' + n.skip : '') + (n.excluded ? ' · 按规则排除 ' + n.excluded : '') +
         (verified.length ? ' · OSS 校验一致 ' + verified.length : '') +

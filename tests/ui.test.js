@@ -1174,3 +1174,43 @@ test('混合同步默认关闭，开启后隐藏全量迁移入口，退出前�
     assert.equal(await pending, !!size);
   }
 });
+
+test('局域网加速仅显示本机角色对应的配对操作，错误回滚并清空输入', async () => {
+  for (const mobile of [true, false]) {
+    const lan = {
+      mobile, status: '已关闭', enable(on) { this.enabled = on; this.changed(); },
+      pair(code) { if (code !== 'valid') throw Error('配对失败'); this.peer = {}; this.changed(); },
+      forget() { this.peer = null; this.changed(); }
+    };
+    const plugin = { lan, settings: { bucket: 'notes' }, secrets: () => ({}) };
+    const tab = new SyncSettings({}, plugin);
+    tab.display();
+    const group = tab.containerEl.children[0].children.find(c => c.children?.some(d => d.name === '启用局域网加速'));
+    const [, toggle, details] = group.children;
+    assert.equal(details.style.display, 'none');
+    toggle.fields[0].change(true);
+    assert.equal(details.style.display, '');
+    const copy = findControl(details, '复制配对码'), pair = findControl(details, '配对');
+    assert.equal(!!copy, !mobile);
+    assert.equal(!!pair, mobile);
+    if (mobile) {
+      const input = details.children[0].fields[0];
+      assert.equal(input.inputEl.type, 'password');
+      input.change('wrong');
+      await pair();
+      assert.equal(input.value, '');
+      assert.equal(lan.peer, undefined);
+      input.change('valid');
+      await pair();
+      assert.equal(input.value, '');
+    } else { lan.peer = {}; lan.changed(); }
+    assert.equal(details.children[0].settingEl.style.display, 'none');
+    assert.equal(details.children.at(-1).settingEl.style.display, '');
+    findControl(details, '解除配对')();
+    assert.equal(details.children[0].settingEl.style.display, '');
+    toggle.fields[0].change(false);
+    assert.equal(details.style.display, 'none');
+    tab.hide();
+    assert.equal(lan.changed, null);
+  }
+});

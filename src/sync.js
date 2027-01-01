@@ -443,7 +443,7 @@ function* transferBatches(rows, width) {
 }
 
 export async function applyPlan(rows, local, remote, baseline, checkpoint, active = () => {},
-    { manual = true, deleteMode = 'manual', deleteBatchLimit = DEFAULT_DELETE_BATCH_LIMIT, batchApproved = false, progress, archive, onFile, excludedFolders, uploadLimitMiB = DEFAULT_LIMIT_MIB } = {}) {
+    { manual = true, deleteMode = 'manual', deleteBatchLimit = DEFAULT_DELETE_BATCH_LIMIT, batchApproved = false, progress, archive, onFile, lanDownload, excludedFolders, uploadLimitMiB = DEFAULT_LIMIT_MIB } = {}) {
   const emptyDirs = new Set();
   const parent = path => path.substring(0, path.lastIndexOf('/'));
   const counts = { verify: 0, folders: 0, trashLocal: 0, pendingTrash: 0, merge: 0, move: 0, moveLocal: 0, up: 0, down: 0, deleteRemote: 0, pendingDelete: 0, pendingMove: 0, conflict: 0, review: 0, missing: 0, skip: 0, excluded: 0 };
@@ -492,7 +492,18 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
     const results = await Promise.allSettled(group.map(async row => {
       const { path, hash, entry, localSize } = row;
       if (row.blocked?.[action]) throw Error(row.blocked[action]);
-      if (action === 'down') return remote.get(path, entry);
+      if (action === 'down') {
+        if (lanDownload) {
+          const bytes = await lanDownload(path, entry);
+          active();
+          if (bytes) {
+            // A cached copy must pass the same cloud precondition as GET.
+            await remote.assertVersion(path, entry);
+            return { bytes, lan: true };
+          }
+        }
+        return { bytes: await remote.get(path, entry) };
+      }
       writeCheck ??= Promise.resolve(remote.verifyWrites());
       await writeCheck;
       if (needsVersionChoice(row.action)) await local.backup(path, await remote.get(path, entry), '云端');
@@ -512,12 +523,13 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
           unconfirmed.delete(path);
         } else {
           // Serialize local writes: two downloads may create the same parent folder.
-          const bytes = result.value;
+          const { bytes, lan } = result.value;
           const newHash = await sha256(bytes);
           if (row.expectedHash && newHash !== row.expectedHash) throw Error('云端内容已变化，请重新预览。');
           active();
           await local.write(path, bytes, hash, needsVersionChoice(row.action), localSize);
           record(path, { hash: newHash, etag: entry.etag });
+          if (lan) counts.lan = (counts.lan || 0) + 1;
         }
         completed(action, row);
       } catch (error) {
