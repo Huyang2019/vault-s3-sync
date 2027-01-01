@@ -1295,3 +1295,33 @@ for (const encrypted of [false, true]) test((encrypted ? '加密' : '普通') + 
   pc.plugin.unload();
   phone.plugin.unload();
 });
+
+test('普通预览沿用12小时检查时间，重建会话不延后，完整检查立即重算', async () => {
+  const { plugin, app, file, data } = await harness({}, true, true);
+  app.ready();
+  const path = '笔记.md', etag = '"v1"', key = 'vault-s3-sync-full-check-test';
+  Object.assign(file, { path, stat: { size: 2, mtime: 100, ctime: 50 } });
+  app.baseline = [[path, { hash: await sha256(data), etag }]];
+  app.vault.getFiles = () => [file];
+  let reads = 0;
+  app.vault.readBinary = () => { reads++; return data; };
+  app.preview = () => null;
+  plugin.client = () => ({ scope: 'test', list: () => new Map([[path, { size: 2, etag }]]), put: assert.fail });
+  const preview = plugin.commands.get('preview-sync');
+  await preview();
+  const prior = Date.now() - 11 * 3600000;
+  app.saveLocalStorage(key, prior);
+  await preview();
+  assert.equal(reads, 1);
+  assert.equal(app.loadLocalStorage(key), prior);
+  plugin.scan.reset();
+  app.saveLocalStorage(key, prior - 3600000);
+  await preview();
+  assert.equal(reads, 2);
+  assert.ok(app.loadLocalStorage(key) > prior);
+  await preview();
+  assert.equal(reads, 2);
+  await plugin.commands.get('full-preview-sync')();
+  assert.equal(reads, 3);
+  plugin.unload();
+});

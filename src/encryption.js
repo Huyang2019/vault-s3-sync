@@ -305,6 +305,10 @@ class EncryptedRemote {
       this.fullListing = true;
       await this.loadManifest(files.get(manifestKey), scan);
     }
+    // Cache authenticated names only in this session and under the same name key.
+    const names = scan && !pluginsOnly ? new Map() : null;
+    const keyId = names && await sha256(this.keys.names);
+    const cached = names && scan.decodedNames?.keyId === keyId ? scan.decodedNames.names : null;
     const result = new Map();
     for (const [key, entry] of files) {
       if (!key.startsWith(objects)) continue;
@@ -312,7 +316,8 @@ class EncryptedRemote {
         await new Promise(resolve => setTimeout(resolve, 0));
         await beforePage(files.size);
       }
-      const path = this.path(key);
+      const path = cached?.get(key) ?? this.path(key);
+      names?.set(key, path);
       const item = logical(entry, path);
       if (key.startsWith(notes) && !path.startsWith(CONFIG_PREFIX)) {
         const record = this.manifest?.get(path);
@@ -321,7 +326,14 @@ class EncryptedRemote {
       }
       result.set(path, item);
     }
+    if (names) scan.decodedNames = { keyId, names };
     return result;
+  }
+  async sealIndex(key, bytes) {
+    return (await seal(this.keys.content, key, bytes)).buffer;
+  }
+  openIndex(key, body) {
+    return unseal(this.keys.content, key, new Uint8Array(body));
   }
   async loadManifest(entry, scan) {
     this.manifestEntry = entry;

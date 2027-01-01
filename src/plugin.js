@@ -1,3 +1,4 @@
+import { invalidateRestore } from './cloud-index.js';
 import { Notice, Platform, Plugin, requestUrl, TFolder } from 'obsidian';
 import styles from './styles.css';
 import { isHistoryPath, isCanvas } from './history.js';
@@ -58,8 +59,9 @@ export default class VaultS3Sync extends Plugin {
     }
     this.scheduler = new SyncScheduler(() => this.run(false));
     this.lan = new Lan(this, requestUrl, () => ({ http: require('http'), os: require('os') }));
-    const changed = (file, oldPath) => {
-      this.scan.changed(file.path, oldPath, file instanceof TFolder);
+    const changed = (file, oldPath, modified) => {
+      if (modified === true && !(file instanceof TFolder)) this.scan.modified(file);
+      else this.scan.changed(file.path, oldPath, file instanceof TFolder);
       this.local.invalidate(file);
       if (this.placeholders?.files.length && (file instanceof TFolder || this.placeholders.paths.has(file.path))) {
         this.placeholders.schedule(true);
@@ -72,7 +74,7 @@ export default class VaultS3Sync extends Plugin {
     };
     this.excluded = compileExclusions(this.settings);
     for (const event of ['modify', 'delete']) {
-      this.registerEvent(this.app.vault.on(event, file => changed(file)));
+      this.registerEvent(this.app.vault.on(event, file => changed(file, undefined, event === 'modify')));
     }
     this.registerEvent(this.app.vault.on('rename', changed));
     const foreground = () => { if (!document.hidden) { this.scheduler.foreground(); this.lan.poll(); } };
@@ -488,6 +490,7 @@ export default class VaultS3Sync extends Plugin {
       index = await openIndex(this.vaultId, remote.scope);
       if (remote.encrypted) await remote.assertMode();
       else await remote.assertPlain();
+      await invalidateRestore(remote, active);
       await restoreDeletedNote(selection, this.local, remote, index, this.settings, this.excluded, active);
       if (remote.digestWarning) new Notice(remote.digestWarning);
       activity.record('restore', { path });
@@ -547,6 +550,7 @@ export default class VaultS3Sync extends Plugin {
       restore = startActivity('restore');
       if (remote.encrypted) await remote.assertMode();
       else await remote.assertPlain();
+      await invalidateRestore(remote, active);
       const value = await commitNote({ path, text, hash, size, entry }, this.local, remote, index.archive, active, limit);
       restore.record('restore', { path });
       const changes = new Map([[path, value]]);
@@ -617,12 +621,15 @@ export default class VaultS3Sync extends Plugin {
           previous = await this.previousSync({ ...this.settings, encryptionId: undefined });
         }
         const since = lastSync || previous?.time;
+        const checkKey = NS + 'full-check-' + remote.scope;
+        const lastFullCheck = this.app.loadLocalStorage(checkKey);
         try {
           rows = await planSync(local, remote, baseline, active, cache,
-            { ...this.settings, manual, progress, scan: this.scan, forceDigests, loadDigests: index.loadDigests,
+            { ...this.settings, manual, progress, scan: this.scan, cloudIndex: true, forceDigests, lastFullCheck, loadDigests: index.loadDigests,
               pluginEntries, configEntries, previousBaseline: previous?.baseline, lastSync: Number.isFinite(since) ? since : 0 });
         } finally { await index.saveDigests(cache.changes); }
         active();
+        if (!lastFullCheck || cache.fullCheck) this.app.saveLocalStorage(checkKey, startedAt);
         this.placeholders?.update(rows, remote.scope);
       }
       const plugins = ids.length ? await planPlugins(this, remote, pluginEntries, ids, active, manual) : [];
@@ -672,7 +679,7 @@ export default class VaultS3Sync extends Plugin {
       if (previous && baseline.size) await index.save(baseline);
       // A failed background plugin update must not prevent syncing notes.
       const syncNotes = () => applyPlan(rows, local, remote, baseline, checkpoint, active,
-        { ...this.settings, manual, lanDownload: downloads(this.lan, remote), onFile: activity.record, archive: index.archive, batchApproved: approval?.batchApproved, progress: this.progress.job });
+        { ...this.settings, manual, cloudIndex: true, lanDownload: downloads(this.lan, remote), onFile: activity.record, archive: index.archive, batchApproved: approval?.batchApproved, progress: this.progress.job });
       let n;
       if (!manual && !only) n = await syncNotes();
       let packageSummary = '';

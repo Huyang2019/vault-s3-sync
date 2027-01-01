@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ScanSession } from '../src/scan.js';
 import { DigestCache, digestBytes } from '../src/digests.js';
-import { planSync, MIB } from '../src/sync.js';
+import { planSync, applyPlan, MIB } from '../src/sync.js';
 
 const bytes = new Uint8Array([1, 2]).buffer;
 const { hash, md5 } = await digestBytes(bytes, 2);
@@ -119,7 +119,7 @@ test('大文件占位保留，设置或目标变化、过期、待删除、文�
   baseline.get('0.md').pendingDelete = true;
   assert.deepEqual((await run()).compared, ['0.md']);
   delete baseline.get('0.md').pendingDelete;
-  scan.started -= 600001;
+  scan.started -= 12 * 60 * 60 * 1000;
   assert.equal((await run()).compared.length, 4);
   remote.scope = 'other';
   assert.equal((await run()).compared.length, 4);
@@ -129,7 +129,7 @@ test('大文件占位保留，设置或目标变化、过期、待删除、文�
   assert.equal(excluded.rows.find(r => r.path === '视频.mov').action, 'excluded');
 });
 
-test('手机增量缓存过期后分批重读笔记，完整检查仍遵守排除规则和大文件限制', async () => {
+test('手机满12小时后完整重读，仍遵守排除规则和大文件限制', async () => {
   const { run, scan, local, files, stats, cloud, baseline } = fixture(90);
   local.mobile = true;
   const options = { uploadLimitMiB: 1, downloadLimitMiB: 1, excludedFolders: '隐私' };
@@ -144,9 +144,10 @@ test('手机增量缓存过期后分批重读笔记，完整检查仍遵守排�
   files.get('89.md').data = new Uint8Array([3, 4]).buffer;
   scan.started -= 600001;
   await run(options);
-  assert.ok(stats.reads > 0 && stats.reads < 90);
-  scan.started -= 600001;
+  assert.equal(stats.reads, 0);
+  scan.started -= 12 * 60 * 60 * 1000;
   const next = await run(options);
+  assert.equal(next.cache.reads, 90);
   assert.equal(next.rows.find(r => r.path === '89.md').action, 'up');
   const full = await run({ ...options, forceDigests: true });
   assert.equal(full.cache.reads, 90);
@@ -194,4 +195,102 @@ test('单独的云端同大小修改只检查对应文件，未确认下载下�
     assert.deepEqual(result.compared, ['2.md']);
     assert.equal(result.rows.find(r => r.path === '2.md').action, 'down');
   }
+});
+
+test('分层目录只检查编辑的笔记，保存相同内容整树跳过，云端替换仍可见', async () => {
+  const { files, cloud, baseline, run, scan, stats } = fixture(0);
+  for (const path of ['工作/周报/今天.md', '工作/昨天.md', '照片/旧图.png']) {
+    files.set(path, { path, stat: { size: 2, mtime: 1, ctime: 1 }, stamp: 'original', data: bytes });
+    cloud.set(path, { size: 2, etag });
+    baseline.set(path, { hash, etag });
+  }
+  await run();
+  const path = '工作/周报/今天.md', file = files.get(path);
+  file.stamp = 'saved';
+  scan.modified(file);
+  assert.deepEqual((await run()).rows, []);
+  assert.equal(stats.inventory, 1);
+  cloud.set('照片/旧图.png', { size: 2, etag: '"new"' });
+  assert.deepEqual((await run()).rows.map(r => [r.path,r.action]), [['照片/旧图.png','down']]);
+  assert.equal(stats.inventory, 1);
+  cloud.set('照片/旧图.png', { size: 2, etag });
+  await run();
+  const before = stats.inventory;
+  file.stamp = 'changed';
+  file.data = new Uint8Array([2,1]).buffer;
+  scan.modified(file);
+  const edit = await run();
+  assert.deepEqual(edit.rows.map(r => [r.path,r.action]), [[path,'up']]);
+  assert.equal(stats.inventory, before);
+  assert.equal(edit.cache.unchanged, 2);
+  assert.equal((await run()).rows.find(r => r.path === path).action, 'up');
+});
+
+test('目录快照遇到改名、强制校验或检查中新增时回退，保留冲突保护', async () => {
+  const { files, cloud, baseline, run, scan } = fixture(0);
+  const path = '项目/笔记.md';
+  const file = { path, stat: { size: 2, mtime: 1, ctime: 1 }, stamp: 'one', data: bytes };
+  files.set(path, file);
+  cloud.set(path, { size: 2, etag });
+  baseline.set(path, { hash, etag });
+  await run();
+  scan.modified(file);
+  let added = false;
+  const result = await run({ progress: { step() {
+    if (added) return;
+    added = true;
+    files.set('项目/笔记.MD', { ...file, path: '项目/笔记.MD' });
+    scan.changed('项目/笔记.MD');
+  } } });
+  assert.deepEqual(result.rows.map(r => r.action), ['skip', 'skip']);
+  files.delete('项目/笔记.MD');
+  scan.changed('项目/笔记.MD');
+  await run();
+  assert.equal((await run({ forceDigests: true })).cache.reads, 1);
+  files.delete(path);
+  file.path = '新目录/笔记.md';
+  files.set(file.path, file);
+  scan.changed('新目录', '项目', true);
+  assert.equal((await run()).compared.length, 2);
+});
+
+test('云端目录树：3000 文件复查跳过分页，外部新增在缓存到期后可见，强制校验不走索引', async () => {
+  const { local, remote, files, cloud, baseline, scan, run, stats } = fixture(0);
+  for (let i = 0; i < 3000; i++) {
+    const path = '资料/分类' + i % 30 + '/' + i + '.md';
+    files.set(path, { path, stat: { size: 2, mtime: 1, ctime: 1 }, stamp: 'original', data: bytes });
+    cloud.set(path, { size: 2, etag });
+    baseline.set(path, { hash, etag });
+  }
+  let saved, puts = 0;
+  remote.page = () => ({ files: cloud });
+  remote.verifyWrites = remote.assertPlain = () => {};
+  remote.put = (key, body) => {
+    assert.ok(key.startsWith('.vault-s3-sync/folder-index-v1/'));
+    saved = JSON.parse(new TextDecoder().decode(body));
+    cloud.set(key, { etag: 'index' + ++puts, size: body.byteLength });
+    return 'index' + puts;
+  };
+  const options = { cloudIndex: true };
+  const first = await run(options);
+  assert.equal(puts, 0, '预览只读');
+  await applyPlan(first.rows, local, remote, baseline, () => {}, undefined, options);
+  assert.equal(saved.nodes.length, 32);
+  assert.equal(saved.nodes[0][0], saved.root);
+  assert.equal(puts, 1);
+  const warm = await run(options);
+  assert.equal(warm.cache.unchanged, 3000);
+  assert.equal(warm.cache.reads, 0);
+  assert.equal(stats.lists, 1);
+  cloud.set('外部/补充.md', { size: 2, etag });
+  scan.started -= 11 * 60 * 60 * 1000;
+  assert.equal((await run({ ...options, manual: true })).cache.unchanged, 3000);
+  assert.equal(stats.lists, 1);
+  scan.started -= 60 * 60 * 1000;
+  const next = await run(options);
+  assert.equal(stats.lists, 2);
+  assert.equal(next.rows.find(row => row.path === '外部/补充.md').action, 'down');
+  await run({ ...options, forceDigests: true });
+  assert.equal(stats.lists, 3);
+  assert.equal(puts, 1);
 });

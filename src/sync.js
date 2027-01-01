@@ -150,10 +150,14 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
   const progress = settings.progress;
   const scan = settings.scan;
   const revision = scan?.begin(remote.scope, settings, local.configDir);
-  const cloud = await remote.list(async done => {
+  cache.fullCheck = Boolean(settings.forceDigests || scan?.fullCheck);
+  const beforePage = async done => {
     active();
     if (progress) await progress.step({ stage: 'list', done });
-  }, '', scan);
+  };
+  const index = settings.cloudIndex ? scan?.cloudIndex(remote) : null;
+  if (settings.cloudIndex) remote.folderIndex = index;
+  const cloud = index ? await index.list(beforePage, baseline, settings, active) : await remote.list(beforePage, '', scan);
   // Plugin packages and selected settings never enter the note index, rename matching or deletion logic.
   for (const [path, entry] of cloud) {
     if (path.startsWith(PLUGIN_PREFIX)) settings.pluginEntries?.set(path, entry);
@@ -162,23 +166,28 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
     cloud.delete(path);
   }
   active();
+  if (index) {
+    index.files = cloud;
+    if (settings.manual) await index.remember(cloud);
+  }
   cache.unchanged = 0;
   cache.digestMatches = 0;
   if (remote.encrypted && settings.previousBaseline) carryBaselines(baseline, settings.previousBaseline, cloud);
-  const unchanged = scan?.unchanged(cloud, baseline);
-  if (unchanged && !(settings.manual && local.mobile && local.emptyFolders?.().length)) {
-    cache.unchanged = scan.known.size;
-    return unchanged;
-  }
-  if (settings.loadDigests) cache.entries = await settings.loadDigests();
+  const emptyFolders = settings.manual && local.mobile ? local.emptyFolders?.() : null;
+  const partial = scan && !emptyFolders?.length
+    ? await scan.incremental(cloud, baseline, local, cache, uploadLimit, active, progress) : null;
+  if (partial) {
+    cache.unchanged = scan.known.size - partial.files.size;
+    if (!partial.files.size) return partial.skipped;
+  } else if (settings.loadDigests) cache.entries = await settings.loadDigests();
   active();
-  const files = local.files();
-  cache.prune(files);
-  const paths = [...new Set([...files.keys(), ...cloud.keys(), ...baseline.keys()])];
-  const collision = collisionIndex(paths.filter(p => files.has(p) || cloud.has(p)), local.folders());
-  const rows = [];
+  const files = partial?.files ?? local.files();
+  if (!partial) cache.prune(files);
+  const paths = partial ? [...files.keys()] : [...new Set([...files.keys(), ...cloud.keys(), ...baseline.keys()])];
+  const collision = partial ? () => false : collisionIndex(paths.filter(p => files.has(p) || cloud.has(p)), local.folders());
+  const rows = partial?.skipped ?? [];
   // Retain settled rows for duplicate detection and rename/delete protection.
-  const candidates = scan?.known.size ? paths.filter(path => {
+  const candidates = !partial && scan?.known.size ? paths.filter(path => {
     const row = scan.reuse(path, files.get(path), cloud.get(path), baseline.get(path));
     if (!row || collision(path)) return true;
     rows.push({ ...row });
@@ -186,16 +195,17 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
     return false;
   }) : paths;
   candidates.sort();
-  const recheck = local.mobile && !settings.forceDigests ? scan?.mobileRechecks(candidates, files, uploadLimit, excluded) : null;
   // Re-encrypting unchanged bytes produces a new ETag. The adapter only
   // attaches a digest authenticated for this exact path, ETag and size.
   const cloudUnchanged = (base, entry) => base && entry && (base.etag && base.etag === entry.etag ||
     remote.encrypted && entry.digest && entry.digest === base.hash);
-  const moveSizes = new Set([...cloud].filter(([p, e]) => e.size <= downloadLimit && !files.has(p) &&
+  const moveSizes = partial ? new Set() : new Set([...cloud].filter(([p, e]) => e.size <= downloadLimit && !files.has(p) &&
     cloudUnchanged(baseline.get(p), e) && !excluded(p) && !pathIssue(p, local.configDir)).map(([, e]) => e.size));
-  for (const [done, path] of candidates.entries()) {
+  let compared = partial?.edits.size ?? 0;
+  for (const path of candidates) {
     active();
-    if (progress) await progress.step({ stage: 'scan', done, total: candidates.length, path, hits: cache.hits, reads: cache.reads });
+    if (progress && !partial?.edits.has(path)) await progress.step({ stage: 'scan', done: compared++,
+      total: partial?.total ?? candidates.length, path, hits: cache.hits, reads: cache.reads });
     const file = files.get(path);
     const entry = cloud.get(path);
     const base = baseline.get(path);
@@ -254,7 +264,7 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
       // Desktop can compare a large OSS file without buffering it or transferring it.
       const streamComparison = canStreamComparison && (cloudCrc64 != null || base?.etag === entry.etag);
       digest = await cache.get(local, path, file.size, { cachedOnly: overBothLimits && !streamComparison,
-        crc64: cloudCrc64 != null, force: !blocked.up && (settings.forceDigests || recheck?.has(path)) });
+        crc64: cloudCrc64 != null, force: !blocked.up && cache.fullCheck });
     }
     if (digest) { row.hash = digest.hash; row.stamp = digest.stamp; row.md5 = digest.md5; }
     const crc64Match = cloudCrc64 != null && typeof digest?.crc64 === 'string' ? cloudCrc64 === digest.crc64 : null;
@@ -387,18 +397,18 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
       }
     }
   }
-  if (settings.manual && local.mobile && local.emptyFolders) {
+  if (emptyFolders?.length) {
     const occupied = new Set(paths);
     for (const path of cloud.keys()) {
       for (let i = path.indexOf('/'); i >= 0; i = path.indexOf('/', i + 1)) occupied.add(path.slice(0, i));
     }
-    for (const path of local.emptyFolders()) {
+    for (const path of emptyFolders) {
       if (!occupied.has(path) && !pathIssue(path, local.configDir) && !excluded(path + '/') && !collision(path)) {
         rows.push({ path, action: 'trashLocal', folder: true, reason: '已有空文件夹，移入库内 .trash，并清理空的上级目录' });
       }
     }
   }
-  scan?.finish(revision, rows, files, cloud);
+  scan?.finish(revision, rows, files, cloud, Boolean(partial));
   return rows;
 }
 
@@ -443,7 +453,7 @@ function* transferBatches(rows, width) {
 }
 
 export async function applyPlan(rows, local, remote, baseline, checkpoint, active = () => {},
-    { manual = true, deleteMode = 'manual', deleteBatchLimit = DEFAULT_DELETE_BATCH_LIMIT, batchApproved = false, progress, archive, onFile, lanDownload, excludedFolders, uploadLimitMiB = DEFAULT_LIMIT_MIB } = {}) {
+    { manual = true, cloudIndex = false, deleteMode = 'manual', deleteBatchLimit = DEFAULT_DELETE_BATCH_LIMIT, batchApproved = false, progress, archive, onFile, lanDownload, excludedFolders, uploadLimitMiB = DEFAULT_LIMIT_MIB } = {}) {
   const emptyDirs = new Set();
   const parent = path => path.substring(0, path.lastIndexOf('/'));
   const counts = { verify: 0, folders: 0, trashLocal: 0, pendingTrash: 0, merge: 0, move: 0, moveLocal: 0, up: 0, down: 0, deleteRemote: 0, pendingDelete: 0, pendingMove: 0, conflict: 0, review: 0, missing: 0, skip: 0, excluded: 0 };
@@ -452,6 +462,16 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
   // Share the preview's confirmation, without persisting a one-off choice on other files.
   const singleSided = manual && rows.some(row => row.action === 'missing' && isRemoval(selectedAction(row)));
   const policy = { manual, batch: batch || singleSided, batchApproved, deleteMode };
+  const index = cloudIndex && remote.folderIndex;
+  if (index && rows.some(row => ['up', 'merge', 'move', 'deleteRemote'].includes(executionAction(row, baseline, policy)))) {
+    if (index.fast && rows.some(row => {
+      const action = executionAction(row, baseline, policy);
+      return ['move', 'deleteRemote', 'merge'].includes(action) ||
+        (action === 'up' && (!row.entry || !index.changed.has(row.path)));
+    })) throw Error('本地文件已变化，请重新检查云端。');
+    await index.invalidate(active);
+    active();
+  }
   const unconfirmed = new Set(deletions.map(row => row.renamedTo).filter(Boolean));
   const dirty = new Map();
   let writeCheck;
@@ -479,6 +499,14 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
     dirty.set(path, value);
   }
   function completed(action, row) {
+    if (index?.files) {
+      if (action === 'deleteRemote') index.files.delete(row.path);
+      if (action === 'move') index.files.delete(row.source);
+      if (action === 'up' || action === 'move' || action === 'merge') {
+        const size = action === 'merge' ? new TextEncoder().encode(mergedText(row.plan)).length : row.localSize;
+        index.files.set(row.path, { etag: baseline.get(row.path).etag, size });
+      }
+    }
     counts[action]++;
     onFile?.(action, row);
     if (progress) {
@@ -669,11 +697,12 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
     if (progress) await progress.wait();
     counts.folders = await local.trashEmptyFolders(emptyDirs, compileExclusions({ excludedFolders }), active, onFile);
   }
-  if (remote.publishDigests) {
+  if (remote.publishDigests && (!index?.fast || counts.up)) {
     if (progress) await progress.wait();
     active();
     await remote.publishDigests(baseline, active);
   }
+  if (index) await index.publish(active);
   if (progress && state.total) progress.complete({ ...state });
   return counts;
 }

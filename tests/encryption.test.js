@@ -1881,3 +1881,124 @@ test('混合模式批量清理旧明文和新密文插件，保留笔记及设�
   assert.equal(text(env.latest(note).bytes), 'old');
   assert.equal(text(env.latest(config).bytes), 'config');
 });
+
+for (const indexed of [false, true]) for (const encrypted of [false, true]) test((indexed ? '云端索引' : '本地索引') + (encrypted ? '加密' : '明文') + '目录增量预览与应用：电脑、云端、手机双向更新', async () => {
+  const { raw, remote = raw, history, stored, id } = await fixture(encrypted);
+  raw.getOssCrc64 = () => null;
+  let listings = 0;
+  raw.assertPlain = noop;
+  const list = raw.list;
+  raw.list = (...args) => { listings++; return list(...args); };
+  const options = { cloudIndex: indexed };
+  const other = '附件/保留.png';
+  function client(mobile, server) {
+    const files = new Map(), scan = new ScanSession(), baseline = new Map();
+    const local = device(files, mobile), refs = new Map();
+    const write = (path, bytes) => {
+      files.set(path, bytes);
+      const ref = refs.get(path) ?? { path, stat: { mtime: 1, ctime: 1 } };
+      ref.stat.size = bytes.byteLength;
+      ref.stat.mtime++;
+      if (refs.has(path)) scan.modified(ref);
+      else scan.changed(path);
+      refs.set(path, ref);
+    };
+    local.write = write;
+    local.files = () => new Map([...refs].map(([path, ref]) => [path, { ref, ...ref.stat }]));
+    local.stamp = path => String(refs.get(path).stat.mtime);
+    const preview = (manual = !indexed) => planSync(local, server, baseline, noop, new DigestCache(), { scan, manual, ...options });
+    const apply = rows => applyPlan(rows, local, server, baseline, noop, noop, options);
+    return { preview, apply, files, write, scan, server };
+  }
+  const pc = client(false, remote);
+  const phone = client(true, encrypted ? await openRemote(raw, stored, id) : { ...raw });
+  assert.deepEqual(await pc.preview(), []);
+  pc.write(note, data('one'));
+  pc.write(other, data('keep'));
+  assert.equal((await pc.apply(await pc.preview())).up, 2);
+  assert.equal((await phone.apply(await phone.preview())).down, 2);
+  for (const [source, target, value] of [[pc, phone, 'two'], [phone, pc, 'new']]) {
+    for (const side of [pc, phone]) await side.apply(await side.preview());
+    if (indexed) {
+      const before = listings;
+      assert.deepEqual(await target.preview(), []);
+      assert.equal(listings, before, '无变化时不列举云端');
+    }
+    source.write(note, data(value));
+    for (const [side, action] of [[source, 'up'], [target, 'down']]) {
+      const before = listings;
+      let preview = await side.preview(value === 'two');
+      if (indexed && value === 'two') {
+        assert.deepEqual(preview.map(r => [r.path, r.action]), [[note, action]]);
+        preview = await side.preview(true);
+      }
+      if (indexed) assert.equal(listings, before, '取消后重新预览也只核验变化的文件');
+      assert.deepEqual(preview.map(r => [r.path, r.action]), [[note, action]]);
+      assert.equal((await side.apply(preview))[action], 1);
+    }
+    assert.deepEqual(pc.files, phone.files);
+    assert.equal(text(pc.files.get(note)), value);
+    assert.equal(text(pc.files.get(other)), 'keep');
+  }
+  for (const side of [pc, phone]) {
+    const counts = await side.apply(await side.preview());
+    assert.equal(counts.up + counts.down + counts.deleteRemote + counts.trashLocal, 0);
+  }
+  assert.equal(history.get(encrypted ? remote.key(note) : note).length, 3);
+  assert.equal(history.get(encrypted ? remote.key(other) : other).length, 1);
+  if (indexed) {
+    const key = '.vault-s3-sync/folder-index-v1/' + (encrypted ? 'sealed' : 'plain');
+    const body = history.get(key)[0].bytes;
+    assert.equal(text(body).includes(note), false);
+    if (encrypted) assert.equal(text(body).includes('"root"'), false);
+    const before = listings;
+    await phone.preview(true);
+    assert.equal(listings, before, '普通手动预览复用目录索引');
+    await raw.put(key, data('broken'), history.get(key)[0]);
+    const rows = await phone.preview();
+    assert.equal(listings, before + 1, '损坏索引回退完整清单');
+    await phone.apply(rows);
+    assert.equal(history.get(encrypted ? remote.key(note) : note).length, 3);
+
+    // Both previews observe the same root. The second writer must not
+    // replace the first writer's note or republish an older inventory.
+    await pc.apply(await pc.preview());
+    pc.write(note, data('pc!'));
+    phone.write(other, data('edit'));
+    const fromPC = await pc.preview(), fromPhone = await phone.preview();
+    await pc.apply(fromPC);
+    await phone.apply(fromPhone);
+    const prior = listings;
+    for (const side of [pc, phone]) {
+      const changes = await side.preview();
+      assert.equal(changes.filter(r => r.action === 'down').length, 1);
+      const n = await side.apply(changes);
+      assert.equal(n.up + n.trashLocal + n.deleteRemote, 0);
+    }
+    assert.ok(listings >= prior + 2, '并发覆盖目录索引后强制核对清单');
+    assert.deepEqual(pc.files, phone.files);
+    assert.equal(text(pc.files.get(note)), 'pc!');
+    assert.equal(text(pc.files.get(other)), 'edit');
+
+    // Interrupt a write after the pending marker and before the file PUT.
+    pc.write(note, data('x'));
+    const interrupted = await pc.preview();
+    const put = remote.put;
+    remote.put = function(path, ...args) {
+      if (path === note) throw Error('断网');
+      return put.call(this, path, ...args);
+    };
+    await assert.rejects(pc.apply(interrupted), /断网/);
+    remote.put = put;
+    const after = listings;
+    await phone.preview();
+    assert.equal(listings, after + 1);
+    assert.equal(text(phone.files.get(note)), 'pc!');
+    const actual = await remote.list(noop, '');
+    await remote.put(note, data('external'), actual.get(note));
+    const conflict = await pc.preview(true);
+    assert.ok(['merge','conflict'].includes(conflict.find(r => r.path === note).action));
+    assert.equal(text(pc.files.get(note)), 'x');
+    assert.equal(text(await remote.get(note, (await remote.list(noop, '')).get(note))), 'external');
+  }
+});
