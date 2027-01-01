@@ -2,6 +2,9 @@ import { aessiv } from '@noble/ciphers/aes.js';
 import { CONFIG_PREFIX } from './config-schema.js';
 import { ENCRYPTED_PREFIX, PLUGIN_PREFIX, SWITCH_KEY, PLAIN_KEY, headerKey, headerSize, sha256 } from './s3.js';
 
+// Sort after the migration locks but before the header, so an older client
+// cannot silently treat an existing plaintext file as a new local upload.
+export const mixedKey = ENCRYPTED_PREFIX + '-zz-mixed-v1';
 const manifestKey = ENCRYPTED_PREFIX + 'digests-v1';
 const manifestLimit = 16 * 1024 * 1024;
 const objects = ENCRYPTED_PREFIX + 'objects/';
@@ -27,11 +30,12 @@ async function readHeader(raw, migrating = false) {
   const page = await raw.page(null, '1', migrating ? headerKey : ENCRYPTED_PREFIX);
   if (!migrating && page.files.has(SWITCH_KEY)) throw Error('此目录正在切换加密模式，请先在发起设备上继续切换。');
   if (!migrating && page.files.has(PLAIN_KEY)) throw Error('此目录已转为明文同步，请关闭端到端加密。');
-  const item = page.files.get(headerKey);
+  const mixed = !migrating && page.files.get(mixedKey);
+  const item = mixed ? (await raw.page(null, '1', headerKey)).files.get(headerKey) : page.files.get(headerKey);
   if (!item && !page.files.size && !page.next) return null;
   if (!item || item.size !== headerSize) throw Error('加密信息缺失或损坏，已暂停同步。');
   const data = new Uint8Array(await raw.get(headerKey, item));
-  return { data, id: await sha256(data), item };
+  return { data, id: await sha256(data), item, mixed };
 }
 
 async function derive(password, salt) {
@@ -85,6 +89,7 @@ export async function setupEncryption(raw, storage, password, confirmation, pinn
 
 export async function openRemote(raw, storage, id, fullListing = false, migrating = false) {
   if (id === undefined) {
+    if (raw.mixed) throw Error('混合同步需要开启端到端加密。');
     // A full S3 listing checks for the encrypted prefix itself.
     if (!fullListing) await raw.assertPlain();
     return raw;
@@ -93,7 +98,14 @@ export async function openRemote(raw, storage, id, fullListing = false, migratin
   if (!saved || !/^[\w-]{43}$/.test(saved)) throw Error('本机缺少密钥或密钥无效，请在端到端加密设置中输入密码解锁。');
   const header = await readHeader(raw, migrating);
   if (header?.id !== id) throw Error('云端加密信息缺失或已变化，已暂停同步。');
-  return new EncryptedRemote(raw, await unlock(header.data, decode(saved)), header.item, migrating);
+  if (!migrating && Boolean(raw.mixed) !== Boolean(header.mixed)) {
+    throw Error(header.mixed ? '此目录已启用混合同步，请在加密设置中开启混合同步。' : '混合同步标记缺失，请核对云端模式后重新保存设置。');
+  }
+  const keys = await unlock(header.data, decode(saved));
+  if (!header.mixed) return new EncryptedRemote(raw, keys, header.item, migrating);
+  const remote = new MixedRemote(raw, keys, header.item, false);
+  await remote.loadLegacy(header.mixed);
+  return remote;
 }
 
 function physical(path, entry) {
@@ -194,7 +206,7 @@ class EncryptedRemote {
     return this.decodeListing(files, beforePage, pluginsOnly, scan);
   }
   async decodeListing(files, beforePage, pluginsOnly = false, scan) {
-    if (!this.migrating && (files.has(SWITCH_KEY) || files.has(PLAIN_KEY))) throw Error('云端正在切换加密模式，请稍后再试。');
+    if (!this.migrating && (files.has(SWITCH_KEY) || files.has(PLAIN_KEY) || (!this.mixed && files.has(mixedKey)))) throw Error('云端正在切换加密模式，请稍后再试。');
     if (!pluginsOnly) {
       this.files.clear();
       this.fullListing = true;
@@ -279,9 +291,18 @@ class EncryptedRemote {
       this.digestWarning = '文件同步已完成，加密摘要清单未更新，下次同步会重试。';
     }
   }
+  async startMixed(source) {
+    const rows = Array.from(source, ([path, { etag, size }]) => [path, etag, size]);
+    const data = encoder.encode(JSON.stringify(rows));
+    if (data.byteLength + 28 > manifestLimit) throw Error('混合同步清单过大，请缩小同步目录。');
+    const body = await seal(this.keys.content, mixedKey, data);
+    await this.assertMode();
+    await this.raw.verifyWrites();
+    return this.raw.put(mixedKey, body.buffer);
+  }
   async assertMode() {
     const { files } = await this.raw.page(null, '1', ENCRYPTED_PREFIX);
-    if (files.has(SWITCH_KEY) || files.has(PLAIN_KEY) || files.get(headerKey)?.etag !== this.header.etag) {
+    if (files.has(SWITCH_KEY) || files.has(PLAIN_KEY) || files.has(mixedKey) || files.get(headerKey)?.etag !== this.header.etag) {
       throw Error('云端正在切换或已更改加密模式，已暂停同步。');
     }
   }
@@ -354,5 +375,145 @@ class EncryptedRemote {
   async remove(path, item, check) {
     await this.raw.remove(this.key(path), physical(path, item), check);
     this.files.delete(path);
+  }
+}
+
+// Only plaintext versions explicitly admitted during setup are eligible.
+// Never fall back to plaintext when decrypting an encrypted object fails.
+class MixedRemote extends EncryptedRemote {
+  mixed = true;
+  legacy = new Map();
+
+  async loadLegacy(marker) {
+    this.marker = marker;
+    if (marker.size < 28 || marker.size > manifestLimit) throw Error('混合同步清单大小无效。');
+    const body = await this.raw.get(mixedKey, marker);
+    const rows = JSON.parse(decoder.decode(await unseal(this.keys.content, mixedKey, new Uint8Array(body))));
+    if (!Array.isArray(rows)) throw Error('混合同步清单格式错误。');
+    for (const row of rows) {
+      if (!Array.isArray(row) || row.length !== 3) throw Error('混合同步条目无效。');
+      const [path, etag, size] = row;
+      if (typeof path !== 'string' || !path || this.legacy.has(path) || path.startsWith(ENCRYPTED_PREFIX) ||
+          typeof etag !== 'string' || !etag || !Number.isSafeInteger(size) || size < 0) throw Error('混合同步条目无效。');
+      this.legacy.set(path, { etag, size, plain: true });
+    }
+  }
+  async assertMode() {
+    const { files } = await this.raw.page(null, '1', ENCRYPTED_PREFIX);
+    if (files.has(SWITCH_KEY) || files.has(PLAIN_KEY) || files.get(mixedKey)?.etag !== this.marker.etag) {
+      throw Error('混合同步模式已变化，请重新预览。');
+    }
+    await this.raw.assertVersion(headerKey, this.header);
+  }
+  async list(beforePage, subdir = '', scan) {
+    const all = await this.raw.listForMigration(beforePage);
+    if (all.get(mixedKey)?.etag !== this.marker.etag || all.get(headerKey)?.etag !== this.header.etag) {
+      throw Error('混合同步清单或密钥已变化，请重新预览。');
+    }
+    const result = await this.decodeListing(all, beforePage, subdir === PLUGIN_PREFIX, scan);
+    for (const [path, item] of this.legacy) {
+      if (!path.startsWith(subdir)) continue;
+      const live = all.get(path);
+      if (!live) continue;
+      if (live.etag !== item.etag || live.size !== item.size) {
+        throw Error(path + ' · 原明文已在云端被替换，请先核对两个版本。');
+      }
+      if (!result.has(path)) result.set(path, item);
+      else {
+        // A PUT can succeed just before the client loses its connection.
+        // Keep the new version authoritative, never silently remove either copy.
+        this.digestWarning = '同一路径还保留旧明文。请核对后通过关闭混合同步迁移剩余明文。';
+      }
+    }
+    if (subdir) for (const path of result.keys()) if (!path.startsWith(subdir)) result.delete(path);
+    return result;
+  }
+  async get(path, entry) {
+    if (!entry.plain) return super.get(path, entry);
+    const bytes = await this.raw.get(path, entry);
+    await this.raw.assertMissing(this.key(path));
+    return bytes;
+  }
+  async pluginTail(path, entry) {
+    if (!entry.plain) return super.pluginTail(path, entry);
+    const tail = await this.raw.pluginTail(path, entry);
+    await this.raw.assertMissing(this.key(path));
+    return tail;
+  }
+  getOssCrc64(path, entry) {
+    return entry.plain ? this.raw.getOssCrc64?.(path, entry) : null;
+  }
+  async assertMissing(path) {
+    await super.assertMissing(path);
+    if (this.legacy.has(path)) await this.raw.assertMissing(path);
+  }
+  async assertVersion(path, item) {
+    if (!item.plain) return super.assertVersion(path, item);
+    await this.raw.assertVersion(path, item);
+    await this.raw.assertMissing(this.key(path));
+  }
+  async put(path, bytes, previous, mtime) {
+    await this.verifyWrites();
+    if (!previous?.plain) {
+      if (this.legacy.has(path) && (!previous || previous.deleted)) await this.raw.assertMissing(path);
+      return super.put(path, bytes, previous, mtime);
+    }
+    if (previous.deleted) {
+      const [marker] = (await this.raw.versionPage(path, null, 2)).versions;
+      if (!marker?.deleted || marker.id !== previous.id) throw Error('明文删除标记已变化，请重新预览。');
+      return super.put(path, bytes, undefined, mtime);
+    }
+    await this.assertVersion(path, previous);
+    await this.raw.prepareDelete();
+    const etag = await super.put(path, bytes, undefined, mtime);
+    const current = { etag, size: bytes.byteLength };
+    const saved = await super.get(path, current);
+    if (await sha256(saved) !== await sha256(bytes)) throw Error('密文回读校验失败，已保留明文。');
+    await this.raw.remove(path, previous, async () => {
+      await this.assertMode();
+      await super.assertVersion(path, current);
+    });
+    return etag;
+  }
+  async remove(path, item, check) {
+    await this.assertMode();
+    if (item.plain) {
+      return this.raw.remove(path, item, async () => {
+        await check();
+        await this.raw.assertMissing(this.key(path));
+      });
+    }
+    return super.remove(path, item, async () => {
+      await check();
+      if (this.legacy.has(path)) await this.raw.assertMissing(path);
+    });
+  }
+  async versionPage(path, cursor, limit) {
+    if (!this.legacy.has(path)) return super.versionPage(path, cursor, limit);
+    // Ciphertext generations follow the original plaintext history. Keep
+    // the cursor namespace separate from opaque OSS version IDs.
+    if (!cursor?.plain) {
+      const page = await super.versionPage(path, cursor?.id, limit);
+      if (page.versions.length || page.next) {
+        return { ...page, next: page.next ? { id: page.next } : limit === 2 ? null : { plain: true } };
+      }
+    }
+    const page = await this.raw.versionPage(path, cursor?.id, limit);
+    return { versions: page.versions.map(v => ({ ...v, plain: true })), next: page.next ? { plain: true, id: page.next } : null };
+  }
+  readVersion(path, item) {
+    return item.plain ? this.raw.readVersion(path, item) : super.readVersion(path, item);
+  }
+  async deletedNotes(progress) {
+    const encrypted = await super.deletedNotes(progress);
+    const all = await this.raw.listForMigration();
+    const paths = new Set(encrypted.map(note => note.path));
+    const plain = await this.raw.deletedNotes(progress, '', key => this.legacy.has(key) ? key : '');
+    for (const note of plain) {
+      if (!this.legacy.has(note.path) || paths.has(note.path) || all.has(this.key(note.path))) continue;
+      encrypted.push({ ...note, marker: { ...note.marker, plain: true },
+        versions: note.versions.map(v => ({ ...v, plain: true })) });
+    }
+    return encrypted.sort((a, b) => b.deletedAt - a.deletedAt);
   }
 }

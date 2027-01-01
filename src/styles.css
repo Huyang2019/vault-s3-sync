@@ -151,7 +151,7 @@
 .yj-settings :is(.yj-keys, .yj-group) .setting-item-control:has(input:is([type=text], [type=password]), textarea) { width: 48%; }
 .yj-settings input[type=number] { width: 92px; text-align: right; }
 .yj-settings textarea { resize: vertical; line-height: 1.5; }
-.yj-feedback:not(:empty), .yj-alert:not(:empty), :is(.yj-settings, .yj-modal) .yj-review {
+.yj-feedback:not(:empty), .yj-alert:not(:empty), .yj-settings .yj-review, .modal.yj-modal .setting-item.yj-review {
   padding: 10px 14px;
   margin: 8px 0;
   border: 0;
@@ -178,7 +178,7 @@ body:not(.is-mobile) .modal.yj-modal { width: min(720px, 92vw); max-width: 92vw;
   font-weight: 600;
   background: var(--yj-wash);
 }
-.yj-modal .yj-actions {
+.modal.yj-modal .setting-item.yj-actions {
   position: sticky;
   z-index: 2;
   top: 0;
@@ -406,6 +406,9 @@ body:not(.is-mobile) .modal.yj-modal { width: min(720px, 92vw); max-width: 92vw;
     gap: 6px;
   }
   .yj-modal .setting-item-control:has(> button:nth-child(3):last-child) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .yj-modal .yj-missing-bulk .setting-item-control:has(> button:nth-child(3):last-child) {
+    grid-template-columns: auto repeat(2, minmax(0, 1fr));
+  }
   .yj-modal .yj-actions .setting-item-control { grid-template-columns: auto minmax(0, 1fr); }
   .yj-modal .yj-search .setting-item-control:has(> input + :last-child) { grid-template-columns: minmax(0, 1fr) auto; }
   .yj-modal .yj-search .setting-item-control > :is(select, button) { min-height: var(--input-height); }

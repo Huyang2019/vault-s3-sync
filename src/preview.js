@@ -5,6 +5,9 @@ import { SyncModal, labels, bindCounts, decorate, showChoices, button } from './
 
 const options = { up: '采用本地', down: '采用云端' };
 const category = row => row.action === 'moveLocal' ? 'move' : row.action;
+const missingChoices = cloud => cloud ?
+  [['', '跳过'], ['down', '恢复到本地'], ['deleteRemote', '删除云端']] :
+  [['', '跳过'], ['up', '恢复到云端'], ['trashLocal', '移入废纸篓']];
 
 class Preview extends SyncModal {
   constructor(app, rows, target, stats, deleteBatchLimit, resolve) {
@@ -17,6 +20,7 @@ class Preview extends SyncModal {
     this.category = '';
     this.query = '';
     this.filters = new Map();
+    this.missingGroups = [];
     this.batchApproved = false;
   }
   onOpen() {
@@ -123,14 +127,30 @@ class Preview extends SyncModal {
       for (const [choice, label] of [['', '删除云端'], ['skip', '跳过本次'], ['down', '恢复到本地']]) {
         this.bulk.addButton(b => b.setButtonText(label).onClick(() => {
           for (const row of this.filteredOld) row.choice = choice;
-          this.batchApproved = false;
-          this.batchToggle.setValue(false);
+          this.resetApproval();
           this.showPage();
           this.updateDeleteReview();
         }));
       }
     }
-    if (actions.has('missing')) this.contentEl.createEl('p', { text: '「单侧移除」默认保留现状。你可以逐项恢复。' });
+    if (actions.has('missing')) {
+      this.contentEl.createEl('p', { text: '「单侧移除」默认跳过。要移除仅剩的副本，请先选择操作，再到顶部确认移除。' });
+      for (const cloud of [true, false]) {
+        const matches = row => row.action === 'missing' && Boolean(row.entry) === cloud;
+        if (this.items.filter(matches).length < 2) continue;
+        const setting = decorate(new Setting(this.contentEl), 'yj-missing-bulk')
+          .setName(cloud ? '单侧移除 · 仅云端有文件' : '单侧移除 · 仅本地有文件');
+        this.missingGroups.push({ setting, matches });
+        for (const [choice, label] of missingChoices(cloud)) {
+          setting.addButton(b => b.setButtonText(label).onClick(() => {
+            for (const row of this.filtered) if (matches(row)) row.choice = choice;
+            this.resetApproval();
+            this.showPage();
+            this.updateDeleteReview();
+          }));
+        }
+      }
+    }
     this.list = this.contentEl.createDiv({ cls: 'vault-s3-plan' });
     this.filterRows();
   }
@@ -158,6 +178,10 @@ class Preview extends SyncModal {
       }));
     decorate(this.search, 'yj-search');
   }
+  resetApproval() {
+    this.batchApproved = false;
+    this.batchToggle.setValue(false);
+  }
   filterRows() {
     this.page = 0;
     for (const [key, button] of this.filters) {
@@ -179,21 +203,28 @@ class Preview extends SyncModal {
       this.bulk.settingEl.style.display = this.filteredOld.length ? '' : 'none';
       this.bulk.setDesc(`仅调整当前筛选结果所有页的 ${this.filteredOld.length} 个云端旧文件。`);
     }
+    for (const { setting, matches } of this.missingGroups) {
+      const count = this.filtered.filter(matches).length;
+      setting.settingEl.style.display = count ? '' : 'none';
+      setting.setDesc(`批量调整当前筛选中的 ${count} 项，含其他页。`);
+    }
     this.showPage();
     this.updateDeleteReview();
   }
   updateDeleteReview() {
-    let selected = 0;
+    let selected = 0, singleSided = 0;
     const counts = new Map();
     for (const row of this.items) {
       const action = selectedAction(row);
+      if (row.action === 'missing' && isRemoval(action)) singleSided++;
       if (action === 'deleteRemote') { selected++; continue; }
       counts.set(action, (counts.get(action) || 0) + 1);
     }
     const moves = counts.get('move') || 0;
     const trash = counts.get('trashLocal') || 0;
     const affected = selected + moves + trash;
-    const pending = this.deleteBatch && affected > 0 && !this.batchApproved;
+    const confirm = (this.deleteBatch || singleSided > 0) && affected > 0;
+    const pending = confirm && !this.batchApproved;
     let hidden = affected;
     if (this.filtered.length === this.items.length) hidden = 0;
     else if (affected) {
@@ -215,9 +246,12 @@ class Preview extends SyncModal {
     if (pending && selected) summary.push(`待确认删除 ${selected} · 本次删除 0`);
     else if (selected) summary.push(`删除云端 ${selected}`);
     this.summary.setText(bindCounts(summary.join(' · ')) || (this.stats.pluginsOnly ? '所选插件已一致。' : '两端文件内容一致。'));
-    this.deleteReview.settingEl.style.display = this.deleteBatch && affected ? '' : 'none';
-    this.deleteReview.setDesc(`已选 ${affected} 项。${trash ? '本地移入废纸篓 ' + trash + ' 项，' : ''}删除 ${selected} 项，云端移动 ${moves} 项（将移除旧路径）。` +
-      (pending ? '开启后才会执行这些操作。' : ''));
+    this.deleteReview.settingEl.style.display = confirm ? '' : 'none';
+    this.deleteReview.setName(singleSided ? '确认移除' : '确认批量移除');
+    const details = [trash && `本地移入废纸篓 ${trash} 项`, selected && `云端删除 ${selected} 项`,
+      moves && `云端移动 ${moves} 项（将移除旧路径）`].filter(Boolean);
+    this.deleteReview.setDesc(`已选 ${affected} 项。${details.join('，')}。` +
+      (singleSided ? `其中 ${singleSided} 项将移除仅剩的副本。` : '') + (pending ? '开启后才会执行这些操作。' : ''));
     let label = counts.has('verify') || counts.has('merge') || counts.has('up') || counts.has('down') || counts.has('moveLocal') ? '执行同步' : '确认完成';
     if (pending && trash) label = '跳过移除并同步其他项';
     else if (pending) label = moves ? '跳过云端移除并同步其他项' : '仅同步其他文件（不删除）';
@@ -228,7 +262,8 @@ class Preview extends SyncModal {
     if (plugins.some(p => p.choice === 'down') && (this.stats.pluginsOnly || label === '执行同步')) {
       label = plugins.some(p => p.choice === 'down' && !p.localHash) ? '确认安装并同步' : '确认更新并同步';
     }
-    this.actions.setName(hidden && !pending ? '含筛选外的 ' + hidden + ' 项移除或移动' : '');
+    this.actions.setName(singleSided && pending ? '移除前请在顶部确认' :
+      hidden && !pending ? '含筛选外的 ' + hidden + ' 项移除或移动' : '');
     this.execute.setButtonText(label);
     this.execute.buttonEl.classList.toggle('yj-destructive', Boolean(affected && !pending));
   }
@@ -239,7 +274,9 @@ class Preview extends SyncModal {
     for (const row of this.filtered.slice(this.page * size, (this.page + 1) * size)) {
       const choosingVersion = needsVersionChoice(row.action);
       const origin = row.source && !row.reason?.includes(row.source) ? '原位置 ' + row.source : '';
-      const description = [origin, row.reason].filter(Boolean).join(' · ');
+      const missing = row.action === 'missing';
+      const format = row.entry?.plain ? '云端明文' : '';
+      const description = [format, origin, row.reason].filter(Boolean).join(' · ');
       const setting = new Setting(this.list).setName(row.path);
       if (description) setting.setDesc(description);
       const badge = setting.settingEl.createEl('span', { cls: 'yj-badge' });
@@ -269,24 +306,21 @@ class Preview extends SyncModal {
         Object.assign(setting.settingEl.style, { flexWrap: 'wrap', overflowWrap: 'anywhere' });
         setting.controlEl.style.flexWrap = 'wrap';
       }
-      if (moving || choosingVersion || row.action === 'missing' || removal) setting.addDropdown(d => {
+      if (moving || choosingVersion || missing || removal) setting.addDropdown(d => {
         if (moving || removal) d.addOption('', labels[row.action]).addOption('skip', '跳过本次');
         else if (choosingVersion) d.addOption('', '保留两端').addOption('skip', '跳过本次');
-        else d.addOption('', '跳过');
+        else for (const [choice, label] of missingChoices(Boolean(row.entry))) d.addOption(choice, label);
         if (choosingVersion) {
           if (row.action === 'review' && row.hash) d.addOption('verify', '只核对内容（下载比对）');
           for (const [k, label] of Object.entries(options)) d.addOption(k, label);
-        } else if (!moving && !row.folder) {
+        } else if (removal && !row.folder) {
           if (!row.entry) d.addOption('up', '恢复到云端');
           else d.addOption('down', '恢复到本地');
         }
         d.setValue(row.choice || '').onChange(v => {
           row.choice = v;
           updateBadge();
-          if (removal || row.action === 'move') {
-            this.batchApproved = false;
-            this.batchToggle.setValue(false);
-          }
+          if (removal || row.action === 'move' || missing) this.resetApproval();
           this.updateDeleteReview();
         });
       });

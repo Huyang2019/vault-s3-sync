@@ -83,6 +83,7 @@ export class S3 {
   constructor(settings, credentials, transport) {
     Object.assign(this, destination(settings));
     this.bucket = settings.bucket;
+    this.mixed = settings.mixed === true;
     this.oss = /(?:^|\.)oss(?:-[a-z0-9-]+)?(?:\.dualstack)?\.aliyuncs\.com(?:\.cn)?$/i.test(new URL(this.root).hostname);
     this.request = transport;
     this.signing = { ...credentials, service: 's3', region: settings.region, cache: new Map() };

@@ -1045,3 +1045,88 @@ for (const encrypted of [false, true]) test((encrypted ? '加密' : '普通') + 
   pc.plugin.unload();
   phone.plugin.unload();
 });
+
+test('混合同步设置可取消，沿用原目录记录，手机独立解锁，预览及自动同步均不重传未改明文', async () => {
+  const { pc, phone, cloud, entries, raw, writes } = await pairedDevices(false);
+  const path = '以前.md', value = pc.data, password = 'isolated mixed sync';
+  const etag = raw.put(path, value);
+  const credentials = { accessKeyId: 'test', secretAccessKey: 'test' };
+  const enable = async (d, first) => d.plugin.configure({ ...d.plugin.settings, mixed: true }, credentials,
+    { enabled: true, password, confirmation: first ? password : '' });
+  for (const d of [pc, phone]) {
+    const { app, plugin, file } = d;
+    const secrets = new Map();
+    app.secretStorage = { getSecret: key => secrets.get(key), setSecret: (k, v) => secrets.set(k, v) };
+    app.indexes = new Map();
+    plugin.client = (s = plugin.settings) => ({
+      ...raw, ...destination(s), mixed: s.mixed, listForMigration: () => raw.list(),
+      prepareDelete() {}, assertMissing(key) { assert.ok(!entries.has(key)); },
+      async remove(key, entry, guard) {
+        this.assertVersion(key, entry);
+        await guard();
+        entries.delete(key);
+        cloud.delete(key);
+      }
+    });
+    app.vault.getFiles = () => file.path ? [file] : [];
+    d.body = value;
+    app.vault.readBinary = () => d.body;
+    app.vault.modifyBinary = (_f, bytes) => { d.body = bytes; file.stat.mtime++; d.emit('modify', file); };
+    app.vault.process = (f, change) => app.vault.modifyBinary(f, new TextEncoder().encode(change(new TextDecoder().decode(d.body))).buffer);
+    const create = app.vault.createBinary;
+    app.vault.createBinary = (path, bytes) => {
+      d.body = bytes;
+      create(path);
+      file.stat.mtime = file.stat.ctime = 1;
+    };
+    app.preview = (_app, rows, target) => {
+      assert.match(target, /混合同步/);
+      d.preview = Array.from(rows, r => r.action);
+      return d.cancel ? null : {};
+    };
+    app.ready();
+  }
+  await pc.app.vault.createBinary(path, value);
+  const original = destination(pc.plugin.settings).scope;
+  pc.app.indexes.set(original, new Map([[path, { etag, hash: await sha256(value) }]]));
+  pc.app.saveLocalStorage('vault-s3-sync-ready-' + original, 1);
+  await assert.rejects(enable(pc, true), /已取消混合同步/);
+  assert.equal(writes.length, 1);
+  assert.ok(!pc.plugin.settings.mixed);
+  pc.app.approveSwitch = true;
+  await enable(pc, true);
+  assert.equal(writes.length, 3);
+  assert.equal(cloud.get(path), value);
+  assert.ok(pc.plugin.settings.mixed);
+  await pc.plugin.run(true, false, () => {});
+  assert.deepEqual(pc.preview, ['same'], pc.plugin.summary);
+  assert.equal(writes.length, 3);
+  await enable(phone, false);
+  phone.cancel = true;
+  await phone.plugin.run(true);
+  assert.deepEqual(phone.preview, ['down'], phone.plugin.summary);
+  assert.ok(!phone.file.path);
+  await phone.plugin.run(false);
+  assert.ok(!phone.file.path);
+  phone.cancel = false;
+  await phone.plugin.run(true);
+  assert.equal(phone.file.path, path, phone.plugin.summary);
+  await pc.app.vault.modifyBinary(pc.file, new Uint8Array([3, 4]).buffer);
+  pc.cancel = true;
+  await pc.plugin.run(true);
+  assert.deepEqual(pc.preview, ['up'], pc.plugin.summary);
+  assert.equal(writes.length, 3);
+  await pc.plugin.run(false);
+  assert.match(pc.plugin.summary, /↑1 ↓0/);
+  assert.ok(!cloud.has(path));
+  await phone.plugin.run(true);
+  assert.deepEqual(phone.preview, ['down'], phone.plugin.summary);
+  assert.deepEqual(phone.body, pc.body, phone.plugin.summary);
+  const count = writes.length;
+  for (const d of [phone, pc]) {
+    await d.plugin.run(false);
+    assert.match(d.plugin.summary, /↑0 ↓0/);
+    d.plugin.unload();
+  }
+  assert.equal(writes.length, count);
+});

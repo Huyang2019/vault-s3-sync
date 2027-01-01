@@ -860,3 +860,178 @@ test('5 MiB 下载上限优先于旧删除记录，手动确认和自动删除�
   }
   assert.equal(base.size, 2);
 });
+
+for (const mobile of [false, true]) test('小文件分批传输，未改动的笔记不打断批次，本地写入保持串行 · ' + (mobile ? '手机' : '电脑'), async () => {
+  const cloud = service(), base = new Map(), files = {};
+  for (let i = 0; i < 28; i++) files['日记/' + String(i).padStart(2, '0') + '.md'] = '旧稿' + i;
+  const local = device(files), other = device(files);
+  local.mobile = other.mobile = mobile;
+  await sync(local, cloud, base);
+  const otherBase = new Map(base);
+  const edits = Object.keys(files).filter((_, i) => i % 2 === 0);
+  for (const path of edits) local.content.set(path, bytes('新版 ' + path));
+  let checks = 0;
+  cloud.verifyWrites = async () => { checks++; };
+  for (const [side, baseline, action, method] of [[local, base, 'up', 'put'], [other, otherBase, 'down', 'get']]) {
+    const rows = await planSync(side, cloud, baseline);
+    assert.deepEqual(rows.filter(r => r.action === action).map(r => r.path), edits);
+    const transfer = cloud[method], write = side.write.bind(side);
+    // Hold the first full batch until all requests arrive, regardless of digest timing.
+    const width = mobile ? 2 : 4;
+    const waiting = new Set(edits.slice(1, 1 + width));
+    let pending = 0, peak = 0, writing = false, release;
+    const gate = new Promise(resolve => { release = resolve; });
+    cloud[method] = async (...args) => {
+      peak = Math.max(peak, ++pending);
+      if (waiting.delete(args[0])) {
+        if (!waiting.size) release();
+        await gate;
+      }
+      pending--;
+      return transfer(...args);
+    };
+    side.write = async (...args) => {
+      assert.equal(writing, false);
+      writing = true;
+      await write(...args);
+      writing = false;
+    };
+    const progress = new SyncProgress(() => {}), completed = [];
+    const counts = await applyPlan(rows, side, cloud, baseline, () => {}, undefined,
+      { manual: !mobile, progress, onFile: (_, row) => completed.push(row.path) });
+    assert.equal(peak, width);
+    assert.equal(checks, 1);
+    assert.equal(counts[action], edits.length);
+    assert.deepEqual(completed, edits);
+    assert.equal(progress.info.done, edits.length);
+    assert.equal(progress.info.bytes, edits.reduce((n, p) => n + local.content.get(p).byteLength, 0));
+    assert.equal(progress.info.bytes, progress.info.totalBytes);
+  }
+  assert.deepEqual(other.content, local.content);
+  assert.deepEqual(otherBase, base);
+});
+
+test('批量上传失败时收齐在途结果，保留成功项，阻止后续上传和删除，重试不重复写入', async () => {
+  const cloud = service(), local = device({ old: '不能误删' }), base = new Map();
+  await sync(local, cloud, base);
+  local.content.delete('old');
+  for (const p of 'abcdefg') local.content.set(p, bytes(p));
+  const rows = await planSync(local, cloud, base);
+  const saved = new Map(base), done = [], put = cloud.put;
+  let running = 0;
+  cloud.put = async (p, ...args) => {
+    if (p === 'c') throw Error('拒绝写入');
+    running++;
+    await new Promise(resolve => setImmediate(resolve));
+    running--;
+    return put(p, ...args);
+  };
+  await assert.rejects(applyPlan(rows, local, cloud, base, changes => {
+    assert.equal(running, 0);
+    for (const [p, value] of changes) saved.set(p, value);
+  }, undefined, { onFile: (_, row) => done.push(row.path) }), /c — 拒绝写入/);
+  assert.deepEqual(done, ['a', 'b', 'd', 'e']);
+  assert.deepEqual(saved, base);
+  assert.deepEqual([...saved.keys()].sort(), ['a', 'b', 'd', 'e', 'old']);
+  assert.deepEqual([...cloud.data.keys()].sort(), [...saved.keys()].sort());
+  const retry = await planSync(local, cloud, saved);
+  assert.deepEqual(retry.filter(r => r.action === 'up').map(r => r.path), ['c', 'f', 'g']);
+  cloud.put = put;
+  retry.find(r => r.path === 'old').choice = 'skip';
+  assert.equal((await apply(retry, local, cloud, saved)).up, 3);
+  assert.ok(cloud.data.has('old'));
+});
+
+test('批量下载后按顺序核对本地版本，不覆盖期间修改，也不写入后续预取项', async () => {
+  const cloud = service(), base = new Map(), local = device({ a: 'a', b: 'b', c: 'c', d: 'd', e: 'e', f: 'f' });
+  await sync(local, cloud, base);
+  for (const [p, item] of cloud.data) await cloud.put(p, bytes('云端' + p), item);
+  const rows = await planSync(local, cloud, base);
+  const get = cloud.get, fetched = [], saved = [];
+  cloud.get = async (p, entry) => {
+    fetched.push(p);
+    if (p === 'c') local.content.set('c', bytes('本地编辑'));
+    return get(p, entry);
+  };
+  await assert.rejects(applyPlan(rows, local, cloud, base, changes => saved.push(...changes.keys())), /c — local changed/);
+  assert.deepEqual(fetched, ['a', 'b', 'c', 'd', 'e']);
+  assert.deepEqual(saved, ['a', 'b']);
+  assert.deepEqual(local.content.get('c'), bytes('本地编辑'));
+  for (const p of 'def') assert.deepEqual(local.content.get(p), bytes(p));
+});
+
+test('并行上传时暂停会先保存整批结果，结束后不启动下一批', async () => {
+  const local = device({ a: 'a', b: 'b', c: 'c', d: 'd', e: 'e', f: 'f' }), cloud = service(), base = new Map();
+  const rows = await planSync(local, cloud, base);
+  const saved = [], put = cloud.put;
+  let paused;
+  const progress = new SyncProgress((info, state) => {
+    if (state !== 'paused') return;
+    paused = { ...info, saved: saved.slice() };
+    progress.cancel();
+  });
+  cloud.put = async (p, ...args) => {
+    if (p === 'b') progress.toggle();
+    await new Promise(resolve => setImmediate(resolve));
+    return put(p, ...args);
+  };
+  await assert.rejects(applyPlan(rows, local, cloud, base, changes => saved.push(...changes.keys()),
+    undefined, { progress }), SyncCancelled);
+  assert.deepEqual(paused.saved, ['a', 'b', 'c', 'd', 'e']);
+  assert.deepEqual([paused.done, paused.bytes, paused.total, paused.path], [5, 5, 6, 'f']);
+  assert.equal(cloud.data.has('f'), false);
+});
+
+test('大文件、选版备份与跳过项不参与并行上传，预览后的云端更新不被覆盖', async () => {
+  const local = device({ a: 'a', b: 'b', c: 'c', d: 'd', e: 'e', f: 'f', g: 'g', h: 'h', i: 'i' });
+  const cloud = service(), base = new Map();
+  await sync(local, cloud, base);
+  for (const p of local.content.keys()) local.content.set(p, bytes('本地' + p));
+  local.content.set('d', new ArrayBuffer(256 * 1024 + 1));
+  await cloud.put('f', bytes('冲突'), cloud.data.get('f'));
+  const rows = await planSync(local, cloud, base);
+  rows.find(r => r.path === 'i').choice = 'skip';
+  const conflict = rows.find(r => r.path === 'f');
+  assert.equal(conflict.action, 'conflict');
+  conflict.choice = 'up';
+  const old = base.get('h');
+  await cloud.put('h', bytes('另一台设备'), cloud.data.get('h'));
+  const put = cloud.put, running = new Set();
+  cloud.put = async (p, ...args) => {
+    running.add(p);
+    if (running.has('d') || running.has('f')) assert.equal(running.size, 1);
+    await new Promise(resolve => setImmediate(resolve));
+    running.delete(p);
+    return put(p, ...args);
+  };
+  await assert.rejects(apply(rows, local, cloud, base), /h — 412/);
+  assert.equal(running.size, 0);
+  assert.equal(base.get('h'), old);
+  assert.deepEqual(cloud.data.get('h').bytes, bytes('另一台设备'));
+  assert.deepEqual(cloud.data.get('i').bytes, bytes('i'));
+  assert.deepEqual(local.backups, [['f', bytes('冲突'), '云端']]);
+  for (const p of 'abcdefg') assert.deepEqual(cloud.data.get(p).bytes, local.content.get(p));
+});
+
+test('单侧移除手动删云端仍校验两侧，错误方向和超限选择均不执行', async () => {
+  const local = device({ a: '原稿' }), cloud = service(), base = new Map();
+  await sync(local, cloud, base);
+  local.content.delete('a');
+  await cloud.put('a', bytes('云端改稿'), cloud.data.get('a'));
+  const rows = await planSync(local, cloud, base);
+  assert.equal(rows[0].action, 'missing');
+  const apply = () => applyPlan(rows, local, cloud, base, () => {}, undefined, { batchApproved: true });
+  rows[0].choice = 'trashLocal';
+  assert.equal((await apply()).missing, 1);
+  rows[0].choice = 'deleteRemote';
+  rows[0].blocked = { down: '超限' };
+  assert.equal((await apply()).missing, 1);
+  rows[0].blocked = undefined;
+  local.content.set('a', bytes('恢复'));
+  await assert.rejects(apply(), /本地文件已变更/);
+  local.content.delete('a');
+  await cloud.put('a', bytes('再次编辑'), cloud.data.get('a'));
+  await assert.rejects(apply(), /412/);
+  assert.deepEqual(cloud.data.get('a').bytes, bytes('再次编辑'));
+  assert.ok(base.has('a'));
+});

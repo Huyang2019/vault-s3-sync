@@ -3,7 +3,7 @@ import { PLUGIN_PREFIX, sha256 } from './s3.js';
 import { prepareMerge, mergedText, commitNote } from './merge.js';
 import { DigestCache } from './digests.js';
 import { protectRenames, groupCloudMoves, prepareMoveChecksums, groupLocalMoves, applyLocalMove } from './moves.js';
-import { needsVersionChoice, wantsRemoteDelete, isDeleteBatch, executionAction } from './decisions.js';
+import { needsVersionChoice, wantsRemoteDelete, isDeleteBatch, isRemoval, selectedAction, executionAction } from './decisions.js';
 
 export { needsVersionChoice, wantsRemoteDelete, isDeleteBatch };
 export const BACKUPS = '云笺冲突副本';
@@ -57,14 +57,13 @@ function matchesListing(md5, size, entry) {
   return md5 === tag.toLowerCase();
 }
 
-// Across modes the ETags are unrelated. Only a verified destination digest
-// can rebind a path previously synced on this device. Keep the old hash
-// for detecting moves and one-sided edits, never the old mode's ETag.
+// Only unchanged plaintext retains its ETag in mixed mode. Across an actual
+// conversion, rebind a baseline only with a verified destination digest.
 export function carryBaselines(baseline, previous, versions) {
   for (const [path, old] of previous) {
     if (!/^[a-f0-9]{64}$/.test(old?.hash) || path.startsWith(PLUGIN_PREFIX) || path.startsWith(CONFIG_PREFIX) || baseline.has(path)) continue;
     const entry = versions.get(path);
-    const next = { ...old, etag: entry?.digest === old.hash ? entry.etag : null };
+    const next = { ...old, etag: entry?.digest === old.hash || (entry?.plain && entry.etag === old.etag) ? entry.etag : null };
     // A skipped removal inferred across modes still needs manual approval.
     if (entry) next.pendingDelete = true;
     baseline.set(path, next);
@@ -239,7 +238,8 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
       continue;
     }
     const overBothLimits = Boolean(blocked.up && blocked.down);
-    const ossChecksumCandidate = !remote.encrypted && remote.oss && file && entry && file.size > 0 &&
+    const useCipher = remote.encrypted && !entry?.plain;
+    const ossChecksumCandidate = !useCipher && remote.oss && file && entry && file.size > 0 &&
       file.size === entry.size && !/^"?[a-f0-9]{32}"?$/i.test(entry.etag);
     const canStreamComparison = ossChecksumCandidate && local.canStreamDigests;
     let digest, cloudCrc64;
@@ -271,7 +271,9 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
     else if (!file || !entry) {
       row.action = base ? 'missing' : (file ? 'up' : 'down');
       if (!file && base) row.reason = base.etag === null && !entry.digest ?
-        '本地已移除，无法核验切换前后的云端内容，保留云端文件' : '本地已移除，云端有改动';
+        '本地已移除，无法核验切换前后的云端内容' : '本地已移除，云端有改动';
+      if (!entry && base) row.reason = row.hash !== base.hash ?
+        '云端缺失，本地有改动' : '云端缺失，尚未确认删除';
     } else if (!digest) row.action = 'review';
     else if (cloudUnchanged(base, entry)) {
       row.action = base.hash === row.hash ? 'same' : 'up';
@@ -284,9 +286,9 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
     else if (crc64Match) {
       row.action = 'same';
       row.verifiedByOssCrc64 = true;
-    } else if (!remote.encrypted && matchesListing(digest.md5, file.size, entry)) row.action = 'same';
+    } else if (!useCipher && matchesListing(digest.md5, file.size, entry)) row.action = 'same';
     else if (base?.hash === row.hash && (base.etag || remote.encrypted && entry.digest)) row.action = 'down';
-    else if (remote.encrypted && !base?.etag && file.size === entry.size) {
+    else if (useCipher && !base?.etag && file.size === entry.size) {
       if (entry.digest) row.action = 'conflict';
       else if (settings.manual || local.mobile || blocked.down) row.action = 'review';
       else {
@@ -295,7 +297,7 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
         active();
         row.action = cloudHash === digest.hash ? 'same' : 'conflict';
       }
-    } else if (settings.manual && remote.encrypted && !remote.oss && !entry.digest && base?.etag && file.size === entry.size) {
+    } else if (settings.manual && useCipher && !remote.oss && !entry.digest && base?.etag && file.size === entry.size) {
       row.action = 'review';
     } else if (crc64Match === false || base || file.size !== entry.size) {
       row.action = 'conflict';
@@ -317,7 +319,7 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
     if (row.action === 'up' && remote.oss && /\.md$/i.test(path)) row.mtime = file.mtime;
     if (row.action === 'review') {
       const multipart = /^"?[a-f0-9]{32}-\d+"?$/i.test(entry.etag);
-      const detail = remote.encrypted && !entry.digest ? '暂无此版本的加密摘要，可先在原设备同步，或手动下载核对' :
+      const detail = useCipher && !entry.digest ? '暂无此版本的加密摘要，可先在原设备同步，或手动下载核对' :
         multipart ? '云端为分片上传，内容尚未核对' : '内容尚未核对';
       row.reason = `两端均约 ${displayMiB(file.size)}，${detail}`;
     }
@@ -360,14 +362,14 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
           // encrypted path. Never search older drafts for a matching hash.
           if (!previous?.id || previous.deleted || previous.id === 'null' || previous.id === marker.id ||
               !previous.etag || previous.size !== row.localSize || previous.size > downloadLimit) {
-            row.reason = '无法核对云端删除前的版本，保留本地文件';
+            row.reason = '仅本地有文件，无法核对云端删除前的版本';
             continue;
           }
           active();
           const hash = await sha256(await remote.readVersion(row.path, previous));
           active();
           if (hash !== row.hash) {
-            row.reason = '本地内容与云端删除前的版本不同，保留本地文件';
+            row.reason = '本地内容与云端删除前的版本不同';
             continue;
           }
           row.deletedVersion = { id: previous.id, etag: previous.etag, size: previous.size };
@@ -381,7 +383,7 @@ export async function planSync(local, remote, baseline, active = () => {}, cache
           row.reason += ' · 加密模式仅手动处理';
         }
       } catch (error) {
-        row.reason = '未能核实云端删除，保留本地 · ' + error.message;
+        row.reason = '仅本地有文件，未能核实云端删除 · ' + error.message;
       }
     }
   }
@@ -407,6 +409,39 @@ function transferBytes(row, action) {
   return 0;
 }
 
+// Only independent, one-way transfers can share a batch. A first request in
+// each direction runs alone so a permission failure stops the run immediately.
+function* transferBatches(rows, width) {
+  const started = new Set();
+  let pending = [];
+  for (const row of rows) {
+    const { action, localSize, entry } = row;
+    // Unchanged notes often alternate with edited ones in path order.
+    if (!row.choice && (action === 'same' || action === 'excluded')) {
+      yield [row];
+      continue;
+    }
+    const small = !row.choice && !row.blocked && !row.expectedHash &&
+      (action === 'up' || action === 'down') &&
+      (action === 'up' ? localSize : entry?.size) <= 256 * 1024;
+    if (pending.length && (!small || pending[0].action !== action)) {
+      yield pending;
+      pending = [];
+    }
+    if (!small || !started.has(action)) {
+      if (small) started.add(action);
+      yield [row];
+    } else {
+      pending.push(row);
+      if (pending.length === width) {
+        yield pending;
+        pending = [];
+      }
+    }
+  }
+  if (pending.length) yield pending;
+}
+
 export async function applyPlan(rows, local, remote, baseline, checkpoint, active = () => {},
     { manual = true, deleteMode = 'manual', deleteBatchLimit = DEFAULT_DELETE_BATCH_LIMIT, batchApproved = false, progress, archive, onFile, excludedFolders, uploadLimitMiB = DEFAULT_LIMIT_MIB } = {}) {
   const emptyDirs = new Set();
@@ -414,10 +449,12 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
   const counts = { verify: 0, folders: 0, trashLocal: 0, pendingTrash: 0, merge: 0, move: 0, moveLocal: 0, up: 0, down: 0, deleteRemote: 0, pendingDelete: 0, pendingMove: 0, conflict: 0, review: 0, missing: 0, skip: 0, excluded: 0 };
   const deletions = rows.filter(wantsRemoteDelete);
   const batch = isDeleteBatch(rows, deleteBatchLimit);
-  const policy = { manual, batch, batchApproved, deleteMode };
+  // Share the preview's confirmation, without persisting a one-off choice on other files.
+  const singleSided = manual && rows.some(row => row.action === 'missing' && isRemoval(selectedAction(row)));
+  const policy = { manual, batch: batch || singleSided, batchApproved, deleteMode };
   const unconfirmed = new Set(deletions.map(row => row.renamedTo).filter(Boolean));
   const dirty = new Map();
-  let checked = false;
+  let writeCheck;
   const state = { stage: 'sync', done: 0, total: 0, bytes: 0, totalBytes: 0 };
   if (progress) {
     for (const row of rows) {
@@ -441,6 +478,55 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
     else baseline.set(path, value);
     dirty.set(path, value);
   }
+  function completed(action, row) {
+    counts[action]++;
+    onFile?.(action, row);
+    if (progress) {
+      state.done++;
+      state.bytes += transferBytes(row, action);
+    }
+  }
+  async function transfer(group, action) {
+    // Drain every request before checkpointing, pausing, or reporting a failure.
+    // Successful PUTs must be recorded even if another file failed first.
+    const results = await Promise.allSettled(group.map(async row => {
+      const { path, hash, entry, localSize } = row;
+      if (row.blocked?.[action]) throw Error(row.blocked[action]);
+      if (action === 'down') return remote.get(path, entry);
+      writeCheck ??= Promise.resolve(remote.verifyWrites());
+      await writeCheck;
+      if (needsVersionChoice(row.action)) await local.backup(path, await remote.get(path, entry), '云端');
+      const data = await local.read(path, localSize);
+      if (await sha256(data) !== hash) throw Error('本地文件已变更，请重新预览。');
+      active();
+      return remote.put(path, data, entry, row.mtime);
+    }));
+    const errors = [];
+    for (const [i, row] of group.entries()) {
+      const { path, hash, entry, localSize } = row;
+      const result = results[i];
+      try {
+        if (result.status === 'rejected') throw result.reason;
+        if (action === 'up') {
+          record(path, { hash, etag: result.value });
+          unconfirmed.delete(path);
+        } else {
+          // Serialize local writes: two downloads may create the same parent folder.
+          const bytes = result.value;
+          const newHash = await sha256(bytes);
+          if (row.expectedHash && newHash !== row.expectedHash) throw Error('云端内容已变化，请重新预览。');
+          active();
+          await local.write(path, bytes, hash, needsVersionChoice(row.action), localSize);
+          record(path, { hash: newHash, etag: entry.etag });
+        }
+        completed(action, row);
+      } catch (error) {
+        errors.push(path + ' — ' + (error?.message ?? String(error)));
+        if (action === 'down') break;
+      }
+    }
+    if (errors.length) throw Error(errors.join('\n'));
+  }
   try {
     // Retain known moves across restarts and batch protection across partial runs.
     for (const row of rows) {
@@ -461,9 +547,11 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
     }
     await flush();
     // Upload renamed files before removing their old cloud paths.
-    for (const row of [...rows.filter(row => !wantsRemoteDelete(row)), ...deletions]) {
+    const ordered = [...rows.filter(row => !wantsRemoteDelete(row)), ...deletions];
+    for (const group of transferBatches(ordered, local.mobile ? 2 : 4)) {
+      const row = group[0];
       active();
-      if (dirty.size >= 128) await flush();
+      if (dirty.size + group.length > 128) await flush();
       if (row.action === 'moveSource' || row.action === 'moveLocalSource') continue;
       if (row.action === 'excluded') { counts.excluded++; continue; }
       const { path, hash, entry, localSize } = row;
@@ -483,6 +571,10 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
       if (progress) {
         await progress.step({ ...state, action, path, source: row.source }, flush);
         active();
+      }
+      if (action === 'up' || action === 'down') {
+        await transfer(group, action);
+        continue;
       }
       try {
         if (row.blocked?.[action]) throw Error(row.blocked[action]);
@@ -504,12 +596,18 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
             if (progress) state.done++;
             continue;
           }
-          const [marker, previous] = await remote.ossVersions(path);
-          const expected = row.deletedVersion;
-          if (!row.marker || !marker?.deleted || marker.id !== row.marker || baseline.get(path)?.hash !== hash ||
-              (expected && (previous?.id !== expected.id || previous.deleted ||
-                previous.etag !== expected.etag || previous.size !== expected.size))) {
-            throw Error('云端删除状态已变化，已保留本地文件，请重新预览。');
+          if (row.action === 'missing') {
+            // Explicitly discarding a local edit does not require an OSS marker.
+            // Recheck absence now. LocalVault.trash checks the preview stamp and hash.
+            await remote.assertMissing(path);
+          } else {
+            const [marker, previous] = await remote.ossVersions(path);
+            const expected = row.deletedVersion;
+            if (!row.marker || !marker?.deleted || marker.id !== row.marker || baseline.get(path)?.hash !== hash ||
+                (expected && (previous?.id !== expected.id || previous.deleted ||
+                  previous.etag !== expected.etag || previous.size !== expected.size))) {
+              throw Error('云端删除状态已变化，已保留本地文件，请重新预览。');
+            }
           }
           active();
           await local.trash(path, localSize, row.stamp, hash, active);
@@ -533,7 +631,7 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
           const bytes = await validateLocal(remote.encrypted && !entry);
           const etag = entry?.etag ?? await remote.copy(row.source, row.sourceEntry, path, bytes);
           await remote.remove(row.source, row.sourceEntry, async () => {
-            await remote.assertVersion(path, { etag, size: localSize });
+            await remote.assertVersion(path, entry || { etag, size: localSize });
             await validateLocal();
             // If removing the old key fails, retain the verified copy even when
             // its ETag cannot be compared with MD5 on the next pass.
@@ -543,22 +641,6 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
           record(row.source, null);
           emptyDirs.add(parent(row.source));
           unconfirmed.delete(path);
-        } else if (action === 'up') {
-          if (!checked) { await remote.verifyWrites(); checked = true; }
-          if (needsVersionChoice(row.action)) await local.backup(path, await remote.get(path, entry), '云端');
-          const data = await local.read(path, localSize);
-          if (await sha256(data) !== hash) throw Error('本地文件已变更，请重新预览。');
-          active();
-          const etag = await remote.put(path, data, entry, row.mtime);
-          record(path, { hash, etag });
-          unconfirmed.delete(path);
-        } else if (action === 'down') {
-          const bytes = await remote.get(path, entry);
-          const newHash = await sha256(bytes);
-          if (row.expectedHash && newHash !== row.expectedHash) throw Error('云端内容已变化，请重新预览。');
-          active();
-          await local.write(path, bytes, hash, needsVersionChoice(row.action), localSize);
-          record(path, { hash: newHash, etag: entry.etag });
         } else if (action === 'deleteRemote') {
           await remote.remove(path, entry, async () => {
             await local.assertMissing(path);
@@ -567,12 +649,7 @@ export async function applyPlan(rows, local, remote, baseline, checkpoint, activ
           record(path, null);
           emptyDirs.add(parent(path));
         } else throw Error('未知同步操作。');
-        counts[action]++;
-        onFile?.(action, row);
-        if (progress) {
-          state.done++;
-          state.bytes += transferBytes(row, action);
-        }
+        completed(action, row);
       } catch (error) { throw Error(path + ' — ' + error.message); }
     }
   } finally { await flush(); }

@@ -168,10 +168,15 @@ export default class VaultS3Sync extends Plugin {
   }
   async switchMode(raw, draft, encryption, pinned, pending) {
     const options = { ...encryption, encrypt: encryption.enabled, pinned, configDir: this.local.configDir,
+      mixed: draft.mixed, leavingMixed: Boolean(pinned && this.settings.mixed && !draft.mixed),
       limitMiB: Math.min(draft.uploadLimitMiB, draft.downloadLimitMiB) };
     const plan = await planSwitch(raw, this.app.secretStorage, options, pending);
     if (this.stopped) throw Error('插件已停用。');
-    if (!pending && !plan.source.size && options.encrypt && !plan.plainMarker) {
+    if (plan.mixed) {
+      if (!plan.mixedMarker && !await confirmSwitch(this, plan)) throw Error('已取消混合同步，云端文件未改动。');
+      return runSwitch(plan, options, { active: () => { if (this.stopped) throw Error('插件已停用。'); } });
+    }
+    if (!pending && !plan.source.size && options.encrypt && !plan.plainMarker && !plan.mixedMarker) {
       if (encryption.cleanup) throw Error('未找到需要迁移的旧明文文件。');
       return { id: plan.id || await setupEncryption(raw, this.app.secretStorage, encryption.password, encryption.confirmation) };
     }
@@ -227,6 +232,7 @@ export default class VaultS3Sync extends Plugin {
     if (!validLimitMiB(draft.downloadLimitMiB)) throw Error('单文件下载上限须填写 MiB 正整数。');
     if (!validDeleteBatchLimit(draft.deleteBatchLimit)) throw Error('批量删除确认阈值须填写正整数。');
     const excluded = compileExclusions(draft);
+    if (!encryption?.enabled || encryption.cleanup || this.pendingSwitch(draft)) delete draft.mixed;
     const raw = this.client(draft, secrets);
     return this.withTask(async () => {
       const pinned = this.settings.encryptionId;
@@ -234,7 +240,7 @@ export default class VaultS3Sync extends Plugin {
       const pending = this.pendingSwitch(draft);
       let switched;
       if (!sameTarget && this.pendingSwitch()) throw Error('请先在原目录完成加密模式切换。');
-      if (pending || encryption?.cleanup || (encryption?.enabled && (!pinned || !sameTarget)) ||
+      if (pending || encryption?.cleanup || (encryption?.enabled && (!pinned || !sameTarget || Boolean(draft.mixed) !== Boolean(this.settings.mixed))) ||
           (pinned && sameTarget && encryption?.enabled === false)) {
         switched = await this.switchMode(raw, draft, encryption, sameTarget ? pinned : undefined, pending);
         if (switched.remaining) {
@@ -262,6 +268,10 @@ export default class VaultS3Sync extends Plugin {
       for (const [field, id] of Object.entries(keys)) {
         if (secrets[field] || this.app.secretStorage.getSecret(NS + id)) this.app.secretStorage.setSecret(NS + id, secrets[field] || '');
       }
+      if (switched?.mixed) {
+        this.scan.reset();
+        this.app.saveLocalStorage(NS + 'ready-' + destination(draft).scope, false);
+      }
       if (switched?.token) {
         const scope = destination(draft).scope;
         const wasReady = this.app.loadLocalStorage(NS + 'ready-' + scope);
@@ -288,7 +298,7 @@ export default class VaultS3Sync extends Plugin {
       }
       this.app.saveLocalStorage(NS + 'settings', draft);
       this.settings = { ...draft };
-      if (!sameTarget || pinned !== draft.encryptionId) this.resetSummary();
+      if (!sameTarget || pinned !== draft.encryptionId || switched?.mixed) this.resetSummary();
       if (switched?.token) {
         this.app.saveLocalStorage(switchKey(draft), null);
         try {
@@ -561,7 +571,7 @@ export default class VaultS3Sync extends Plugin {
       }
       // A settings check is not a confirmed first sync. 'forget' only refers
       // to an old index entry whose file is absent on both sides.
-      if (beforePreview && !plugins.length && !configs.length && rows.every(row => row.action === 'same' || row.action === 'forget')) {
+      if (beforePreview && !(remote.mixed && !lastSync) && !plugins.length && !configs.length && rows.every(row => row.action === 'same' || row.action === 'forget')) {
         new Notice('两端文件内容一致。' + (remote.digestWarning || ''));
         return;
       }
@@ -571,7 +581,7 @@ export default class VaultS3Sync extends Plugin {
         this.progress = null;
         beforePreview?.();
         this.status?.setText('云笺 · 等待确认');
-        approval = await preview(this.app, rows, (remote.encrypted ? '🔒 端到端加密 · ' : '') + remote.root + '/' + remote.prefix, this,
+        approval = await preview(this.app, rows, (remote.mixed ? '混合同步 · 新增和修改将加密 · ' : remote.encrypted ? '🔒 端到端加密 · ' : '') + remote.root + '/' + remote.prefix, this,
           { plugins, pluginsOnly, configs, settingsOnly, hits: cache.hits, reads: cache.reads, unchanged: cache.unchanged, verifiedByOssCrc64: verified.length,
             digestMatches: cache.digestMatches, digestWarning: remote.digestWarning });
         if (!approval) {

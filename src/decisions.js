@@ -7,6 +7,11 @@ export function needsVersionChoice(action) {
 export function selectedAction(row) {
   if (row.action === 'skip' || row.action === 'excluded') return row.action;
   if (row.action === 'deleteRemote' && row.blocked?.down) return 'skip';
+  if (row.action === 'missing') {
+    const restore = row.entry ? 'down' : 'up';
+    const remove = row.entry ? 'deleteRemote' : 'trashLocal';
+    if (row.blocked?.[restore] || (row.choice !== restore && row.choice !== remove)) return 'missing';
+  }
   return row.choice || row.action;
 }
 
@@ -24,6 +29,8 @@ export function isDeleteBatch(rows, limit) {
 }
 
 export function executionAction(row, baseline, { manual, batch, batchApproved, deleteMode }) {
+  // Choices about the last remaining copy are valid only in a manual preview.
+  if (!manual && row.action === 'missing') return 'missing';
   if (!manual && row.action === 'deleteRemote' && row.holdDelete) return 'pendingDelete';
   const action = selectedAction(row);
   if (action === 'trashLocal' && (manual ? batch && !batchApproved : row.manualTrash || batch || baseline.get(row.path)?.pendingTrash)) {

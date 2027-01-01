@@ -1,6 +1,6 @@
 import { CONFIG_PREFIX, isConfigPath } from './config-schema.js';
 import { ENCRYPTED_PREFIX, PLUGIN_PREFIX, SWITCH_KEY, PLAIN_KEY, sha256 } from './s3.js';
-import { headerKey, headerSize, manifestKey, objects, encryptedPath, openRemote, setupEncryption } from './encryption.js';
+import { headerKey, headerSize, mixedKey, manifestKey, objects, encryptedPath, openRemote, setupEncryption } from './encryption.js';
 import { MIB, pathIssue, fold } from './sync.js';
 import { noteText } from './merge.js';
 
@@ -55,18 +55,24 @@ async function checkArchive(raw, inventory, id) {
 function checkNamespace(inventory) {
   for (const key of inventory.keys()) {
     if (key.startsWith(ENCRYPTED_PREFIX) && !key.startsWith(objects) &&
-        key !== PLAIN_KEY && key !== headerKey && key !== SWITCH_KEY && key !== manifestKey) {
+        key !== mixedKey && key !== PLAIN_KEY && key !== headerKey && key !== SWITCH_KEY && key !== manifestKey) {
       throw Error('发现无法识别的加密对象，已暂停切换。请核对云笺版本。');
     }
   }
 }
 
-// Preview is read-only on the bucket. The full inventory is available only
-// here; ordinary plaintext sync must never accept an encrypted namespace.
+// Preview is read-only on the bucket. Ordinary plaintext sync must
+// never accept an encrypted namespace.
 export async function planSwitch(raw, storage, options, pending) {
   const { encrypt, pinned, password, confirmation, configDir, limitMiB } = options;
   const inventory = await raw.listForMigration();
   const lock = inventory.get(SWITCH_KEY);
+  const mixedMarker = inventory.get(mixedKey);
+  const mixed = Boolean(encrypt && options.mixed && !pending);
+  if (mixedMarker && !mixed && !pending && !options.leavingMixed) {
+    throw Error('此目录已启用混合同步，请同时开启端到端加密和混合同步。');
+  }
+  if (mixed && inventory.has(PLAIN_KEY)) throw Error('此目录仍有遗留密文，请先完成原目录切换。');
   if (pending && (pending.encrypt !== encrypt || (pinned && pending.id !== pinned))) {
     throw Error('请先完成上次的加密模式切换。');
   }
@@ -96,7 +102,12 @@ export async function planSwitch(raw, storage, options, pending) {
   if (plainMarker && (plainMarker.size !== 64 || new TextDecoder().decode(await raw.get(PLAIN_KEY, plainMarker)) !== id)) throw changed();
   const skipped = new Set();
   for (const [path, item] of source) {
+    if (mixed) {
+      if (!mixedMarker && encrypted.has(path)) throw Error(path + ' · 云端同时存在明文和密文，请先处理同名冲突。');
+      continue;
+    }
     if (Math.max(item.size, target.get(path)?.size || 0) > limitMiB * MIB) {
+      if (mixedMarker) throw Error(path + ' · 退出混合同步前请先调高传输上限，以免遗漏文件。');
       skipped.add(path);
       continue;
     }
@@ -105,7 +116,7 @@ export async function planSwitch(raw, storage, options, pending) {
       catch (error) { throw Error(path + ' · ' + error.message); }
     }
   }
-  return { raw, storage, secure, id, lock, pending, encrypt, configDir, source, target, skipped, plainMarker };
+  return { raw, storage, secure, id, mixed, mixedMarker, lock, pending, encrypt, configDir, source, target, skipped, plainMarker };
 }
 
 async function verifyPair(path, bytes, to, item, existing = false) {
@@ -245,6 +256,20 @@ export async function runSwitch(plan, options, hooks) {
   const { raw, storage, encrypt, pending, source, target, configDir } = plan;
   const { active, progress, remember, journal } = hooks;
   let { secure, id, lock } = plan;
+  if (plan.mixed) {
+    active();
+    if (!id) id = await setupEncryption(raw, storage, options.password, options.confirmation);
+    let etag = plan.mixedMarker?.etag;
+    if (!etag) {
+      secure ??= await openRemote(raw, storage, id, false, true);
+      active();
+      etag = await secure.startMixed(source);
+    }
+    // Reopen with the same checks as a second device before saving settings.
+    const remote = await openRemote(raw, storage, id);
+    if (remote.marker?.etag !== etag) throw changed();
+    return { id, mixed: true };
+  }
   if (pending && pending.token !== hooks.token) throw changed();
   const done = await journal.load();
   const skipped = new Set(plan.skipped);
@@ -410,6 +435,9 @@ export async function runSwitch(plan, options, hooks) {
     for (const copy of receipt.copies || []) digests.set(copy.path, copy);
   }
   await guard();
+  const mixed = final.get(mixedKey);
+  if ((mixed || plan.mixedMarker) && !same(mixed, plan.mixedMarker)) throw changed();
+  if (mixed) await raw.remove(mixedKey, mixed, guard);
   let retained = markerEntry;
   if (markerEntry && (encrypt || !skipped.size)) await raw.remove(PLAIN_KEY, markerEntry, guard);
   if (encrypt) {

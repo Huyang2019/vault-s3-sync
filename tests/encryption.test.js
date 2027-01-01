@@ -4,7 +4,7 @@ import 'fake-indexeddb/auto';
 import { openIndex } from '../src/state.js';
 import { DOMParser } from '@xmldom/xmldom';
 import { S3, sha256, destination, PLUGIN_PREFIX, ENCRYPTED_PREFIX, SWITCH_KEY, PLAIN_KEY } from '../src/s3.js';
-import { openRemote, setupEncryption, headerKey, manifestKey, objects } from '../src/encryption.js';
+import { openRemote, setupEncryption, headerKey, manifestKey, mixedKey, objects } from '../src/encryption.js';
 import { hasLegacyPlaintext, planSwitch, runSwitch } from '../src/migration.js';
 import { planSync, applyPlan } from '../src/sync.js';
 import { ScanSession } from '../src/scan.js';
@@ -1440,4 +1440,310 @@ test('迁移时的设置冲突副本保留在专属目录，不作为笔记下�
   assert.equal(text(await env.remote.get(key, list.get(key))), '{"showLineNumber":false}');
   const local = { files: () => new Map(), folders: () => [], normal: p => p };
   assert.deepEqual(await planSync(local, env.remote, new Map()), []);
+});
+
+for (const encrypted of [false, true]) test((encrypted ? '加密' : '明文') +
+  '批量更改属性后电脑和手机逐篇同步，恢复旧版不影响其余笔记', async () => {
+  const { raw, remote = raw, stored, id } = await fixture(encrypted);
+  raw.getOssCrc64 = () => null;
+  raw.remove = assert.fail;
+  const mobile = encrypted ? await openRemote(raw, stored, id) : raw;
+  const original = new Map(Array.from({ length: 12 }, (_, i) => ['日记/' + i + '.md', data('---\n天气: 晴\n---\n正文' + i)]));
+  const pc = new Map(original), phone = new Map();
+  function writable(files, mobile) {
+    const local = device(files, mobile);
+    local.write = async (p, bytes, hash) => {
+      assert.equal(hash, files.has(p) ? await sha256(files.get(p)) : null);
+      files.set(p, bytes);
+    };
+    return local;
+  }
+  const a = writable(pc, false), b = writable(phone, true);
+  const ba = new Map(), bb = new Map();
+  async function check(local, cloud, baseline, action, count) {
+    const rows = await planSync(local, cloud, baseline, noop, undefined, { manual: true });
+    assert.equal(rows.length, original.size);
+    assert.equal(rows.filter(r => r.action === action).length, count);
+    assert.ok(rows.every(r => r.action === action || r.action === 'same'));
+    const result = await applyPlan(rows, local, cloud, baseline, noop);
+    assert.equal(result[action], count);
+  }
+  await check(a, remote, ba, 'up', 12);
+  await check(b, mobile, bb, 'down', 12);
+  assert.deepEqual(phone, original);
+  for (const [path, body] of pc) pc.set(path, data(text(body).replace('晴', '晴天☀️')));
+  await check(a, remote, ba, 'up', 12);
+  await check(b, mobile, bb, 'down', 12);
+  assert.deepEqual(phone, pc);
+  await check(a, remote, ba, 'up', 0);
+  await check(b, mobile, bb, 'up', 0);
+  const selected = '日记/3.md';
+  for (const [path, body] of original) {
+    const { versions } = await mobile.versionPage(path);
+    assert.equal(versions.length, 2);
+    assert.deepEqual(await mobile.readVersion(path, versions[1]), body);
+    assert.deepEqual(await mobile.readVersion(path, versions[0]), pc.get(path));
+  }
+  const { versions: [current, old] } = await mobile.versionPage(selected);
+  const previous = phone.get(selected);
+  const restored = await commitNote({ path: selected, entry: current, size: previous.byteLength,
+    hash: bb.get(selected).hash, text: text(await mobile.readVersion(selected, old)) },
+    b, mobile, (path, snapshot) => { assert.equal(path, selected); assert.equal(snapshot.text, text(previous)); }, noop, 1024);
+  bb.set(selected, restored);
+  await mobile.publishDigests?.(bb, noop);
+  await check(a, remote, ba, 'down', 1);
+  assert.deepEqual(pc, phone);
+  assert.deepEqual(pc.get(selected), original.get(selected));
+  await check(b, mobile, bb, 'up', 0);
+  for (const path of pc.keys()) {
+    const { versions } = await remote.versionPage(path);
+    assert.equal(versions.length, path === selected ? 3 : 2);
+    if (path === selected) assert.deepEqual(await remote.readVersion(path, versions[1]), previous);
+  }
+});
+
+for (const encrypted of [false, true]) {
+  test((encrypted ? '加密' : '明文') + '单侧移除须手动确认，电脑删除云端后手机可移除独立修改的副本，无回传', async () => {
+    const { raw, remote = raw, id, stored, history } = await fixture(encrypted);
+    const mobile = encrypted ? await openRemote(raw, stored, id) : raw;
+    const computerFiles = new Map([[note, data('原稿')]]), phoneFiles = new Map();
+    const computer = device(computerFiles), phone = device(phoneFiles, true);
+    phone.write = (path, bytes) => phoneFiles.set(path, bytes);
+    phone.stamp = () => 'phone';
+    const trash = new Map();
+    phone.trash = (path, size, stamp) => {
+      assert.equal(stamp, 'phone');
+      trash.set(path, phoneFiles.get(path));
+      phoneFiles.delete(path);
+    };
+    const { baseline: pc } = await sync(computer, remote);
+    const { baseline: cell } = await sync(phone, mobile);
+    computerFiles.delete(note);
+    phoneFiles.set(note, data('手机上传'));
+    assert.equal((await sync(phone, mobile, cell)).counts.up, 1);
+    const key = encrypted ? remote.key(note) : note;
+    const rows = await planSync(computer, remote, pc, noop, undefined, { manual: true });
+    assert.equal(rows[0].action, 'missing');
+    const apply = options => applyPlan(rows, computer, remote, pc, noop, noop, options);
+    assert.equal((await apply({})).missing, 1);
+    const approve = async (plan, choice) => {
+      const plugin = { settings: { deleteBatchLimit: 10 } };
+      const approval = ui.preview({}, plan, 'notes', plugin, { hits: 0, reads: 1 });
+      const page = plugin.dialog;
+      const field = page.list.children[0].fields[0];
+      assert.ok(field.options.includes(choice));
+      field.change(choice);
+      assert.equal(page.deleteReview.settingEl.style.display, '');
+      page.batchToggle.change(true);
+      page.execute.click();
+      return approval;
+    };
+    const accepted = await approve(rows, 'deleteRemote');
+    assert.equal((await apply({ manual: false, deleteMode: 'scheduled', ...accepted })).missing, 1);
+    assert.equal((await apply({})).pendingDelete, 1);
+    assert.equal(history.get(key).length, 2);
+    assert.equal((await apply(accepted)).deleteRemote, 1);
+    assert.equal(pc.size, 0);
+    phoneFiles.set(note, data('手机未上传的新稿'));
+    const pending = await planSync(phone, mobile, cell, noop, undefined, { manual: true });
+    assert.equal(pending[0].action, 'missing');
+    const approved = await approve(pending, 'trashLocal');
+    assert.equal((await applyPlan(pending, phone, mobile, cell, noop, noop, approved)).trashLocal, 1);
+    assert.equal(text(trash.get(note)), '手机未上传的新稿');
+    assert.equal(cell.size, 0);
+    assert.deepEqual((await sync(phone, mobile, cell)).rows, []);
+    assert.deepEqual((await sync(computer, remote, pc)).rows, []);
+    assert.equal(history.get(key).length, 3);
+    assert.equal(history.get(key)[0].deleted, true);
+  });
+}
+
+async function startMixed(env) {
+  const { opts, run } = migrationTest(env, true);
+  env.raw.mixed = opts.mixed = true;
+  const { id } = await run();
+  env.raw.scope = destination({ ...settings, encryptionId: id }).scope;
+  env.raw.getOssCrc64 = (path, entry) => digestBytes(env.latest(path).bytes, entry.size, { crc64: true }).then(d => d.crc64);
+  return openRemote(env.raw, env.stored, id);
+}
+
+test('混合同步沿用明文，电脑仅上传新增和修改，手机能下载两种格式且不回传', async () => {
+  const env = await fixture(false);
+  const { raw, stored, latest, history } = env;
+  const files = new Map([['保留.pdf', data('pdf')], [note, data('old')]]);
+  for (const [path, bytes] of files) raw.put(path, bytes);
+  const old = latest(note), kept = latest('保留.pdf');
+  const desktop = await startMixed(env);
+  assert.equal(latest(note), old);
+  assert.equal(latest('保留.pdf'), kept);
+  assert.ok(!env.reads.includes(note));
+  const local = device(files);
+  const first = await sync(local, desktop);
+  assert.deepEqual(first.rows.map(row => row.action), ['same', 'same']);
+  assert.equal(first.counts.up, 0);
+  const phoneFiles = new Map(), phone = device(phoneFiles, true);
+  phone.write = (path, bytes) => phoneFiles.set(path, bytes);
+  const reader = async () => openRemote(raw, stored, await sha256(latest(headerKey).bytes));
+  const initial = await sync(phone, await reader());
+  assert.equal(initial.counts.down, 2);
+  assert.deepEqual(phoneFiles, files);
+  files.set(note, data('modified'));
+  files.set('新增.md', data('new'));
+  const edited = await sync(local, await reader(), first.baseline);
+  assert.equal(edited.counts.up, 2);
+  assert.ok(latest(note).deleted);
+  assert.ok(!latest('新增.md'));
+  assert.equal(latest('保留.pdf'), kept);
+  for (const path of [note, '新增.md']) assert.ok(latest(desktop.key(path)));
+  const follow = await sync(phone, await reader(), initial.baseline);
+  assert.equal(follow.counts.down, 2);
+  assert.equal(follow.counts.up, 0);
+  assert.deepEqual(phoneFiles, files);
+  assert.equal((await sync(local, await reader(), first.baseline)).counts.up, 0);
+  assert.equal(history.get(desktop.key(note)).length, 1);
+});
+
+test('混合同步用原目录基线识别首轮修改，旧版或缺少模式标记时拒绝同步', async () => {
+  const env = await fixture(false);
+  const { raw, stored, latest, history } = env;
+  const original = data('原稿');
+  const etag = raw.put(note, original);
+  const cloud = await startMixed(env);
+  const id = await sha256(latest(headerKey).bytes);
+  assert.ok(mixedKey < headerKey);
+  assert.ok(!text(latest(mixedKey).bytes).includes(note));
+  const previousBaseline = new Map([[note, { etag, hash: await sha256(original) }]]);
+  const local = device(new Map([[note, data('在开启前修改')]]));
+  const rows = await planSync(local, cloud, new Map(), noop, undefined, { manual: true, previousBaseline });
+  assert.equal(rows[0].action, 'up');
+  await assert.rejects(openRemote({ ...raw, mixed: false }, stored, id), /混合同步/);
+  await assert.rejects(migrationTest({ ...env, id }, true).preview(), /混合同步/);
+  const bytes = latest(mixedKey).bytes;
+  new Uint8Array(bytes)[15] ^= 1;
+  await assert.rejects(openRemote(raw, stored, id), /认证失败/);
+  history.delete(mixedKey);
+  await assert.rejects(openRemote(raw, stored, id), /标记缺失/);
+  await assert.rejects(cloud.list(), /清单或密钥/);
+});
+
+test('混合同步仅接纳登记的明文，外部覆盖、并发写入或校验失败时不清理原件', async () => {
+  const env = await fixture(false);
+  const { raw, latest } = env;
+  raw.put(note, data('原件'));
+  const remote = await startMixed(env);
+  raw.put('外来.md', data('未授权'));
+  const entries = await remote.list();
+  assert.deepEqual([...entries.keys()], [note]);
+  const original = latest(note);
+  const read = raw.get;
+  raw.get = (key, item) => key === remote.key(note) ? new ArrayBuffer(item.size) : read(key, item);
+  await assert.rejects(remote.put(note, data('改动'), entries.get(note)), /认证失败/);
+  assert.equal(latest(note), original);
+  raw.get = read;
+  const again = await remote.list();
+  assert.ok(!again.get(note).plain);
+  assert.equal(text(await remote.get(note, again.get(note))), '改动');
+  await assert.rejects(remote.put(note, data('第二台设备'), entries.get(note)));
+  await assert.rejects(remote.remove(note, again.get(note), noop));
+  assert.ok(!latest(remote.key(note)).deleted);
+  raw.put(note, data('外部覆盖'), original);
+  await assert.rejects(remote.list(), /原明文已在云端被替换/);
+  assert.equal(text(latest(note).bytes), '外部覆盖');
+});
+
+test('混合同步从已有密文目录启用，拒绝同名双版本，支持退出到全量加密或明文', async () => {
+  for (const encrypt of [true, false]) {
+    const env = await fixture();
+    const { raw, remote, stored, id, latest } = env;
+    await remote.put(note, data('密文'));
+    raw.put(note, data('冲突'));
+    await assert.rejects(startMixed(env), /同名冲突/);
+    await raw.remove(note, latest(note), noop);
+    raw.put('老文件.md', data('旧文件'));
+    const mixed = await startMixed(env);
+    assert.equal((await mixed.list()).size, 2);
+    await assert.rejects(remote.list(), /切换/);
+    const { opts, run } = migrationTest(env, encrypt);
+    opts.leavingMixed = true;
+    await run();
+    raw.mixed = false;
+    const normal = encrypt ? await openRemote(raw, stored, id) : raw;
+    const files = await normal.list(null, '');
+    for (const [path, expected] of [[note, '密文'], ['老文件.md', '旧文件']]) {
+      assert.equal(text(await normal.get(path, files.get(path))), expected);
+      if (encrypt) assert.ok(latest(path).deleted);
+    }
+    await assert.rejects(mixed.assertMode(), /混合同步/);
+  }
+});
+
+test('明文改为密文后仍可核对历史版本，云端回收站不把转换当成删除', async () => {
+  const env = await fixture(false);
+  const { raw, latest } = env;
+  raw.put(note, data('旧稿'));
+  raw.put('移除.md', data('移除'));
+  const remote = await startMixed(env);
+  const list = await remote.list();
+  const old = (await remote.versionPage(note)).versions[0];
+  assert.equal(text(await remote.readVersion(note, old)), '旧稿');
+  await remote.put(note, data('新稿'), list.get(note));
+  const current = await remote.versionPage(note);
+  assert.equal(text(await remote.readVersion(note, current.versions[0])), '新稿');
+  const previous = (await remote.versionPage(note, current.next)).versions.find(v => !v.deleted);
+  assert.equal(text(await remote.readVersion(note, previous)), '旧稿');
+  await remote.remove('移除.md', list.get('移除.md'), noop);
+  const bin = await remote.deletedNotes(noop);
+  assert.deepEqual(bin.map(row => row.path), ['移除.md']);
+  await remote.put('移除.md', data('恢复'), bin[0].marker);
+  assert.ok(latest('移除.md').deleted);
+  assert.equal((await remote.deletedNotes(noop)).length, 0);
+});
+
+test('混合同步识别普通 S3 的 MD5，手机只下载缺失项，改名后只保留密文新路径', async () => {
+  const env = await fixture(false);
+  env.raw.oss = false;
+  const bytes = data('same');
+  env.raw.put(note, bytes);
+  env.latest(note).etag = '"' + (await digestBytes(bytes, bytes.byteLength)).md5 + '"';
+  const mixed = await startMixed(env);
+  const files = new Map([[note, bytes]]);
+  const local = device(files);
+  const { baseline, counts } = await sync(local, mixed);
+  assert.equal(counts.up + counts.down + counts.review, 0);
+  const next = '改名.md';
+  files.delete(note);
+  files.set(next, bytes);
+  const { rows } = await sync(local, mixed, baseline);
+  assert.equal(rows.find(row => row.path === next).action, 'move');
+  assert.ok(env.latest(note).deleted);
+  assert.ok(!env.latest(next));
+  const phone = device(new Map(), true);
+  phone.write = (path, contents) => { assert.equal(path, next); assert.deepEqual(contents, bytes); };
+  assert.equal((await sync(phone, mixed)).counts.down, 1);
+});
+
+test('混合同步保留超限附件及明文插件、设置，分类预览不混入笔记，更新后只写密文', async () => {
+  const env = await fixture(false);
+  const config = '.vault-s3-sync/settings-v1/editor.json';
+  const huge = new ArrayBuffer(2 * 1024 * 1024 + 1);
+  env.raw.put('大文件.pdf', huge);
+  env.raw.put(plugin, data('original'));
+  env.raw.put(config, data('old settings'));
+  env.raw.pluginTail = env.raw.get;
+  const remote = await startMixed(env);
+  const rows = await planSync(device(new Map(), true), remote, new Map(), noop, undefined, { downloadLimitMiB: 1 });
+  assert.deepEqual(rows.map(row => [row.path, row.action]), [['大文件.pdf', 'skip']]);
+  assert.ok(!env.reads.includes('大文件.pdf'));
+  const packages = await remote.list(null, PLUGIN_PREFIX);
+  const configs = await remote.list(null, '.vault-s3-sync/settings-v1/');
+  assert.deepEqual([...packages.keys()], [plugin]);
+  assert.deepEqual([...configs.keys()], [config]);
+  assert.equal(text(await remote.pluginTail(plugin, packages.get(plugin))), 'original');
+  for (const [path, item] of [...packages, ...configs]) {
+    assert.ok(item.plain);
+    await remote.put(path, data('updated'), item);
+    assert.ok(env.latest(path).deleted);
+    assert.equal(text(await remote.get(path, (await remote.list()).get(path))), 'updated');
+  }
+  assert.equal(env.latest('大文件.pdf').bytes, huge);
 });

@@ -380,3 +380,29 @@ test('手机同时间同大小的编辑仍会使缓存失效，无效时间戳�
     assert.equal(cold.reads, 1);
   }
 });
+
+test('单侧移除手动移入库内废纸篓，云端重现、无法核查或本地同大小修改时保留', async () => {
+  for (const state of ['restored', 'unavailable', 'edited', 'ok']) {
+    const { local, remote, plan, base, trashed, file } = await deletedOnComputer();
+    remote.oss = false;
+    remote.ossVersions = assert.fail;
+    const rows = await plan();
+    assert.equal(rows[0].action, 'missing');
+    rows[0].choice = 'trashLocal';
+    const apply = options => sync.applyPlan(rows, local, remote, base, () => {}, undefined, options);
+    assert.equal((await apply({})).pendingTrash, 1);
+    assert.equal((await apply({ manual: false, deleteMode: 'scheduled', batchApproved: true })).missing, 1);
+    assert.equal(trashed.length, 0);
+    if (state === 'edited') local.vault.readBinary = async () => new ArrayBuffer(size);
+    if (state === 'restored' || state === 'unavailable') remote.assertMissing = () => { throw Error(state); };
+    if (state === 'ok') {
+      assert.equal((await apply({ batchApproved: true })).trashLocal, 1);
+      assert.deepEqual(trashed, [file]);
+      assert.equal(base.has(source), false);
+    } else {
+      await assert.rejects(apply({ batchApproved: true }), /restored|unavailable|重新预览/);
+      assert.equal(trashed.length, 0);
+      assert.ok(base.has(source));
+    }
+  }
+});

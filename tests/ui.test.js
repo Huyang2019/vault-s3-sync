@@ -1094,3 +1094,83 @@ test('设置单独预览与混合预览都能选版，已跳过的异常设置�
     assert.equal(await result, null);
   }
 });
+
+test('单侧移除按剩余副本分组，跨页只改筛选内的同侧文件，改单项后重新确认', async () => {
+  const rows = Array.from({ length: 42 }, (_, i) => ({ action: 'missing', path: '甲/' + i, entry: {} }));
+  rows.push({ action: 'missing', path: '乙/云', entry: {} },
+    { action: 'missing', path: '甲/本地1' }, { action: 'missing', path: '甲/本地2' },
+    { action: 'deleteRemote', path: '甲/常规删除', entry: {}, choice: 'skip' });
+  const plugin = { settings: { deleteBatchLimit: 10 } };
+  const approval = preview({}, rows, 'notes', plugin, { hits: 0, reads: 0 });
+  const { list, filters, input, batchToggle, deleteReview, summary, contentEl, execute, filterNotice } = plugin.dialog;
+  assert.deepEqual(list.children[0].fields[0].options, ['', 'down', 'deleteRemote']);
+  assert.equal(deleteReview.settingEl.style.display, 'none');
+  const cloud = contentEl.children.find(c => c.name?.includes('仅云端'));
+  const local = contentEl.children.find(c => c.name?.includes('仅本地'));
+  const choose = (group, label) => group.fields.find(f => f.text === label).click();
+  filters.get('missing').onclick();
+  input.change('甲/');
+  assert.match(cloud.desc, /42 项/);
+  choose(cloud, '删除云端');
+  assert.ok(rows.slice(0, 42).every(r => r.choice === 'deleteRemote'));
+  assert.deepEqual(rows.slice(42).map(r => r.choice), [undefined, undefined, undefined, 'skip']);
+  assert.match(summaryText(summary), /待确认删除 42/);
+  batchToggle.change(true);
+  list.children.at(-1).fields[1].click();
+  assert.deepEqual(list.children[2].fields[0].options, ['', 'up', 'trashLocal']);
+  list.children[0].fields[0].change('down');
+  assert.equal(batchToggle.value, false);
+  batchToggle.change(true);
+  choose(local, '移入废纸篓');
+  assert.equal(batchToggle.value, false);
+  assert.equal(rows[43].choice, 'trashLocal');
+  assert.match(deleteReview.desc, /43 项/);
+  input.change('本地');
+  assert.equal(cloud.settingEl.style.display, 'none');
+  assert.match(filterNotice.text, /筛选外另有 41 项/);
+  choose(local, '恢复到云端');
+  assert.equal(rows[44].choice, 'up');
+  choose(local, '跳过');
+  assert.equal(rows[44].choice, '');
+  input.change('甲/');
+  choose(cloud, '恢复到本地');
+  assert.equal(rows[41].choice, 'down');
+  assert.equal(deleteReview.settingEl.style.display, 'none');
+  list.children[0].fields[0].change('deleteRemote');
+  assert.equal(deleteReview.settingEl.style.display, '');
+  assert.match(execute.text, /不删除/);
+  batchToggle.change(true);
+  assert.match(execute.text, /删除云端 1 项/);
+  execute.click();
+  assert.equal((await approval).batchApproved, true);
+});
+
+test('混合同步默认关闭，开启后隐藏全量迁移入口，退出前明确提示，确认框覆盖空库和已有明文', async () => {
+  const plugin = { app: {}, settings: { bucket: 'notes' }, secrets: () => ({}),
+    configure(draft) { this.settings = { ...draft, encryptionId: 'a'.repeat(64) }; }, run() {} };
+  const tab = new SyncSettings({}, plugin);
+  tab.display();
+  const root = tab.containerEl.children[0];
+  const byName = name => root.children.find(c => c.name === name);
+  const mixed = byName('混合同步');
+  assert.equal(mixed.settingEl.style.display, 'none');
+  byName('端到端加密').fields[0].change(true);
+  assert.equal(mixed.settingEl.style.display, '');
+  assert.equal(mixed.fields[0].value, false);
+  mixed.fields[0].change(true);
+  await findControl(root, '保存并预览')();
+  assert.equal(plugin.settings.mixed, true);
+  assert.equal(byName('旧明文文件').settingEl.style.display, 'none');
+  mixed.fields[0].change(false);
+  assert.match(mixed.desc, /转为全量加密/);
+  assert.match(root.children[1].text, /未保存/);
+  for (const size of [0, 1]) {
+    const source = new Map(size ? [['旧.pdf', { size: 1030 * 1024 * 1024 }]] : []);
+    const pending = ui.confirmSwitch(plugin, { raw: { root: 'test', prefix: '' }, encrypt: true, mixed: true, source });
+    const el = plugin.dialog.contentEl;
+    assert.match(el.children[1].text, new RegExp('保留 ' + size + ' 个.*不重新上传'));
+    assert.match(el.children[2].text, /历史版本可能保留明文/);
+    findControl(el, size ? '确认开启混合同步' : '取消')();
+    assert.equal(await pending, !!size);
+  }
+});
