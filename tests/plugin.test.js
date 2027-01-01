@@ -6,8 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { destination, sha256, PLUGIN_PREFIX, ENCRYPTED_PREFIX, SWITCH_KEY, PLAIN_KEY, headerKey, headerSize } from '../src/s3.js';
 import { CONFIG_PREFIX } from '../src/config-schema.js';
-import { saveConfigSelection } from '../src/config-sync.js';
-import { saveSelection } from '../src/plugins.js';
+import { readConfigSelection, saveConfigSelection } from '../src/config-sync.js';
+import { readSelection, saveSelection } from '../src/plugins.js';
 import { setupEncryption } from '../src/encryption.js';
 import { SyncProgress, SyncCancelled } from '../src/progress.js';
 import { ui } from './ui-harness.js';
@@ -572,6 +572,12 @@ async function pairedDevices(encrypted) {
     list, page: (_, limit, prefix) => ({ files: list(null, prefix) }), verifyWrites() {}, assertPlain() {},
     assertVersion(key, item) { assert.deepEqual(entries.get(key), { size: item.size, etag: item.etag }); },
     get(key, item) { this.assertVersion(key, item); return cloud.get(key); },
+    async remove(key, item, guard) {
+      await guard();
+      this.assertVersion(key, item);
+      entries.delete(key);
+      cloud.delete(key);
+    },
     put(key, bytes, previous) {
       assert.equal(previous?.etag, entries.get(key)?.etag);
       const etag = String(writes.push(key));
@@ -599,7 +605,8 @@ for (const encrypted of [false, true]) test((encrypted ? '加密' : '普通') + 
     plugin.local.configDir = '.custom';
     app.vault.getFiles = () => file.path ? [file] : [];
     const files = d.files = new Map([[path + 'data.json', '本机设置']]);
-    const folders = new Set([path.slice(0, -1)]);
+    const folders = new Set(['.custom/plugins', path.slice(0, -1)]);
+    d.uninstall = () => folders.delete(path.slice(0, -1));
     app.vault.adapter = {
       exists: key => files.has(key) || folders.has(key), mkdir: key => folders.add(key),
       stat: key => files.has(key) && { type: 'file', size: files.get(key).length },
@@ -617,7 +624,7 @@ for (const encrypted of [false, true]) test((encrypted ? '加密' : '普通') + 
     saveSelection(app, target.scope, { enabled: true, ids: ['demo'] });
     app.preview = (_app, rows, _target, _plugin, stats) => {
       d.preview = { notes: Array.from(rows, r => r.action), plugins: Array.from(stats.plugins, r => r.choice) };
-      return d.confirm ? {} : null;
+      return d.confirm ? { batchApproved: d.approve } : null;
     };
     app.ready();
     // Confirm the first empty sync before any background transfer.
@@ -650,18 +657,24 @@ for (const encrypted of [false, true]) test((encrypted ? '加密' : '普通') + 
   const packages = writes.filter(key => key.startsWith(encrypted ? ENCRYPTED_PREFIX + 'objects/p/' : PLUGIN_PREFIX));
   assert.equal(packages.length, 2);
   if (encrypted) assert.ok([...cloud.keys()].every(key => key.startsWith(ENCRYPTED_PREFIX) && !/demo|笔记/.test(key)));
-  // A previously shared package is missing from the simulated cloud.
   const key = packages[0], before = writes.length;
-  entries.delete(key);
-  cloud.delete(key);
+  pc.uninstall();
+  pc.confirm = false;
+  await pc.plugin.run(true);
+  assert.deepEqual(pc.preview.plugins, ['deleteRemote']);
+  await pc.plugin.run(false);
+  pc.confirm = true;
+  await pc.plugin.run(true);
+  assert.ok(cloud.has(key));
+  pc.approve = true;
+  await pc.plugin.run(true);
+  assert.ok(!cloud.has(key), pc.plugin.summary);
   await phone.plugin.run(true);
-  assert.deepEqual(phone.preview.plugins, ['up']);
-  assert.equal(writes.length, before);
-  await phone.plugin.run(false);
+  assert.deepEqual(phone.preview.plugins, ['skip']);
   await phone.plugin.run(false);
   await pc.plugin.run(false);
-  assert.deepEqual(writes.slice(before), [key]);
-  assert.ok(cloud.has(key));
+  assert.equal(writes.length, before);
+  assert.equal(phone.files.get(path + 'main.js'), '// 2.0.0');
   phone.files.set(path + 'main.js', '同版本的本地修改');
   await phone.plugin.run(true);
   assert.deepEqual(phone.preview.plugins, ['skip']);
@@ -675,7 +688,7 @@ for (const encrypted of [false, true]) test((encrypted ? '加密' : '普通') + 
   }
   assert.equal(phone.files.get(path + 'main.js'), '同版本的本地修改');
   assert.equal(pc.files.get(path + 'main.js'), '// 2.0.0');
-  assert.equal(writes.length, before + 1);
+  assert.equal(writes.length, before);
 });
 
 async function encryptedVault() {
@@ -1088,6 +1101,8 @@ test('混合同步设置可取消，沿用原目录记录，手机独立解锁�
   }
   await pc.app.vault.createBinary(path, value);
   const original = destination(pc.plugin.settings).scope;
+  saveConfigSelection(pc.app, original, { enabled: false, ids: ['editor'] });
+  saveSelection(pc.app, original, { enabled: false, ids: ['demo'] });
   pc.app.indexes.set(original, new Map([[path, { etag, hash: await sha256(value) }]]));
   pc.app.saveLocalStorage('vault-s3-sync-ready-' + original, 1);
   await assert.rejects(enable(pc, true), /已取消混合同步/);
@@ -1098,6 +1113,8 @@ test('混合同步设置可取消，沿用原目录记录，手机独立解锁�
   assert.equal(writes.length, 3);
   assert.equal(cloud.get(path), value);
   assert.ok(pc.plugin.settings.mixed);
+  assert.deepEqual([...pc.plugin.configSelection().ids], ['editor']);
+  assert.deepEqual([...pc.plugin.pluginSelection().ids], ['demo']);
   await pc.plugin.run(true, false, () => {});
   assert.deepEqual(pc.preview, ['same'], pc.plugin.summary);
   assert.equal(writes.length, 3);
@@ -1129,4 +1146,152 @@ test('混合同步设置可取消，沿用原目录记录，手机独立解锁�
     d.plugin.unload();
   }
   assert.equal(writes.length, count);
+});
+
+test('忘记密码后已解锁电脑可重设，手机用新密码重新解锁并沿用原记录', async () => {
+  const { plugin, app, password, objects, start, file, data } = await encryptedVault();
+  await start(password);
+  const before = { ...plugin.settings };
+  const original = destination(before).scope;
+  const phone = await harness(before, false, true);
+  phone.app.ready();
+  const keys = new Map();
+  phone.app.secretStorage = { getSecret: k => keys.get(k), setSecret: (k, v) => keys.set(k, v) };
+  phone.plugin.client = (s = phone.plugin.settings) => plugin.client(s);
+  const unlock = password => phone.plugin.configure({ ...phone.plugin.settings }, plugin.secrets(), { enabled: true, password });
+  await unlock(password);
+  Object.assign(file, { path: '本地.md', stat: { size: data.byteLength, mtime: 1, ctime: 1 } });
+  app.vault.getFiles = () => [file];
+  app.indexes = new Map();
+  phone.app.indexes = new Map();
+  const actions = [];
+  app.preview = phone.app.preview = (_, rows) => { actions.push(rows.map(r => r.action).join()); return {}; };
+  await plugin.run(true);
+  const files = [...objects].filter(([k]) => k !== headerKey);
+  const next = '新密码 new passphrase 2027';
+  await plugin.resetPassword(next, next);
+  assert.notEqual(plugin.settings.encryptionId, before.encryptionId);
+  assert.equal(destination(plugin.settings).scope, original);
+  assert.equal(plugin.pluginSelection().ids[0], 'keep');
+  assert.ok(!JSON.stringify(app.loadLocalStorage('vault-s3-sync-settings')).includes(next));
+  await phone.plugin.run(true);
+  assert.match(phone.plugin.summary, /加密信息/);
+  await assert.rejects(unlock(password), /密码错误/);
+  await unlock(next);
+  assert.equal(destination(phone.plugin.settings).scope, original);
+  assert.equal(phone.plugin.settings.encryptionId, plugin.settings.encryptionId);
+  phone.app.vault.getFiles = () => phone.file.path ? [phone.file] : [];
+  await phone.plugin.run(true);
+  assert.equal(phone.file.path, file.path);
+  await plugin.run(true);
+  assert.deepEqual(actions, ['up', 'down', 'same']);
+  for (const [key, value] of files) assert.equal(objects.get(key), value);
+  plugin.unload();
+  phone.plugin.unload();
+});
+
+test('改密后本机设置写入失败可恢复，新设备加入同一空间并能再次改密', async () => {
+  const { plugin, app, start, password } = await encryptedVault();
+  await start(password);
+  const scope = destination(plugin.settings).scope;
+  const save = app.saveLocalStorage;
+  app.saveLocalStorage = () => { throw Error('写入失败'); };
+  const next = '第二个独立的加密密码 2027';
+  await assert.rejects(plugin.resetPassword(next, next), /云端密码已重设/);
+  assert.equal(plugin.busy, false);
+  app.saveLocalStorage = save;
+  await plugin.configure({ ...plugin.settings }, plugin.secrets(), { enabled: true, password: next });
+  assert.equal(destination(plugin.settings).scope, scope);
+  const fresh = await harness({}, false, true);
+  const keys = new Map();
+  fresh.app.secretStorage = { getSecret: k => keys.get(k), setSecret: (k, v) => keys.set(k, v) };
+  fresh.plugin.client = (s = fresh.plugin.settings) => plugin.client(s);
+  fresh.app.ready();
+  assert.equal(fresh.plugin.hasUnlockKey(), false);
+  await fresh.plugin.configure({ ...fresh.plugin.settings }, plugin.secrets(), { enabled: true, password: next });
+  assert.equal(fresh.plugin.hasUnlockKey(), true);
+  assert.equal(destination(fresh.plugin.settings).scope, scope);
+  await fresh.plugin.resetPassword(next + '!', next + '!');
+  assert.equal(destination(fresh.plugin.settings).scope, scope);
+  await plugin.configure({ ...plugin.settings }, plugin.secrets(), { enabled: true, password: next + '!' });
+  assert.equal(fresh.plugin.settings.encryptionId, plugin.settings.encryptionId);
+  plugin.unload();
+  fresh.plugin.unload();
+});
+
+test('旧加密库首次打开回显原勾选，不自动开启或覆盖主动清空的选择', async () => {
+  const { app, plugin } = await harness({}, false, true);
+  app.ready();
+  const original = destination(plugin.settings).scope;
+  saveSelection(app, original, { enabled: true, ids: ['demo'] });
+  saveConfigSelection(app, original, { enabled: true, ids: ['editor'] });
+  plugin.settings.encryptionId = 'a'.repeat(64);
+  const scope = destination(plugin.settings).scope;
+  for (const [read, save, id] of [[readSelection, saveSelection, 'demo'], [readConfigSelection, saveConfigSelection, 'editor']]) {
+    assert.deepEqual(plugin.pickerSelection(read, scope).ids, [id]);
+    assert.equal(plugin.pickerSelection(read, scope).enabled, false);
+    assert.deepEqual(read(app, scope).ids, []);
+    save(app, scope, { enabled: true, ids: [] });
+    assert.deepEqual(plugin.pickerSelection(read, scope), { enabled: true, ids: [] });
+  }
+  plugin.unload();
+});
+
+for (const encrypted of [false, true]) test((encrypted ? '加密' : '普通') + '电脑分享插件，手机无同步记录时独立批量清理，电脑保留文件且不回传', async () => {
+  const { pc, phone, cloud, writes, raw, storage, encryptionId } = await pairedDevices(encrypted);
+  const names = ['first', 'second', 'keep'];
+  for (const d of [pc, phone]) {
+    const { app, plugin } = d;
+    app.secretStorage = storage;
+    app.indexes = new Map();
+    plugin.settings.encryptionId = encryptionId;
+    const target = destination(plugin.settings);
+    plugin.client = () => ({ ...raw, ...target });
+    plugin.local.configDir = '.custom';
+    const files = d.files = new Map(), dirs = new Set(['.custom/plugins']);
+    app.vault.adapter = {
+      exists: key => files.has(key) || dirs.has(key), mkdir: key => dirs.add(key),
+      list: () => ({ folders: [...dirs].filter(p => p.startsWith('.custom/plugins/')) }),
+      stat: key => files.has(key) && { type: 'file', size: files.get(key).length },
+      read: key => files.get(key), write: (key, value) => files.set(key, value)
+    };
+    for (const id of d === pc ? names : ['keep']) {
+      const dir = '.custom/plugins/' + id;
+      dirs.add(dir);
+      files.set(dir + '/main.js', '// ' + id);
+      files.set(dir + '/manifest.json', JSON.stringify({ id, name: id, version: '1' }));
+    }
+    if (d === pc) saveSelection(app, target.scope, { enabled: true, ids: names });
+    app.preview = () => ({});
+    app.ready();
+  }
+  await pc.plugin.run(true);
+  const before = cloud.size, uploads = writes.length;
+  const open = async () => {
+    await phone.plugin.pickPlugins();
+    const picker = phone.plugin.browserPage;
+    assert.deepEqual(Array.from(picker.catalog.cleanup, r => r.id), ['first', 'second']);
+    const click = label => picker.contentEl.children.flatMap(c => c.fields || []).find(f => f.text === label).click();
+    click('选择清理');
+    click('全选匹配项');
+    click('核对所选（2）');
+    return { picker, click };
+  };
+  (await open()).picker.close();
+  assert.equal(cloud.size, before);
+  const { click } = await open();
+  await click('确认清理 2 个');
+  assert.equal(cloud.size, before - 2, phone.app.notices.join(' '));
+  assert.equal(phone.plugin.pluginSelection().enabled, false);
+  assert.equal(phone.plugin.pluginSelection().ids.length, 0);
+  assert.equal([...phone.files.keys()].filter(k => k.includes('yunjian-plugin-backups/')).length, 4);
+  assert.equal(phone.files.get('.custom/plugins/keep/main.js'), '// keep');
+  await pc.plugin.run(false);
+  assert.equal(writes.length, uploads);
+  assert.equal(pc.files.get('.custom/plugins/first/main.js'), '// first');
+  await phone.plugin.pickPlugins();
+  assert.equal(phone.plugin.browserPage.catalog.cleanup.length, 0);
+  assert.equal(phone.plugin.browserPage.catalog.cloudCount, 1);
+  pc.plugin.unload();
+  phone.plugin.unload();
 });

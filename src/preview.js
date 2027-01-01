@@ -71,12 +71,13 @@ class Preview extends SyncModal {
         const choose = (label, action, rows) => {
           if (!rows.length) return;
           bulk.addButton(b => b.setButtonText(label + ' ' + rows.length).onClick(() => {
+            if (rows.some(row => row.deleteRemote)) this.resetApproval();
             for (const row of rows) row.choice = action;
             for (const update of refresh) update();
             this.updateDeleteReview();
           }));
         };
-        choose('安装缺少的', 'down', plugins.filter(p => p.down && !p.localHash));
+        choose('安装缺少的', 'down', plugins.filter(p => p.down && !p.localHash && !p.deleteRemote));
         choose('采用云端新版', 'down', plugins.filter(p => p.choice === 'down' && p.localHash));
         choose('上传本机改动', 'up', plugins.filter(p => p.choice === 'up'));
         choose('全部跳过', 'skip', plugins);
@@ -84,7 +85,7 @@ class Preview extends SyncModal {
       for (const row of plugins) {
         const item = new Setting(this.contentEl).setName(row.name ? row.name + ' · ' + row.id : row.id).setDesc(row.reason);
         item.settingEl.style.flexWrap = 'wrap';
-        if (row.down && !row.localHash) {
+        if (row.down && !row.localHash && !row.deleteRemote) {
           item.addButton(b => {
             const label = () => b.setButtonText(row.choice === 'down' ? '已选安装 · 取消' : '安装到本机');
             refresh.push(label);
@@ -97,9 +98,14 @@ class Preview extends SyncModal {
         } else if (row.up || row.down) item.addDropdown(d => {
           d.addOption('skip', '跳过本次');
           if (row.up) d.addOption('up', row.entry ? '用本机版覆盖云端' : '上传到云端');
-          if (row.down) d.addOption('down', '用云端版更新本机');
+          if (row.deleteRemote) d.addOption('deleteRemote', '删除云端备份');
+          if (row.down) d.addOption('down', row.deleteRemote ? '重新安装到本机' : '用云端版更新本机');
           refresh.push(() => d.setValue(row.choice));
-          d.setValue(row.choice).onChange(value => { row.choice = value; this.updateDeleteReview(); });
+          d.setValue(row.choice).onChange(value => {
+            if (row.deleteRemote) this.resetApproval();
+            row.choice = value;
+            this.updateDeleteReview();
+          });
         });
       }
     }
@@ -212,7 +218,8 @@ class Preview extends SyncModal {
     this.updateDeleteReview();
   }
   updateDeleteReview() {
-    let selected = 0, singleSided = 0;
+    const packageDeletes = (this.stats.plugins || []).filter(p => p.choice === 'deleteRemote').length;
+    let selected = packageDeletes, singleSided = packageDeletes;
     const counts = new Map();
     for (const row of this.items) {
       const action = selectedAction(row);
@@ -225,7 +232,7 @@ class Preview extends SyncModal {
     const affected = selected + moves + trash;
     const confirm = (this.deleteBatch || singleSided > 0) && affected > 0;
     const pending = confirm && !this.batchApproved;
-    let hidden = affected;
+    let hidden = affected - packageDeletes;
     if (this.filtered.length === this.items.length) hidden = 0;
     else if (affected) {
       for (const row of this.filtered) {
@@ -243,6 +250,7 @@ class Preview extends SyncModal {
       const configCount = configs.filter(c => c.choice === action).length;
       if (configCount) summary.push('设置' + labels[action] + ' ' + configCount);
     }
+    if (packageDeletes) summary.push('含插件备份 ' + packageDeletes);
     if (pending && selected) summary.push(`待确认删除 ${selected} · 本次删除 0`);
     else if (selected) summary.push(`删除云端 ${selected}`);
     this.summary.setText(bindCounts(summary.join(' · ')) || (this.stats.pluginsOnly ? '所选插件已一致。' : '两端文件内容一致。'));
@@ -259,7 +267,7 @@ class Preview extends SyncModal {
     else if (moves) label = `同步并移除 ${affected} 个云端旧路径`;
     else if (selected) label = `同步并删除云端 ${selected} 项`;
     if ([...plugins, ...configs].some(p => p.choice !== 'skip') && label === '确认完成') label = '执行同步';
-    if (plugins.some(p => p.choice === 'down') && (this.stats.pluginsOnly || label === '执行同步')) {
+    if (plugins.some(p => p.choice === 'down') && label === '执行同步') {
       label = plugins.some(p => p.choice === 'down' && !p.localHash) ? '确认安装并同步' : '确认更新并同步';
     }
     this.actions.setName(singleSided && pending ? '移除前请在顶部确认' :

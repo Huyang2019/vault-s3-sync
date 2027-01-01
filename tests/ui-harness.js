@@ -71,7 +71,12 @@ for (const kind of ['Text', 'TextArea', 'Dropdown', 'Toggle', 'Button', 'ExtraBu
       setPlaceholder() { return this; }, setCta() { return this; }, setIcon() { return this; },
       setTooltip() { return this; }, options: [], addOption(value, label) { this.options.push(value); return this; },
       setButtonText(text) { this.text = text; return this; },
-      setValue(value) { this.value = value; return this; },
+      setValue(value) {
+        const changed = this.value !== value;
+        this.value = value;
+        if (kind === 'Toggle' && changed) this.change?.(value);
+        return this;
+      },
       setDisabled(value) { this.disabled = value; return this; },
       onChange(fn) { this.change = value => { this.value = value; fn(value); }; return this; },
       onClick(fn) { this.click = fn; return this; }

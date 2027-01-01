@@ -193,14 +193,14 @@ export function resolveSwitchConflicts(plugin, details) {
 export class ConfigPicker extends SyncModal {
   constructor(plugin, selection, catalog, save) {
     super(plugin.app);
-    Object.assign(this, { plugin, selection, catalog, save });
+    Object.assign(this, { plugin, syncSelection: selection, catalog, save });
   }
   onOpen() {
     this.setTitle('Obsidian 设置同步');
     const root = this.contentEl;
     const toggles = new Map();
     const refresh = () => {
-      const { enabled, ids } = this.selection;
+      const { enabled, ids } = this.syncSelection;
       master.setDesc((enabled ? '已开启' : '已关闭') + ' · 已选 ' + ids.length + ' 项，选择自动保存');
       this.toggle.setValue(enabled);
       this.preview.setDisabled(!enabled || !ids.length);
@@ -209,12 +209,14 @@ export class ConfigPicker extends SyncModal {
     const change = (enabled, ids) => {
       try {
         this.save({ enabled, ids });
-        this.selection = { enabled, ids };
+        this.syncSelection = { enabled, ids };
       } catch (error) { new Notice('未能自动保存 · ' + error.message); }
       refresh();
     };
     const master = new Setting(root).setName('启用设置同步').addToggle(t => {
-      this.toggle = t.onChange(value => change(value, this.selection.ids));
+      this.toggle = t.onChange(value => {
+        if (value !== this.syncSelection.enabled) change(value, this.syncSelection.ids);
+      });
     });
     root.createEl('p', { text: '请在电脑和手机上勾选相同项目。所选设置随笔记同步，窗口布局、云笺配置和密钥留在本机。' });
     const actions = new Setting(root).addButton(b => b.setButtonText('完成').onClick(() => this.close()))
@@ -227,25 +229,27 @@ export class ConfigPicker extends SyncModal {
     const add = (id, name, desc, blocked) => {
       new Setting(root).setName(name).setDesc(blocked || desc).addToggle(t => {
         toggles.set(id, t);
-        const disable = () => t.setDisabled(Boolean(blocked && !this.selection.ids.includes(id)));
+        const disable = () => t.setDisabled(Boolean(blocked && !this.syncSelection.ids.includes(id)));
         disable();
         t.onChange(checked => {
-          const ids = new Set(this.selection.ids);
+          if (checked === this.syncSelection.ids.includes(id)) return;
+          const ids = new Set(this.syncSelection.ids);
           if (checked && !blocked) ids.add(id);
           else ids.delete(id);
-          change(checked || this.selection.enabled, [...ids]);
+          change(checked || this.syncSelection.enabled, [...ids]);
           disable();
         });
       });
     };
-    for (const group of configGroups) add(...group);
+    const selectedFirst = (a, b) => Number(this.syncSelection.ids.includes(b)) - Number(this.syncSelection.ids.includes(a));
+    for (const group of [...configGroups].sort(([a], [b]) => selectedFirst(a, b))) add(...group);
     root.createEl('h3', { text: '第三方插件设置' });
     const { items, warning } = this.catalog;
     if (warning || !items.length) root.createEl('p', { text: warning || '本机暂无可选插件。' });
     if (items.length) {
       root.createEl('p', { cls: 'yj-alert', text: '仅勾选可信插件。整个 data.json 可能包含私人数据或凭据，检测无法覆盖所有格式。' +
         (this.plugin.settings.encryptionId ? '' : '当前为明文同步。') });
-      for (const item of items) add(item.id, item.name, item.desc, item.blocked);
+      for (const item of [...items].sort((a, b) => selectedFirst(a.id, b.id))) add(item.id, item.name, item.desc, item.blocked);
     }
     refresh();
   }
@@ -256,20 +260,21 @@ export class ConfigPicker extends SyncModal {
 }
 
 export class PluginPicker extends SyncModal {
-  constructor(plugin, selection, catalog, save) {
+  constructor(plugin, selection, catalog, save, cleanup) {
     super(plugin.app);
-    this.selection = selection;
+    this.syncSelection = selection;
     this.catalog = catalog;
     this.save = save;
+    this.onCleanupConfirmed = cleanup;
     this.plugin = plugin;
   }
   onOpen() {
     this.setTitle('插件同步');
     const root = this.contentEl;
-    let ids = new Set(this.selection.ids);
-    let enabled = this.selection.enabled;
+    let ids = new Set(this.syncSelection.ids);
+    let enabled = this.syncSelection.enabled;
     const master = new Setting(root).setName('启用插件同步').addToggle(t => {
-      this.toggle = t.setValue(enabled).onChange(value => save(value, ids));
+      this.toggle = t.setValue(enabled).onChange(value => { if (value !== enabled) save(value, ids); });
     });
     root.createEl('p', { text: '开关和勾选自动保存。所选插件随笔记同步，高版本覆盖低版本。同版本有差异或需安装时，请手动预览。只勾选可信插件，本机设置和启用状态不变。' });
     const actions = new Setting(root).addButton(b => b.setButtonText('完成').onClick(() => this.close()))
@@ -289,6 +294,7 @@ export class PluginPicker extends SyncModal {
         this.save({ enabled: nextEnabled, ids: [...nextIds] });
         enabled = nextEnabled;
         ids = nextIds;
+        this.syncSelection = { enabled, ids: [...ids] };
       } catch (error) { new Notice('未能自动保存 · ' + error.message); }
       this.toggle.setValue(enabled);
       refresh();
@@ -296,7 +302,14 @@ export class PluginPicker extends SyncModal {
     refresh();
     const { items, warning } = this.catalog;
     if (warning) root.createEl('p', { text: warning });
+    if (this.onCleanupConfirmed && this.catalog.cleanup) {
+      const count = this.catalog.cleanup.length;
+      new Setting(root).setName('清理云端残留插件')
+        .setDesc(count ? '云端有 ' + count + ' 个插件未在本机安装。' : '没有待清理的云端插件。')
+        .addButton(b => b.setButtonText('选择清理').setDisabled(!count).onClick(() => this.showCleanup()));
+    }
     if (!items.length) return;
+    const ordered = [...items].sort((a, b) => Number(ids.has(b.id)) - Number(ids.has(a.id)));
     const search = new Setting(root).setName('查找插件');
     const results = root.createDiv();
     let query = '', filter = 'all', matches = [];
@@ -315,7 +328,7 @@ export class PluginPicker extends SyncModal {
     };
     const show = () => {
       results.empty();
-      matches = items.filter(item => {
+      matches = ordered.filter(item => {
         if (!fold(item.id + ' ' + (item.name || '')).includes(query)) return false;
         if (filter === 'install') return item.cloud && !item.version && !item.blocked;
         if (filter === 'upload') return item.version && !item.cloud && !item.blocked;
@@ -331,6 +344,7 @@ export class PluginPicker extends SyncModal {
           item.blocked || (item.desktop && '仅桌面端')].filter(Boolean).join(' · ') || '未找到，可取消选择';
         new Setting(list).setName(item.name || item.id).setDesc(status).addToggle(t => {
           t.setDisabled(!selectable(item) && !ids.has(item.id)).setValue(ids.has(item.id)).onChange(checked => {
+            if (checked === ids.has(item.id)) return;
             change([item], checked);
             t.setValue(ids.has(item.id));
             if (filter === 'selected' || !selectable(item)) show();
@@ -349,6 +363,68 @@ export class PluginPicker extends SyncModal {
         .setValue(filter).onChange(value => { filter = value; show(); }))
       .addButton(b => b.setButtonText('全选匹配项').onClick(() => batch(true)))
       .addButton(b => b.setButtonText('取消勾选').onClick(() => batch(false)));
+    show();
+  }
+  showCleanup(chosen = new Set(), review = false) {
+    const root = this.contentEl;
+    root.empty();
+    root.scrollTop = 0;
+    const items = this.catalog.cleanup;
+    const selected = items.filter(item => chosen.has(item.id) && !item.blocked);
+    const describe = item => [item.name && item.id, item.cloudVersion && '云端 ' + item.cloudVersion,
+      item.desktop && '仅桌面端', item.blocked].filter(Boolean).join(' · ');
+    this.setTitle(review ? '确认清理云端备份' : '清理云端残留插件');
+    if (review) {
+      root.createEl('p', { cls: 'yj-alert', text: '将从云端目录「' + this.catalog.prefix + '」删除以下 ' + selected.length +
+        ' 个插件包。每个插件会先备份到本机。其他设备已安装的插件和设置会保留。' });
+      const actions = new Setting(root)
+        .addButton(b => b.setButtonText('返回修改').onClick(() => this.showCleanup(chosen)))
+        .addButton(b => {
+          let submitted = false;
+          b.buttonEl.addClass('yj-destructive');
+          b.setCta().setButtonText('确认清理 ' + selected.length + ' 个').setDisabled(!selected.length).onClick(() => {
+            if (!selected.length || submitted) return;
+            submitted = true;
+            b.setDisabled(true);
+            this.close();
+            return this.onCleanupConfirmed(selected);
+          });
+        });
+      decorate(actions, 'yj-actions');
+      pagedList(root, selected, (list, item) => new Setting(list).setName(item.name || item.id).setDesc(describe(item)));
+      return;
+    }
+    root.createEl('p', { text: '仅列出本机未安装的云端插件，可能包含其他设备正在使用的插件。这里的勾选不影响同步设置。' });
+    let next, matches, query = '';
+    const actions = new Setting(root)
+      .addButton(b => b.setButtonText('返回').onClick(() => { root.empty(); this.onOpen(); }))
+      .addButton(b => { next = b.setCta().onClick(() => this.showCleanup(chosen, true)); });
+    decorate(actions, 'yj-actions');
+    const update = () => next.setButtonText('核对所选（' + chosen.size + '）').setDisabled(!chosen.size);
+    const search = decorate(new Setting(root).setName('查找插件'), 'yj-search');
+    const results = root.createDiv();
+    const show = () => {
+      results.empty();
+      matches = items.filter(item => fold(item.id + ' ' + (item.name || '')).includes(query));
+      search.setDesc('匹配 ' + matches.length + ' / ' + items.length + ' 个，批量选择包含所有匹配页。');
+      if (!matches.length) results.createEl('p', { text: '没有匹配的插件。' });
+      pagedList(results, matches, (list, item) => {
+        new Setting(list).setName(item.name || item.id).setDesc(describe(item)).addToggle(t => {
+          t.setDisabled(Boolean(item.blocked)).setValue(chosen.has(item.id)).onChange(value => {
+            if (value && !item.blocked) chosen.add(item.id);
+            else chosen.delete(item.id);
+            update();
+          });
+        });
+      });
+      update();
+    };
+    search.addText(t => t.setPlaceholder('插件名称或 ID').onChange(value => { query = fold(value.trim()); show(); }))
+      .addButton(b => b.setButtonText('全选匹配项').onClick(() => {
+        for (const item of matches) if (!item.blocked) chosen.add(item.id);
+        show();
+      }))
+      .addButton(b => b.setButtonText('清空选择').onClick(() => { chosen.clear(); show(); }));
     show();
   }
   onClose() {
@@ -418,6 +494,63 @@ function lanSettings(group, lan, refresh) {
   lan.changed();
 }
 
+function forgotPassword(plugin, canReset, saved) {
+  plugin.dialog = new class extends SyncModal {
+    onOpen() {
+      const el = this.contentEl;
+      this.setTitle(canReset ? '重设加密密码' : '忘记加密密码');
+      if (!canReset) {
+        el.createEl('p', { text: '请在仍能同步此目录的设备上打开「云笺 → 端到端加密 → 忘记密码？」，重设密码后，再回到本机使用新密码解锁。' });
+        el.createEl('p', { text: '若所有设备都无法解锁，忘记密码后就无法恢复云端密文。请先备份各设备上的本地文件，再用资料完整的设备选择新的空远端目录，设置新密码。保留原目录。' });
+        button(el, '知道了', () => this.close());
+        return;
+      }
+      const { bucket, prefix } = plugin.settings;
+      el.createEl('strong', { cls: 'yj-target', text: bucket + ' / ' + prefix });
+      el.createEl('p', { text: '使用本机解锁密钥重设密码，无需原密码。已有文件不会重传。请先暂停其他设备同步，改密后在各设备用新密码「重新解锁」。' });
+      el.createEl('p', { text: '若本机无法解锁，请换到仍能同步的设备。如果所有设备都无法解锁，只能备份本地文件后另建空目录，原密文无法恢复。' });
+      const values = ['', ''];
+      this.clear = [];
+      for (const [i, name] of ['新密码', '确认新密码'].entries()) {
+        new Setting(el).setName(name).setDesc(i ? '' : '至少 12 个字符，请另行保管。').addText(t => {
+          Object.assign(t.inputEl, { type: 'password', autocomplete: 'new-password', spellcheck: false, autocapitalize: 'off' });
+          t.onChange(value => { values[i] = value; });
+          this.clear.push(() => { values[i] = ''; t.setValue(''); });
+        });
+      }
+      const feedback = el.createDiv({ cls: 'yj-feedback', attr: { 'aria-live': 'polite' } });
+      new Setting(el).addButton(b => b.setButtonText('取消').onClick(() => this.close()))
+        .addButton(b => b.setCta().setButtonText('确认重设密码').onClick(async () => {
+          if (this.saving) return;
+          this.saving = true;
+          el.inert = true;
+          feedback.setText('正在核验并重设密码…');
+          try {
+            await plugin.resetPassword(...values);
+            saved();
+            if (!this.closed) this.close();
+            new Notice('加密密码已重设。请在其他设备用新密码「重新解锁」。', 10000);
+          } catch (error) {
+            if (this.closed) new Notice(error.message, 10000);
+            else {
+              feedback.classList.toggle('is-error', true);
+              feedback.setText(error.message);
+            }
+          } finally {
+            this.saving = false;
+            el.inert = false;
+          }
+        }));
+    }
+    onClose() {
+      this.closed = true;
+      for (const clear of this.clear || []) clear();
+      if (plugin.dialog === this) plugin.dialog = null;
+    }
+  }(plugin.app);
+  plugin.dialog.open();
+}
+
 export class SyncSettings extends PluginSettingTab {
   constructor(app, plugin) { super(app, plugin); this.plugin = plugin; }
   hide() {
@@ -473,6 +606,7 @@ export class SyncSettings extends PluginSettingTab {
     const lock = new Setting(el).setName('端到端加密').addToggle(t => {
       modeToggle = t;
       t.setValue(encryption.enabled).onChange(value => {
+        if (encryption.enabled === value) return;
         encryption.enabled = value;
         if (!value) clearPasswords();
         refreshLock();
@@ -491,17 +625,37 @@ export class SyncSettings extends PluginSettingTab {
       });
     });
     const targetChanged = () => ['bucket', 'endpoint', 'region', 'prefix', 'pathStyle'].some(k => draft[k] !== plugin.settings[k]);
+    const forgot = button(el, '忘记密码？', () => {
+      if (plugin.busy || plugin.loadingPlugins || plugin.dialog) return new Notice('请先完成或取消当前操作。');
+      const current = plugin.settings.encryptionId && !targetChanged() && !pending;
+      if (current && (Boolean(draft.mixed) !== Boolean(plugin.settings.mixed) ||
+          Object.keys(secrets).some(k => secrets[k] !== savedSecrets[k]))) {
+        return new Notice('请先保存或撤销对混合同步或存储凭据的修改。');
+      }
+      if (current) {
+        clearPasswords();
+        refreshLock();
+        edited();
+      }
+      forgotPassword(plugin, current && plugin.hasUnlockKey(), () => {
+        draft.encryptionId = plugin.settings.encryptionId;
+        draft.encryptionScopeId = plugin.settings.encryptionScopeId;
+        if (this.page === el) edited();
+      });
+    });
+    forgot.addClass('yj-forgot');
     let mixedToggle;
-    const mixed = new Setting(el).setName('混合同步').addToggle(t => {
+    const mixed = new Setting(lock.settingEl).setName('混合同步').addToggle(t => {
       mixedToggle = t;
       t.setValue(Boolean(draft.mixed)).onChange(value => {
+        if (value === Boolean(draft.mixed)) return;
         if (value) draft.mixed = true;
         else delete draft.mixed;
         refreshLock();
         edited();
       });
     });
-    decorate(mixed, 'yj-lock', 'layers');
+    decorate(mixed, 'yj-mixed');
     const keyFields = el.createDiv({ cls: 'yj-keys' });
     const passwords = [];
     const password = (name, key, hint) => new Setting(keyFields).setName(name).setDesc(hint).addText(t => {
@@ -558,6 +712,7 @@ export class SyncSettings extends PluginSettingTab {
       const setupKey = encryption.enabled && !pending && (!saved || targetChanged());
       unlockButton.buttonEl.style.display = !setupKey && ((saved && encryption.enabled) || pending) ? '' : 'none';
       unlockButton.setButtonText(unlocking ? '取消解锁' : '重新解锁');
+      forgot.style.display = encryption.enabled && !pending ? '' : 'none';
       keyFields.style.display = setupKey || unlocking ? '' : 'none';
       repeat.settingEl.style.display = setupKey ? '' : 'none';
       refreshMigration();
@@ -565,7 +720,7 @@ export class SyncSettings extends PluginSettingTab {
       switchButton.setButtonText(pending ? '继续切换' : '迁移遗留明文');
       lock.setDesc(pending ? '常规同步已暂停。请在本机继续切换为' + (pending.encrypt ? '端到端加密' : '明文同步') + '，已完成的文件无需重传。' :
         encryption.enabled ? (!setupKey ?
-        (unlocking ? '填写原加密密码后保存。' : plugin.settings.mixed ? '已开启混合同步。' : '已开启，常规同步只读取密文。') :
+        (unlocking ? '填写当前加密密码后点「保存并预览」。' : plugin.settings.mixed ? '已开启混合同步。' : '已开启，常规同步只读取密文。') :
         draft.mixed ? '填写密码并保存。首次开启混合同步时，先核对要保留的明文清单。' :
         '填写密码并保存，可加密文件名、笔记、附件、插件包和所选设置。已有明文时会先显示迁移清单。') :
         (saved ? '保存并确认后，当前目录将转为明文同步。' : '未开启。开启后请填写密码并保存。'));
@@ -792,6 +947,8 @@ export class SyncSettings extends PluginSettingTab {
         }
         if (plugin.settings.encryptionId) draft.encryptionId = plugin.settings.encryptionId;
         else delete draft.encryptionId;
+        if (plugin.settings.encryptionScopeId) draft.encryptionScopeId = plugin.settings.encryptionScopeId;
+        else delete draft.encryptionScopeId;
         if (!plugin.settings.mixed) delete draft.mixed;
         clearPasswords();
         savedSecrets = { ...secrets };

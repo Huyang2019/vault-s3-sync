@@ -1152,7 +1152,8 @@ test('混合同步默认关闭，开启后隐藏全量迁移入口，退出前�
   tab.display();
   const root = tab.containerEl.children[0];
   const byName = name => root.children.find(c => c.name === name);
-  const mixed = byName('混合同步');
+  const mixed = byName('端到端加密').settingEl.children.find(c => c.name === '混合同步');
+  assert.ok(mixed);
   assert.equal(mixed.settingEl.style.display, 'none');
   byName('端到端加密').fields[0].change(true);
   assert.equal(mixed.settingEl.style.display, '');
@@ -1213,4 +1214,130 @@ test('局域网加速仅显示本机角色对应的配对操作，错误回滚�
     tab.hide();
     assert.equal(lan.changed, null);
   }
+});
+
+test('忘记密码入口可取消、清空输入并独立提交重设，不触发同步', async () => {
+  const calls = [];
+  const plugin = { settings: { bucket: 'notes', prefix: 'test', encryptionId: 'a'.repeat(64) },
+    secrets: () => ({}), pluginSelection: () => ({}), hasUnlockKey: () => true, resetPassword: (...args) => calls.push(args) };
+  const tab = new SyncSettings({}, plugin);
+  tab.display();
+  const root = tab.page;
+  const open = findControl(root, '忘记密码？');
+  assert.equal(typeof open, 'function');
+  open();
+  const fields = () => plugin.dialog.contentEl.children.filter(c => c.name?.includes('密码')).map(c => c.fields[0]);
+  const [first] = fields();
+  assert.equal(first.inputEl.type, 'password');
+  first.change('unsaved');
+  findControl(plugin.dialog.contentEl, '取消')();
+  assert.equal(first.value, '');
+  assert.equal(calls.length, 0);
+  open();
+  const next = 'a new test password';
+  for (const field of fields()) field.change(next);
+  await findControl(plugin.dialog.contentEl, '确认重设密码')();
+  assert.deepEqual(calls, [[next, next]]);
+  assert.equal(plugin.dialog, null);
+});
+
+test('没有本机密钥或改了远端目录时只显示找回指引，不提供改密操作', () => {
+  const plugin = { settings: { bucket: 'notes', prefix: 'one', encryptionId: 'a'.repeat(64) },
+    secrets: () => ({}), hasUnlockKey: () => false, resetPassword: assert.fail };
+  const tab = new SyncSettings({}, plugin);
+  tab.display();
+  const root = tab.page;
+  const help = () => {
+    findControl(root, '忘记密码？')();
+    const el = plugin.dialog.contentEl;
+    assert.ok(el.children.some(c => c.text?.includes('新的空远端目录')));
+    assert.equal(findControl(el, '确认重设密码'), undefined);
+    findControl(el, '知道了')();
+    assert.equal(plugin.dialog, null);
+  };
+  help();
+  plugin.hasUnlockKey = () => true;
+  root.children.flatMap(c => c.children || []).find(c => c.name === '远端目录').fields[0].change('two');
+  help();
+});
+
+test('重开选择页只回显原有勾选，不触发保存或开启已关闭的同步', () => {
+  for (const Picker of [ui.ConfigPicker, ui.PluginPicker]) {
+    let saves = 0;
+    const picker = new Picker({ app: {}, settings: {} }, { enabled: false, ids: ['editor'] },
+      { items: [], cloudCount: 0 }, () => saves++);
+    picker.open();
+    assert.equal(saves, 0);
+    assert.equal(picker.toggle.value, false);
+    picker.toggle.change(true);
+    assert.equal(saves, 1);
+    picker.close();
+  }
+});
+
+test('卸载插件需确认删除，改选重新安装后撤销删除授权', async () => {
+  const plugin = { settings: { deleteBatchLimit: 10 } };
+  const row = { id: 'demo', down: true, deleteRemote: true, choice: 'deleteRemote' };
+  const result = preview({}, [], 'test', plugin, { pluginsOnly: true, plugins: [row] });
+  const dialog = plugin.dialog;
+  assert.match(dialog.execute.text, /不删除/);
+  dialog.batchToggle.change(true);
+  assert.match(dialog.execute.text, /删除云端 1/);
+  const field = dialog.contentEl.children.find(c => c.name === 'demo').fields[0];
+  field.change('down');
+  assert.equal(dialog.batchApproved, false);
+  assert.match(dialog.execute.text, /安装/);
+  field.change('deleteRemote');
+  assert.match(dialog.execute.text, /不删除/);
+  dialog.close();
+  assert.equal(await result, null);
+});
+
+for (const Picker of [ui.PluginPicker, ui.ConfigPicker]) {
+  test(Picker.name + ' 在 Obsidian 打开弹窗保存光标选区后仍回显总开关和已选项', () => {
+    const saved = { enabled: true, ids: ['editor'] };
+    const cursor = { win: {}, range: {}, focusEl: {}, focusVisible: true };
+    const picker = new Picker({ app: {}, settings: {} }, saved,
+      { items: Picker === ui.PluginPicker ? [{ id: 'editor', version: '1' }] : [], prefix: '/', cloudCount: 0 },
+      next => Object.assign(saved, next));
+    // Modal.open assigns selection before calling onOpen.
+    picker.selection = cursor;
+    picker.open();
+    assert.equal(picker.toggle.value, true);
+    const rows = picker.contentEl.children;
+    const item = Picker === ui.PluginPicker ? rows.at(-1).children[0].children[0] : rows.find(c => c.name === '编辑器');
+    assert.equal(item.fields[0].value, true);
+    picker.toggle.change(false);
+    assert.deepEqual([...saved.ids], ['editor']);
+    assert.equal(picker.selection, cursor);
+    picker.close();
+  });
+}
+
+test('清理独立于同步开关，跨页全选、搜索、返回修改及二次确认', () => {
+  const items = Array.from({ length: 35 }, (_, i) => ({ id: 'demo-' + i, cloud: true }));
+  items.push({ id: 'demo-blocked', blocked: '超过下载上限' }, { id: 'other' });
+  const calls = [];
+  const picker = new ui.PluginPicker({ app: {} }, { enabled: false, ids: ['other'] },
+    { items, cleanup: items, prefix: '/', cloudCount: items.length }, () => assert.fail(), rows => calls.push(rows));
+  picker.open();
+  const root = picker.contentEl;
+  const click = name => findControl(root, name)();
+  click('选择清理');
+  const search = root.children.find(c => c.name === '查找插件').fields[0];
+  search.change('not-found');
+  assert.ok(root.children.at(-1).children.some(c => c.text === '没有匹配的插件。'));
+  search.change('demo');
+  click('全选匹配项');
+  click('核对所选（35）');
+  click('下一页');
+  click('返回修改');
+  click('清空选择');
+  root.children.at(-1).children[0].children[1].fields[0].change(true);
+  click('核对所选（1）');
+  assert.equal(calls.length, 0);
+  const confirm = findControl(root, '确认清理 1 个');
+  confirm();
+  confirm();
+  assert.deepEqual(calls.map(rows => Array.from(rows, r => r.id)), [['demo-1']]);
 });

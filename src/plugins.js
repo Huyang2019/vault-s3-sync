@@ -22,7 +22,10 @@ function selection(value) {
   return { enabled: value?.enabled === true, ids };
 }
 
-export const readSelection = (app, scope) => selection(app.loadLocalStorage(preferenceKey(scope)));
+export function readSelection(app, scope, fallback) {
+  const value = app.loadLocalStorage(preferenceKey(scope));
+  return value == null && fallback ? fallback : selection(value);
+}
 export function saveSelection(app, scope, value) {
   const next = selection(value);
   app.saveLocalStorage(preferenceKey(scope), next);
@@ -75,8 +78,10 @@ export async function pluginCatalog(local, remote, selected, downloadLimitMiB, a
   const dir = root(local);
   const items = new Map(selected.filter(validId).map(id => [id, { id }]));
   const warnings = [];
+  let installed, packages;
   try {
-    const folders = await adapter.exists(dir) ? (await adapter.list(dir)).folders : [];
+    if (!await adapter.exists(dir)) throw Error('未找到插件目录');
+    const folders = (await adapter.list(dir)).folders;
     for (const folder of folders) {
       const id = folder.slice(dir.length + 1);
       if (!validId(id) || folder !== dir + '/' + id) continue;
@@ -85,6 +90,7 @@ export async function pluginCatalog(local, remote, selected, downloadLimitMiB, a
         items.set(id, { id, name: data.name, version: data.version, desktop: data.isDesktopOnly === true });
       } catch { /* Ignore incomplete installations; keep previously selected IDs removable. */ }
     }
+    installed = new Set(folders);
   } catch (error) { warnings.push('本机列表暂不可用 · ' + error.message); }
   let cloudCount = 0;
   try {
@@ -115,13 +121,23 @@ export async function pluginCatalog(local, remote, selected, downloadLimitMiB, a
         } catch { /* Still show the ID if range requests or metadata are unavailable. */ }
       }));
     }
+    packages = entries;
     if (!cloudCount) warnings.push('云端还没有插件。先在装有插件的设备上勾选并上传，其他设备再打开此页。');
   } catch (error) { warnings.push('云端列表暂不可用 · ' + error.message); }
   for (const item of items.values()) {
     if (local.mobile && item.desktop) item.blocked = '仅支持桌面端';
   }
   const missing = item => item.cloud && !item.version ? 1 : 0;
-  return { items: [...items.values()].sort((a, b) => missing(b) - missing(a) || (a.name || a.id).localeCompare(b.name || b.id)),
+  const sorted = [...items.values()].sort((a, b) => missing(b) - missing(a) || (a.name || a.id).localeCompare(b.name || b.id));
+  // A broken manifest or an unreadable listing is not evidence of an uninstall.
+  const cleanup = installed && packages && sorted.filter(item => missing(item) &&
+    !installed.has(dir + '/' + item.id) && !app?.plugins?.manifests?.[item.id]).map(item => {
+      const entry = packages.get(objectKey(item.id));
+      const blocked = !entry.etag || !entry.size ? '无法核实云端版本' :
+        entry.size > downloadLimitMiB * MIB ? '超过下载上限，无法备份' : '';
+      return { ...item, entry, blocked };
+    });
+  return { items: sorted, cleanup,
     warning: warnings.join(' · '), cloudCount, prefix: remote.prefix || '/' };
 }
 
@@ -194,11 +210,12 @@ export async function planPlugins(plugin, remote, entries, ids, active, manual =
       await recoverPluginInstall(plugin, id);
       const base = app.loadLocalStorage(recordKey(remote.scope, id));
       const here = await localPackage(local, id, limit(settings, 'upload'));
+      if (!here && !entry && base) continue;
       if (!here && !entry) throw Error('本机和云端均未找到此插件');
       // New installations always require confirmation. Avoid downloading the
       // whole package on every automatic note sync while awaiting approval.
       if (!manual && !here) {
-        row.reason = '本机未安装，请手动预览';
+        row.reason = base?.hash ? '本机已卸载，请手动预览清理云端' : '本机未安装，请手动预览';
         rows.push(row);
         continue;
       }
@@ -229,7 +246,14 @@ export async function planPlugins(plugin, remote, entries, ids, active, manual =
           if (base?.hash === here.hash) row.reason += ' · 仅云端有改动';
           row.reason += order === null ? ' · 版本无法比较，请手动选择' : ' · 同版本内容不同，请手动选择';
         }
+      } else if (row.up && base) {
+        row.reason += ' · 云端已移除，需手动选择重新上传';
       } else if (row.up) row.choice = 'up';
+      else if (!here && base?.hash === there.hash && base.etag === entry.etag && await local.vault.adapter.exists(root(local))) {
+        row.reason += ' · 本机已卸载，确认后删除云端备份';
+        row.deleteRemote = true;
+        row.choice = 'deleteRemote';
+      }
     } catch (error) { row.reason = '已跳过 · ' + error.message; }
     rows.push(row);
   }
@@ -378,15 +402,57 @@ async function install(plugin, id, next, previous, active) {
   saveInstall(app, pending, true);
 }
 
-export async function applyPlugins(plugin, remote, rows, active, record) {
+async function removeBackup(plugin, remote, row, active, requireBaseline, record) {
+  const { app, local, settings } = plugin;
+  const { id, entry } = row;
+  if (!validId(id) || !entry?.etag || row.blocked) throw Error('无法核实插件备份');
+  const guard = async () => {
+    active();
+    const { adapter } = local.vault;
+    if (!await adapter.exists(root(local)) || await adapter.exists(root(local) + '/' + id) ||
+        app.plugins?.manifests?.[id] || installations(app).some(item => item.id === id)) {
+      throw Error('本机安装状态已变化，请重新预览');
+    }
+    if (requireBaseline) {
+      const base = app.loadLocalStorage(recordKey(remote.scope, id));
+      const selected = readSelection(app, remote.scope);
+      if (!selected.enabled || !selected.ids.includes(id) || base?.etag !== entry.etag || base.hash !== row.cloudHash) {
+        throw Error('插件状态已变化，请重新预览');
+      }
+    }
+    active();
+  };
+  await guard();
+  const old = await recheckPackage(remote, row, limit(settings, 'download'));
+  if (requireBaseline && old.hash !== row.cloudHash) throw Error('云端插件已变化，请重新预览');
+  active();
+  await writeFiles(local.vault.adapter, await backupDir(local, id), old.files);
+  await remote.remove(objectKey(id), entry, guard);
+  record('deleteRemote', { path: '插件/' + id });
+  app.saveLocalStorage(recordKey(remote.scope, id), { removed: true });
+}
+
+// Explicit cleanup uses the versions shown in its own confirmation list.
+// It never changes sync selections or requires a previous sync on this device.
+export async function cleanPluginBackups(plugin, remote, rows, active, record) {
+  for (const [done, row] of rows.entries()) {
+    await plugin.progress?.job.step({ stage: 'sync', done, total: rows.length, path: '插件/' + row.id, action: 'deleteRemote' });
+    active();
+    if (remote.encrypted) await remote.assertMode();
+    else await remote.assertPlain();
+    await removeBackup(plugin, remote, row, active, false, record);
+  }
+}
+
+export async function applyPlugins(plugin, remote, rows, active, record, approved = false) {
   const { app, local, settings } = plugin;
   const allowed = readSelection(app, remote.scope);
-  let up = 0, down = 0;
+  let up = 0, down = 0, removed = 0;
   let verified = false;
-  const work = rows.filter(row => row.choice !== 'skip');
+  const work = rows.filter(row => row.choice !== 'skip' && (approved || row.choice !== 'deleteRemote'));
   for (const [done, row] of work.entries()) {
     const { id, entry, choice } = row;
-    if (!allowed.enabled || !allowed.ids.includes(id) || !['up', 'down'].includes(choice) || !row[choice]) {
+    if (!allowed.enabled || !allowed.ids.includes(id) || !['up', 'down', 'deleteRemote'].includes(choice) || !row[choice]) {
       throw Error('插件选择已变更，请重新预览');
     }
     await plugin.progress?.job.step({ stage: 'sync', done, total: work.length, path: row.path, action: choice });
@@ -395,6 +461,11 @@ export async function applyPlugins(plugin, remote, rows, active, record) {
       const here = await localPackage(local, id, limit(settings, 'upload'));
       if (here?.hash !== row.localHash) throw Error('本机插件已变化，请重新预览');
       const key = objectKey(id);
+      if (choice === 'deleteRemote') {
+        await removeBackup(plugin, remote, row, active, true, record);
+        removed++;
+        continue;
+      }
       let hash, etag;
       if (choice === 'up') {
         if (here.bytes.byteLength > limit(settings, 'upload')) throw Error('超过上传上限');
@@ -422,5 +493,5 @@ export async function applyPlugins(plugin, remote, rows, active, record) {
       app.saveLocalStorage(recordKey(remote.scope, id), { hash, etag });
     } catch (error) { throw Error('插件 ' + id + ' · ' + error.message); }
   }
-  return { up, down };
+  return { up, down, removed };
 }

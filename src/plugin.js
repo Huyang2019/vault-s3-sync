@@ -3,11 +3,11 @@ import styles from './styles.css';
 import { isHistoryPath, isCanvas } from './history.js';
 import { noteText, commitNote } from './merge.js';
 import { S3, sha256, destination, PLUGIN_PREFIX } from './s3.js';
-import { openRemote, setupEncryption } from './encryption.js';
+import { openRemote, setupEncryption, resetPassword, originalId, savedUnlockKey } from './encryption.js';
 import { hasLegacyPlaintext, planSwitch, runSwitch } from './migration.js';
 import { CONFIG_PREFIX } from './config-schema.js';
 import { configCatalog, readConfigSelection, saveConfigSelection, planConfig, applyConfig } from './config-sync.js';
-import { pluginCatalog, readSelection, saveSelection, planPlugins, applyPlugins, recoverPluginInstall } from './plugins.js';
+import { cleanPluginBackups, pluginCatalog, readSelection, saveSelection, planPlugins, applyPlugins, recoverPluginInstall } from './plugins.js';
 import { MIB, DEFAULT_LIMIT_MIB, DEFAULT_DELETE_BATCH_LIMIT, validLimitMiB, validDeleteBatchLimit, compileExclusions, pathIssue, carryBaselines, planSync, applyPlan } from './sync.js';
 import { Lan, downloads } from './lan.js';
 import { LocalVault } from './local.js';
@@ -177,6 +177,10 @@ export default class VaultS3Sync extends Plugin {
       limitMiB: Math.min(draft.uploadLimitMiB, draft.downloadLimitMiB) };
     const plan = await planSwitch(raw, this.app.secretStorage, options, pending);
     if (this.stopped) throw Error('插件已停用。');
+    if (plan.secure && options.encrypt && !pinned) {
+      const origin = await originalId(plan.secure, plan.id);
+      if (origin !== plan.id) draft.encryptionScopeId = origin;
+    }
     if (plan.mixed) {
       if (!plan.mixedMarker && !await confirmSwitch(this, plan)) throw Error('已取消混合同步，云端文件未改动。');
       return runSwitch(plan, options, { active: () => { if (this.stopped) throw Error('插件已停用。'); } });
@@ -231,6 +235,27 @@ export default class VaultS3Sync extends Plugin {
       this.scheduler.setBusy(false);
     }
   }
+  hasUnlockKey() {
+    return Boolean(savedUnlockKey(this.app.secretStorage, this.settings.encryptionId));
+  }
+  async resetPassword(password, confirmation) {
+    if (this.busy || this.loadingPlugins) throw Error('请先完成或取消当前同步预览。');
+    if (this.pendingSwitch()) throw Error('请先完成加密模式切换。');
+    const { encryptionId, encryptionScopeId = encryptionId } = this.settings;
+    const active = () => { if (this.stopped) throw Error('插件已停用。'); };
+    active();
+    return this.withTask(async () => {
+      const id = await resetPassword(this.client(), this.app.secretStorage, encryptionId, password, confirmation, active, encryptionScopeId);
+      const next = { ...this.settings, encryptionId: id, encryptionScopeId };
+      try {
+        this.app.saveLocalStorage(NS + 'settings', next);
+        if (this.app.loadLocalStorage(NS + 'settings')?.encryptionId !== id) throw Error();
+      } catch {
+        throw Error('云端密码已重设，本机保存失败。请用新密码「重新解锁」。');
+      }
+      this.settings = next;
+    });
+  }
   async configure(draft, secrets, encryption) {
     if (this.busy || this.loadingPlugins) throw Error('请先完成或取消当前同步预览。');
     if (!validLimitMiB(draft.uploadLimitMiB)) throw Error('单文件上传上限须填写 MiB 正整数。');
@@ -240,9 +265,12 @@ export default class VaultS3Sync extends Plugin {
     if (!encryption?.enabled || encryption.cleanup || this.pendingSwitch(draft)) delete draft.mixed;
     const raw = this.client(draft, secrets);
     return this.withTask(async () => {
+      const previousSettings = this.settings;
       const pinned = this.settings.encryptionId;
       const sameTarget = this.settings.bucket && switchKey(draft) === switchKey(this.settings);
       const pending = this.pendingSwitch(draft);
+      if (!sameTarget || !pinned || !this.settings.encryptionScopeId) delete draft.encryptionScopeId;
+      else draft.encryptionScopeId = this.settings.encryptionScopeId;
       let switched;
       if (!sameTarget && this.pendingSwitch()) throw Error('请先在原目录完成加密模式切换。');
       if (pending || encryption?.cleanup || (encryption?.enabled && (!pinned || !sameTarget || Boolean(draft.mixed) !== Boolean(this.settings.mixed))) ||
@@ -254,9 +282,13 @@ export default class VaultS3Sync extends Plugin {
           return { pending: message };
         }
         if (encryption.enabled) draft.encryptionId = switched.id;
-        else delete draft.encryptionId;
+        else {
+          delete draft.encryptionId;
+          delete draft.encryptionScopeId;
+        }
       } else if (encryption?.enabled && encryption.password) {
         draft.encryptionId = await setupEncryption(raw, this.app.secretStorage, encryption.password, encryption.confirmation, pinned);
+        if (pinned && pinned !== draft.encryptionId) draft.encryptionScopeId = this.settings.encryptionScopeId ?? pinned;
       } else if (pinned && encryption?.enabled === false) {
         await raw.assertPlain();
         delete draft.encryptionId;
@@ -315,14 +347,17 @@ export default class VaultS3Sync extends Plugin {
           (draft.encryptionId ? '这些文件仍以明文保存在云端。' : '这些文件仍为密文，请保管原加密密码。'), 12000);
         if (switched.warning) new Notice(switched.warning, 10000);
       }
-      if ((!pinned && draft.encryptionId) || (pinned && !draft.encryptionId && sameTarget)) {
-        // Carry over explicit choices only. Package baselines and ready flags
-        // must be rebuilt independently for the encrypted target.
-        const old = readSelection(this.app, destination({ ...draft, encryptionId: pinned }).scope);
-        const scope = destination(draft).scope;
-        if (old.ids.length && !readSelection(this.app, scope).ids.length) {
-          try { saveSelection(this.app, scope, old); }
-          catch { new Notice('设置已保存，请重新选择需要同步的插件。'); }
+      if (sameTarget && Boolean(pinned) !== Boolean(draft.encryptionId)) {
+        const from = destination(previousSettings).scope, to = destination(draft).scope;
+        // Copy choices only. Never enable plaintext settings uploads implicitly.
+        for (const [read, save, name] of [[readSelection, saveSelection, '插件'], [readConfigSelection, saveConfigSelection, '设置']]) {
+          try {
+            const old = read(this.app, from);
+            if (old.ids.length && read(this.app, to, old) === old) {
+              if (pinned && read === readConfigSelection) old.enabled = false;
+              save(this.app, to, old);
+            }
+          } catch { new Notice('设置已保存，请重新选择需要同步的' + name + '。'); }
         }
       }
       this.excluded = excluded;
@@ -330,6 +365,13 @@ export default class VaultS3Sync extends Plugin {
       this.placeholders?.restore();
       this.scheduler.configure(this.settings);
     });
+  }
+  // Older releases could leave the encrypted selection unset. Show prior
+  // choices in the picker without authorizing background transfers.
+  pickerSelection(read, scope) {
+    if (!this.settings.encryptionId) return read(this.app, scope);
+    const previous = destination({ ...this.settings, encryptionId: undefined }).scope;
+    return read(this.app, scope, { enabled: false, ids: read(this.app, previous).ids });
   }
   configSelection() {
     try { return readConfigSelection(this.app, destination(this.settings).scope); }
@@ -341,7 +383,7 @@ export default class VaultS3Sync extends Plugin {
     this.loadingPlugins = true;
     try {
       const { scope } = this.client();
-      const selected = readConfigSelection(this.app, scope);
+      const selected = this.pickerSelection(readConfigSelection, scope);
       const catalog = await configCatalog(this.local, selected.ids);
       if (this.stopped) return;
       this.browserPage = new ConfigPicker(this, selected, catalog, value => {
@@ -366,7 +408,7 @@ export default class VaultS3Sync extends Plugin {
     const notice = new Notice('云笺 · 正在读取插件列表…', 0);
     try {
       const remote = await openRemote(this.client(), this.app.secretStorage, this.settings.encryptionId);
-      const selection = readSelection(this.app, remote.scope);
+      const selection = this.pickerSelection(readSelection, remote.scope);
       const catalog = await pluginCatalog(this.local, remote, selection.ids, this.settings.downloadLimitMiB, this.app);
       if (this.stopped) return;
       this.browserPage = new PluginPicker(this, selection, catalog, value => {
@@ -374,10 +416,35 @@ export default class VaultS3Sync extends Plugin {
         if (this.client().scope !== remote.scope) throw Error('同步目标已变化，请重新选择插件。');
         saveSelection(this.app, remote.scope, value);
         refresh?.();
-      });
+      }, rows => this.cleanupPlugins(remote, rows));
       this.browserPage.open();
     } catch (error) { if (!this.stopped) new Notice('插件同步 · ' + error.message); }
     finally { notice.hide(); this.loadingPlugins = false; }
+  }
+  async cleanupPlugins(remote, rows) {
+    if (this.stopped || !rows.length) return;
+    if (this.busy || this.loadingPlugins) return new Notice('请等待当前操作完成后重新预览。');
+    return this.withTask(async () => {
+      const activity = startActivity('manual');
+      const active = () => {
+        if (this.stopped || this.progress?.job.cancelled) throw new SyncCancelled();
+      };
+      try {
+        if (this.pendingSwitch() || this.client().scope !== remote.scope ||
+            Boolean(this.settings.mixed) !== Boolean(remote.mixed)) throw Error('同步目标已变化，请重新预览。');
+        this.progress = new ProgressPanel(Notice, this.status, true);
+        await cleanPluginBackups(this, remote, rows, active, activity.record);
+        this.logActivity(activity, 'ok');
+        new Notice('已清理 ' + activity.run.total + ' 个云端插件备份，副本保存在本机 ' + this.local.configDir + '/yunjian-plugin-backups。', 9000);
+      } catch (error) {
+        this.logActivity(activity, error instanceof SyncCancelled ? 'cancelled' : 'failed', error.message);
+        if (!this.stopped) new Notice('清理已停止，已完成 ' + activity.run.total + ' / ' + rows.length + ' · ' + error.message, 10000);
+      } finally {
+        this.progress?.hide();
+        this.progress = null;
+        if (!this.stopped) this.status?.setText(this.summary || '云笺 · 待同步');
+      }
+    });
   }
   showActivity() {
     const runs = readActivity(this.app);
@@ -611,9 +678,9 @@ export default class VaultS3Sync extends Plugin {
       let packageSummary = '';
       if (plugins.length) {
         active();
-        const { up, down } = await applyPlugins(this, remote, plugins, active, activity.record);
-        activity.run.skipped = plugins.length - up - down;
-        packageSummary = '插件 ↑' + up + ' ↓' + down + ' · 跳过 ' + activity.run.skipped;
+        const { up, down, removed = 0 } = await applyPlugins(this, remote, plugins, active, activity.record, manual && approval?.batchApproved);
+        activity.run.skipped = plugins.length - up - down - removed;
+        packageSummary = '插件 ↑' + up + ' ↓' + down + (removed ? ' · 删除云端 ' + removed : '') + ' · 跳过 ' + activity.run.skipped;
         if (down) new Notice('插件已下载。请重启 Obsidian，新插件需手动启用。', 9000);
       }
       let configSummary = '', pendingConfig = 0;

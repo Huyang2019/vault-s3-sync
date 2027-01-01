@@ -15,7 +15,10 @@ const validChoice = id => typeof id === 'string' && (configGroups.some(([key]) =
 const selection = value => ({ enabled: value?.enabled === true,
   ids: [...new Set(Array.isArray(value?.ids) ? value.ids.filter(validChoice) : [])] });
 
-export const readConfigSelection = (app, scope) => selection(app.loadLocalStorage(choicesKey(scope)));
+export function readConfigSelection(app, scope, fallback) {
+  const value = app.loadLocalStorage(choicesKey(scope));
+  return value == null && fallback ? fallback : selection(value);
+}
 export function saveConfigSelection(app, scope, value) {
   const next = selection(value);
   app.saveLocalStorage(choicesKey(scope), next);

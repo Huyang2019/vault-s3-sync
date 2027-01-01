@@ -40,7 +40,9 @@ export function destination(settings) {
   const scope = [root, dir];
   if (settings.encryptionId !== undefined) {
     if (!/^[a-f0-9]{64}$/.test(settings.encryptionId)) throw Error('加密配置无效，请重新解锁。');
-    scope.push('e2ee-v1', settings.encryptionId);
+    const scopeId = settings.encryptionScopeId ?? settings.encryptionId;
+    if (!/^[a-f0-9]{64}$/.test(scopeId)) throw Error('加密空间标识无效。');
+    scope.push('e2ee-v1', scopeId);
   }
   return { root, prefix: dir ? dir + '/' : '', scope: JSON.stringify(scope) };
 }

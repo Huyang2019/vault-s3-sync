@@ -4,13 +4,14 @@ import 'fake-indexeddb/auto';
 import { openIndex } from '../src/state.js';
 import { DOMParser } from '@xmldom/xmldom';
 import { S3, sha256, destination, PLUGIN_PREFIX, ENCRYPTED_PREFIX, SWITCH_KEY, PLAIN_KEY } from '../src/s3.js';
-import { openRemote, setupEncryption, headerKey, manifestKey, mixedKey, objects } from '../src/encryption.js';
+import { openRemote, setupEncryption, resetPassword, originalId, headerKey, manifestKey, mixedKey, objects } from '../src/encryption.js';
 import { hasLegacyPlaintext, planSwitch, runSwitch } from '../src/migration.js';
 import { planSync, applyPlan } from '../src/sync.js';
 import { ScanSession } from '../src/scan.js';
 import { DigestCache, digestBytes } from '../src/digests.js';
 import { prepareMerge, mergedText, commitNote } from '../src/merge.js';
 import { restoreDeletedNote } from '../src/recycle.js';
+import { pluginCatalog, cleanPluginBackups } from '../src/plugins.js';
 import { ui } from './ui-harness.js';
 
 const settings = { bucket: 'notes', region: 'auto', prefix: 'folder', pathStyle: true };
@@ -1746,4 +1747,137 @@ test('混合同步保留超限附件及明文插件、设置，分类预览不�
     assert.equal(text(await remote.get(path, (await remote.list()).get(path))), 'updated');
   }
   assert.equal(env.latest('大文件.pdf').bytes, huge);
+});
+
+const newPass = 'another independent password';
+test('重设前核验本机密钥、目标和输入，缺失、损坏、切换中或无法保存时不改写密钥文件', async () => {
+  const { raw, id, stored, history, latest } = await fixture();
+  const reset = (storage, password = newPass, confirmation = password) =>
+    resetPassword(raw, storage, id, password, confirmation, noop);
+  await assert.rejects(reset(secrets()), /缺少密钥/);
+  await assert.rejects(reset(stored, ''), /12/);
+  await assert.rejects(reset(stored, ' short '), /12/);
+  await assert.rejects(reset(stored, newPass, ''), /不一致/);
+  await assert.rejects(reset(stored, pass), /相同/);
+  const invalid = secrets();
+  invalid.setSecret([...stored.keys.keys()][0], 'a'.repeat(43));
+  await assert.rejects(reset(invalid), /密码错误/);
+  await assert.rejects(reset({ ...stored, setSecret: noop }), /无法保存/);
+  assert.equal(history.size, 1);
+  assert.equal(history.get(headerKey).length, 1);
+  const current = latest(headerKey);
+  new Uint8Array(current.bytes)[15] ^= 1;
+  await assert.rejects(reset(stored), /加密信息/);
+  new Uint8Array(current.bytes)[15] ^= 1;
+  raw.put(SWITCH_KEY, data('pending'));
+  await assert.rejects(reset(stored), /正在切换/);
+  history.clear();
+  await assert.rejects(reset(stored), /加密信息/);
+  assert.equal(history.size, 0);
+});
+
+test('连续重设后离线设备可跨次解锁，拒绝无关目标、损坏记录和回退，历史密文仍可读', async () => {
+  const { raw, stored, id, remote, latest, history } = await fixture();
+  const phone = secrets();
+  await setupEncryption(raw, phone, pass);
+  await remote.put(note, data('正文'));
+  const first = await resetPassword(raw, stored, id, newPass, newPass, noop);
+  const lastPass = newPass + ' 2';
+  const second = await resetPassword(raw, stored, first, lastPass, lastPass, noop, id);
+  const unlock = (storage, pin) => setupEncryption(raw, storage, lastPass, '', pin);
+  await assert.rejects(openRemote(raw, phone, id), /重新解锁/);
+  await assert.rejects(setupEncryption(raw, secrets(), newPass), /密码错误/);
+  await assert.rejects(unlock(phone, '0'.repeat(64)), /改密记录/);
+  const proof = latest('.vault-s3-sync/key-changes-v1/' + second);
+  new Uint8Array(proof.bytes)[1] ^= 1;
+  await assert.rejects(unlock(phone, id), /认证失败/);
+  new Uint8Array(proof.bytes)[1] ^= 1;
+  assert.equal(await unlock(phone, id), second);
+  assert.equal(await unlock(secrets(), first), second);
+  const reader = await openRemote(raw, phone, second);
+  assert.equal(await originalId(reader, second), id);
+  assert.equal(reader.key(note), remote.key(note));
+  assert.equal(text(await reader.get(note, (await reader.list()).get(note))), '正文');
+  assert.equal(history.get(reader.key(note)).length, 1);
+  raw.put(headerKey, history.get(headerKey)[1].bytes, latest(headerKey));
+  await assert.rejects(setupEncryption(raw, phone, newPass, '', second), /改密记录/);
+});
+
+test('重设写入前发生并发变更时停止，写入后回执丢失可用新密码恢复', async () => {
+  for (const before of [true, false]) {
+    const { raw, id, stored, history, latest } = await fixture();
+    const put = raw.put;
+    raw.put = (key, bytes, previous) => {
+      if (key === headerKey) {
+        assert.equal(previous.etag, latest(headerKey).etag);
+        put(key, bytes, previous);
+        throw Error('应答丢失');
+      }
+      const result = put(key, bytes, previous);
+      if (before) put(SWITCH_KEY, data('切换中'));
+      return result;
+    };
+    await assert.rejects(resetPassword(raw, stored, id, newPass, newPass, noop), before ? /切换/ : /应答丢失/);
+    if (before) assert.equal(history.get(headerKey).length, 1);
+    else {
+      const fresh = await setupEncryption(raw, stored, newPass, '', id);
+      assert.ok(await openRemote(raw, stored, fresh));
+      assert.equal(history.get(headerKey).length, 2);
+    }
+  }
+});
+
+test('混合同步重设不重传明文、密文和清单，手机重新解锁后能继续双向同步', async () => {
+  const env = await fixture(false);
+  const { raw, stored, latest, history } = env;
+  raw.put('已有.md', data('原文'));
+  const desktop = await startMixed(env);
+  const id = await sha256(latest(headerKey).bytes);
+  const phoneStore = secrets();
+  await setupEncryption(raw, phoneStore, pass);
+  const pcFiles = new Map([['已有.md', data('原文')], [note, data('电脑原稿')]]);
+  const pc = device(pcFiles);
+  pc.write = (path, bytes) => pcFiles.set(path, bytes);
+  const first = await sync(pc, desktop);
+  const kept = [...history.keys()].filter(k => k !== headerKey).map(k => [k, latest(k)]);
+  const next = await resetPassword(raw, stored, id, newPass, newPass, noop);
+  for (const [k, v] of kept) assert.equal(latest(k), v);
+  assert.equal(await setupEncryption(raw, phoneStore, newPass, '', id), next);
+  const phoneFiles = new Map(), phone = device(phoneFiles, true);
+  phone.write = (path, bytes) => phoneFiles.set(path, bytes);
+  const initial = await sync(phone, await openRemote(raw, phoneStore, next));
+  assert.equal(initial.counts.down, 2);
+  assert.deepEqual(phoneFiles, pcFiles);
+  phoneFiles.set(note, data('来自手机的新稿'));
+  const upload = await sync(phone, await openRemote(raw, phoneStore, next), initial.baseline);
+  assert.equal(upload.counts.up, 1);
+  const download = await sync(pc, await openRemote(raw, stored, next), first.baseline);
+  assert.equal(download.counts.down, 1);
+  assert.deepEqual(pcFiles, phoneFiles);
+  assert.equal((await sync(pc, await openRemote(raw, stored, next), first.baseline)).counts.up, 0);
+  assert.equal(history.get(desktop.key(note)).length, 2);
+  assert.equal(history.get('已有.md').length, 1);
+});
+
+test('混合模式批量清理旧明文和新密文插件，保留笔记及设置', async () => {
+  const env = await fixture(false);
+  const pack = id => data(JSON.stringify({ 'main.js': '// local', 'manifest.json': JSON.stringify({ id, name: id, version: '1' }) }));
+  const config = '.vault-s3-sync/settings-v1/editor.json';
+  env.raw.put(note, data('old'));
+  env.raw.put(config, data('config'));
+  env.raw.put(plugin, pack('example-plugin'));
+  const remote = await startMixed(env);
+  await remote.put(PLUGIN_PREFIX + 'another.json', pack('another'));
+  const files = new Map([['.custom/plugins', true]]);
+  const adapter = { list: () => ({ folders: [] }), exists: k => files.has(k), mkdir: k => files.set(k, true),
+    write: (k, v) => files.set(k, v), read: k => files.get(k) };
+  const local = { configDir: '.custom', vault: { adapter } };
+  const app = { loadLocalStorage: noop, saveLocalStorage: noop };
+  const { cleanup } = await pluginCatalog(local, remote, [], 5, app);
+  assert.equal(cleanup.length, 2);
+  assert.equal(cleanup.filter(r => r.entry.plain).length, 1);
+  await cleanPluginBackups({ local, app, settings: { downloadLimitMiB: 5 } }, remote, cleanup, noop, noop);
+  assert.equal((await remote.list(null, PLUGIN_PREFIX)).size, 0);
+  assert.equal(text(env.latest(note).bytes), 'old');
+  assert.equal(text(env.latest(config).bytes), 'config');
 });

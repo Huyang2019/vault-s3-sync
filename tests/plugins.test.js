@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PLUGIN_PREFIX } from '../src/s3.js';
 import { planSync, MIB } from '../src/sync.js';
-import { applyPlugins, planPlugins, pluginCatalog, readSelection, saveSelection, recoverPluginInstall } from '../src/plugins.js';
+import { cleanPluginBackups, applyPlugins, planPlugins, pluginCatalog, readSelection, saveSelection, recoverPluginInstall } from '../src/plugins.js';
 
 const id = 'example', dir = 'config/plugins/', key = PLUGIN_PREFIX + id + '.json';
 const noop = () => {};
@@ -97,14 +97,16 @@ test('插件默认按数字版本和预发布顺序双向升级，版本相同�
   }
 });
 
-test('已选插件云端缺失时补传，另一台设备先上传新版时不能覆盖', async () => {
+test('已同步插件云端缺失时仅手动补传，另一台设备先上传新版时不能覆盖', async () => {
   const d = device(), s = service();
   d.set(program('1'));
   await s.apply(d, await s.plan(d));
   s.entries.delete(key);
   s.objects.delete(key);
   const refill = await planPlugins(d.plugin, s.remote, s.entries, [id], noop, false);
-  assert.equal(refill[0].choice, 'up');
+  assert.equal(refill[0].choice, 'skip');
+  assert.ok(refill[0].up);
+  refill[0].choice = 'up';
   s.publish(program('2'));
   await assert.rejects(s.apply(d, refill), /云端已变化/);
   assert.deepEqual(JSON.parse(new TextDecoder().decode(s.objects.get(key))), program('2'));
@@ -143,7 +145,7 @@ test('跨设备上传及选择安装，默认不装，不读取设置和其他�
   a.set(program('2'), 'other');
   const upload = await s.plan(a);
   assert.equal(upload[0].choice, 'up');
-  assert.deepEqual(await s.apply(a, upload), { up: 1, down: 0 });
+  assert.deepEqual(await s.apply(a, upload), { up: 1, down: 0, removed: 0 });
   assert.deepEqual(JSON.parse(new TextDecoder().decode(s.objects.get(key))), program('1'));
   assert.ok(!a.reads.some(p => /data.json|extra.js|other/.test(p)));
   const install = await s.plan(b);
@@ -432,4 +434,50 @@ test('预览后只复核云端版本即可安装，发生并发更新时拒绝�
   s.publish(program('3'));
   await assert.rejects(s.apply(d, update), /云端已变化/);
   assert.equal(d.files.get(dir + id + '/main.js'), '// 程序 1');
+});
+
+test('卸载后仅清理未变化的备份，重新安装、版本改变和新设备均受保护', async () => {
+  const d = device(), s = service();
+  d.set(program('1'));
+  await s.apply(d, await s.plan(d));
+  d.dirs.delete(dir + id);
+  assert.equal((await s.plan(device()))[0].choice, 'skip');
+  const rows = await s.plan(d);
+  assert.equal(rows[0].choice, 'deleteRemote');
+  const apply = () => applyPlugins(d.plugin, s.remote, rows, noop, noop, true);
+  d.set(program('1'));
+  await assert.rejects(apply(), /本机插件已变化/);
+  d.dirs.delete(dir + id);
+  s.publish(program('2'));
+  await assert.rejects(apply(), /云端已变化/);
+  assert.equal((await s.plan(d))[0].choice, 'skip');
+});
+
+test('清理排除不完整的安装、超限包与读取异常，云端变更、备份失败、临时重装均不删除', async () => {
+  const d = device(), s = service();
+  s.publish(program('1'));
+  const list = async (max = 5) => (await pluginCatalog(d.local, s.remote, [], max, d.app)).cleanup;
+  assert.ok((await list(0))[0].blocked);
+  d.dirs.add(dir + id);
+  assert.deepEqual(await list(), []);
+  d.dirs.delete(dir + id);
+  const rows = await list();
+  s.remote.assertPlain = noop;
+  s.remote.remove = async (path, entry, check) => {
+    d.set(program('1'));
+    await check();
+    assert.fail('重装后不应继续删除');
+  };
+  const clean = () => cleanPluginBackups(d.plugin, s.remote, rows, noop, noop);
+  const write = d.adapter.write;
+  d.adapter.write = () => { throw Error('空间不足'); };
+  await assert.rejects(clean(), /空间不足/);
+  d.adapter.write = write;
+  await assert.rejects(clean(), /安装状态/);
+  d.dirs.delete(dir + id);
+  s.publish(program('2'));
+  await assert.rejects(clean(), /云端已变化/);
+  d.adapter.list = () => { throw Error('读取失败'); };
+  assert.equal(await list(), undefined);
+  assert.ok(s.objects.has(key));
 });

@@ -26,6 +26,11 @@ const tailWire = tailSize + 12 + 16;
 const splitTail = (path, size) => path.startsWith(PLUGIN_PREFIX) && size > tailSize;
 const keyName = id => 'yunjian-e2ee-' + id.slice(0, 32);
 
+export function savedUnlockKey(storage, id) {
+  const value = id && storage.getSecret(keyName(id));
+  if (value && /^[\w-]{43}$/.test(value)) return value;
+}
+
 async function readHeader(raw, migrating = false) {
   const page = await raw.page(null, '1', migrating ? headerKey : ENCRYPTED_PREFIX);
   if (!migrating && page.files.has(SWITCH_KEY)) throw Error('此目录正在切换加密模式，请先在发起设备上继续切换。');
@@ -45,18 +50,103 @@ async function derive(password, salt) {
   }, key, 256));
 }
 
-async function unlock(data, secret) {
+async function unwrap(data, secret) {
   try {
-    const master = await crypto.subtle.decrypt(params(data.subarray(16, 28), 'key'),
+    return await crypto.subtle.decrypt(params(data.subarray(16, 28), 'key'),
       await aes(secret), data.subarray(28));
-    const key = await crypto.subtle.importKey('raw', master, 'HKDF', false, ['deriveBits']);
-    const material = await crypto.subtle.deriveBits({
-      name: 'HKDF', hash: 'SHA-256', salt: data.subarray(0, 16), info: encoder.encode('yunjian-v1/keys')
-    }, key, 768);
-    return { names: new Uint8Array(material, 0, 64), content: await aes(material.slice(64)) };
   } catch {
     throw Error('加密密码错误或云端密钥已损坏，请在设置中重新解锁。');
   }
+}
+
+async function unlock(data, secret) {
+  const master = await unwrap(data, secret);
+  const key = await crypto.subtle.importKey('raw', master, 'HKDF', false, ['deriveBits']);
+  const material = await crypto.subtle.deriveBits({
+    name: 'HKDF', hash: 'SHA-256', salt: data.subarray(0, 16), info: encoder.encode('yunjian-v1/keys')
+  }, key, 768);
+  return { names: new Uint8Array(material, 0, 64), content: await aes(material.slice(64)) };
+}
+
+async function wrap(salt, secret, master) {
+  const iv = random(12);
+  const wrapped = await crypto.subtle.encrypt(params(iv, 'key'), await aes(secret), master);
+  return new Uint8Array([...salt, ...iv, ...new Uint8Array(wrapped)]);
+}
+
+// A password change gets a new pin. Only an explicit password entry can
+// follow a change, never background sync. Keep prior headers inside an
+// authenticated envelope, so they are not usable with an old password.
+const changesKey = id => '.vault-s3-sync/key-changes-v1/' + id;
+const changed = () => Error('云端加密信息已变化，无法核验改密记录，请核对同步目标。');
+const changeLimit = 1024 * headerSize;
+async function readChanges(raw, id, content, required = false) {
+  const path = changesKey(id);
+  const item = (await raw.page(null, '1', path)).files.get(path);
+  if (!item && !required) return new Uint8Array();
+  if (!item || item.size <= 28 || item.size > changeLimit + 28 || (item.size - 28) % headerSize) throw changed();
+  const body = await raw.get(path, item);
+  return new Uint8Array(await unseal(content, path, new Uint8Array(body)));
+}
+
+async function verifyChange(raw, storage, pinned, header, keys) {
+  const history = await readChanges(raw, header.id, keys.content, true);
+  for (let i = history.length; i > 0; i -= headerSize) {
+    const old = history.subarray(i - headerSize, i);
+    if (await sha256(old) !== pinned) continue;
+    if (encode(old.subarray(0, 16)) !== encode(header.data.subarray(0, 16))) throw changed();
+    const saved = savedUnlockKey(storage, pinned);
+    if (saved && encode((await unlock(old, decode(saved))).names) !== encode(keys.names)) throw changed();
+    return;
+  }
+  throw changed();
+}
+
+// A new device must use the same index and LAN scope as existing devices.
+export async function originalId(remote, id) {
+  const history = await readChanges(remote.raw, id, remote.keys.content);
+  return history.length ? sha256(history.subarray(0, headerSize)) : id;
+}
+
+export async function resetPassword(raw, storage, pinned, password, confirmation, active, origin = pinned) {
+  if (!pinned) throw Error('请在已解锁此目录的设备上重设密码。');
+  if (Array.from(password.trim()).length < 12) throw Error('新密码请使用至少 12 个字符。');
+  if (password !== confirmation) throw Error('两次输入的加密密码不一致。');
+  const remote = await openRemote(raw, storage, pinned);
+  const old = new Uint8Array(await raw.get(headerKey, remote.header));
+  if (await sha256(old) !== pinned) throw changed();
+  // The v1 salt also feeds HKDF for names and contents. Keep it and the
+  // master unchanged, but always generate a fresh AES-GCM wrapping IV.
+  const previous = savedUnlockKey(storage, pinned);
+  if (!previous) throw Error('本机缺少密钥，请在已解锁的设备上重设密码。');
+  const salt = old.subarray(0, 16);
+  const secret = await derive(password, salt);
+  if (encode(secret) === previous) throw Error('新密码与原密码相同，请换一个密码。');
+  const data = await wrap(salt, secret, await unwrap(old, decode(previous)));
+  const id = await sha256(data);
+  const keys = await unlock(data, secret);
+  if (encode(keys.names) !== encode(remote.keys.names)) throw changed();
+  const history = await readChanges(raw, pinned, keys.content, origin !== pinned);
+  if (history.length && await sha256(history.subarray(0, headerSize)) !== origin) throw changed();
+  if (history.length + headerSize > changeLimit) throw Error('改密记录已达上限，未修改密码。');
+  const path = changesKey(id);
+  const body = await seal(keys.content, path, new Uint8Array([...history, ...old]));
+  active();
+  await remote.verifyWrites();
+  storage.setSecret(keyName(id), encode(secret));
+  if (storage.getSecret(keyName(id)) !== encode(secret)) throw Error('本机无法保存新解锁密钥，未修改密码。');
+  active();
+  await raw.put(path, body.buffer);
+  await verifyChange(raw, storage, pinned, { data, id }, keys);
+  await remote.assertMode();
+  active();
+  try {
+    await raw.put(headerKey, data.buffer, remote.header);
+    if ((await readHeader(raw))?.id !== id) throw changed();
+  } catch (error) {
+    throw Error('未能确认云端改密结果，请保留新密码并尝试「重新解锁」。' + error.message);
+  }
+  return id;
 }
 
 // Only a deliberate settings save may create a header. Never regenerate it
@@ -65,7 +155,8 @@ export async function setupEncryption(raw, storage, password, confirmation, pinn
   if (!password) throw Error('请填写加密密码。');
   let header = await readHeader(raw, migrating);
   if (migrating && !header) throw Error('迁移使用的密钥文件已丢失，已暂停切换。');
-  if (pinned && pinned !== header?.id) throw Error('云端加密信息已变化，请核对同步目标。');
+  const repin = pinned && pinned !== header?.id;
+  if (repin && (!header || migrating || confirmation || Boolean(header.mixed) !== Boolean(raw.mixed))) throw changed();
   if (confirmation && confirmation !== password) throw Error('两次输入的加密密码不一致。');
   const salt = header ? header.data.subarray(0, 16) : random(16);
   if (!header) {
@@ -74,15 +165,17 @@ export async function setupEncryption(raw, storage, password, confirmation, pinn
   }
   const secret = await derive(password, salt);
   if (!header) {
-    const iv = random(12);
-    const wrapped = await crypto.subtle.encrypt(params(iv, 'key'), await aes(secret), random(32));
-    const data = new Uint8Array([...salt, ...iv, ...new Uint8Array(wrapped)]);
+    const data = await wrap(salt, secret, random(32));
     await raw.verifyWrites();
     await raw.put(headerKey, data.buffer);
     header = await readHeader(raw);
     if (header?.id !== await sha256(data)) throw Error('云端加密信息未获确认，请重新解锁。');
   }
-  await unlock(header.data, secret);
+  const keys = await unlock(header.data, secret);
+  if (repin) {
+    await verifyChange(raw, storage, pinned, header, keys);
+    await raw.assertVersion(headerKey, header.item);
+  }
   storage.setSecret(keyName(header.id), encode(secret));
   return header.id;
 }
@@ -94,10 +187,10 @@ export async function openRemote(raw, storage, id, fullListing = false, migratin
     if (!fullListing) await raw.assertPlain();
     return raw;
   }
-  const saved = storage.getSecret(keyName(id));
-  if (!saved || !/^[\w-]{43}$/.test(saved)) throw Error('本机缺少密钥或密钥无效，请在端到端加密设置中输入密码解锁。');
+  const saved = savedUnlockKey(storage, id);
+  if (!saved) throw Error('本机缺少密钥或密钥无效，请在端到端加密设置中输入密码解锁。');
   const header = await readHeader(raw, migrating);
-  if (header?.id !== id) throw Error('云端加密信息缺失或已变化，已暂停同步。');
+  if (header?.id !== id) throw Error('云端加密信息缺失或已变化，已暂停同步。如已改密，请用新密码「重新解锁」。');
   if (!migrating && Boolean(raw.mixed) !== Boolean(header.mixed)) {
     throw Error(header.mixed ? '此目录已启用混合同步，请在加密设置中开启混合同步。' : '混合同步标记缺失，请核对云端模式后重新保存设置。');
   }
