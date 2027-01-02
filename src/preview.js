@@ -26,6 +26,7 @@ class Preview extends SyncModal {
   onOpen() {
     this.setTitle(this.stats.settingsOnly ? 'Obsidian 设置同步预览' : this.stats.pluginsOnly ? '插件同步预览' : '同步预览');
     this.contentEl.createEl('p', { cls: 'yj-target', text: this.target });
+    if (this.stats.firstSync) this.contentEl.createEl('p', { text: '两端内容一致。确认后将建立首次同步记录，已开启的自动同步将生效。' });
     this.summary = this.contentEl.createEl('p', { cls: 'yj-summary', attr: { 'aria-live': 'polite' } });
     this.filterNotice = this.contentEl.createDiv({ cls: 'yj-alert', attr: { 'aria-live': 'polite' } });
     this.deleteReview = new Setting(this.contentEl).setName('确认批量移除').addToggle(toggle => {
@@ -200,7 +201,7 @@ class Preview extends SyncModal {
     this.filteredOld = this.filtered.filter(row => row.action === 'deleteRemote');
     this.search?.setDesc(`匹配 ${this.filtered.length} / ${this.items.length} 项`);
     if (this.versionBulk) {
-      this.filteredVersions = this.filtered.filter(row => needsVersionChoice(row.action));
+      this.filteredVersions = this.filtered.filter(row => needsVersionChoice(row.action) && !row.verifyOnly);
       const count = this.filteredVersions.length;
       this.versionBulk.settingEl.style.display = count ? '' : 'none';
       this.versionBulk.setDesc(`将替换当前筛选结果所有页中 ${count} 个待核对或冲突文件的选择。执行同步后生效。`);
@@ -219,29 +220,29 @@ class Preview extends SyncModal {
   }
   updateDeleteReview() {
     const packageDeletes = (this.stats.plugins || []).filter(p => p.choice === 'deleteRemote').length;
-    let selected = packageDeletes, singleSided = packageDeletes;
+    let selected = packageDeletes, singleSided = packageDeletes, folders = 0;
     const counts = new Map();
     for (const row of this.items) {
       const action = selectedAction(row);
+      if (row.folder && action === 'trashLocal') { folders++; continue; }
       if (row.action === 'missing' && isRemoval(action)) singleSided++;
       if (action === 'deleteRemote') { selected++; continue; }
       counts.set(action, (counts.get(action) || 0) + 1);
     }
-    const moves = counts.get('move') || 0;
     const trash = counts.get('trashLocal') || 0;
-    const affected = selected + moves + trash;
+    const affected = selected + trash;
     const confirm = (this.deleteBatch || singleSided > 0) && affected > 0;
     const pending = confirm && !this.batchApproved;
     let hidden = affected - packageDeletes;
     if (this.filtered.length === this.items.length) hidden = 0;
     else if (affected) {
       for (const row of this.filtered) {
-        if (isRemoval(selectedAction(row))) hidden--;
+        if (!row.folder && isRemoval(selectedAction(row))) hidden--;
       }
     }
     this.filterNotice.setText(this.filtered.length === this.items.length ? '' :
-      '筛选仅用于查看，同步将按完整清单执行。' + (hidden ? `筛选外另有 ${hidden} 项已选移除或云端移动。` : ''));
-    const summary = [...counts].map(([key, n]) => (pending && (key === 'move' || key === 'trashLocal') ? '待确认' : '') + labels[key] + ' ' + n);
+      '筛选仅用于查看，同步将按完整清单执行。' + (hidden ? `筛选外另有 ${hidden} 项已选移除。` : ''));
+    const summary = [...counts].map(([key, n]) => (pending && key === 'trashLocal' ? '待确认' : '') + labels[key] + ' ' + n);
     const plugins = this.stats.plugins || [];
     const configs = this.stats.configs || [];
     for (const action of ['up', 'down', 'skip']) {
@@ -250,28 +251,27 @@ class Preview extends SyncModal {
       const configCount = configs.filter(c => c.choice === action).length;
       if (configCount) summary.push('设置' + labels[action] + ' ' + configCount);
     }
+    if (folders) summary.push('清理空目录 ' + folders);
     if (packageDeletes) summary.push('含插件备份 ' + packageDeletes);
     if (pending && selected) summary.push(`待确认删除 ${selected} · 本次删除 0`);
     else if (selected) summary.push(`删除云端 ${selected}`);
     this.summary.setText(bindCounts(summary.join(' · ')) || (this.stats.pluginsOnly ? '所选插件已一致。' : '两端文件内容一致。'));
     this.deleteReview.settingEl.style.display = confirm ? '' : 'none';
     this.deleteReview.setName(singleSided ? '确认移除' : '确认批量移除');
-    const details = [trash && `本地移入废纸篓 ${trash} 项`, selected && `云端删除 ${selected} 项`,
-      moves && `云端移动 ${moves} 项（将移除旧路径）`].filter(Boolean);
+    const details = [trash && `本地移入废纸篓 ${trash} 项`, selected && `云端删除 ${selected} 项`].filter(Boolean);
     this.deleteReview.setDesc(`已选 ${affected} 项。${details.join('，')}。` +
       (singleSided ? `其中 ${singleSided} 项将移除仅剩的副本。` : '') + (pending ? '开启后才会执行这些操作。' : ''));
-    let label = counts.has('verify') || counts.has('merge') || counts.has('up') || counts.has('down') || counts.has('moveLocal') ? '执行同步' : '确认完成';
+    let label = folders || counts.has('verify') || counts.has('merge') || counts.has('up') || counts.has('down') || counts.has('move') || counts.has('moveLocal') ? '执行同步' : '确认完成';
     if (pending && trash) label = '跳过移除并同步其他项';
-    else if (pending) label = moves ? '跳过云端移除并同步其他项' : '仅同步其他文件（不删除）';
-    else if (trash) label = selected || moves ? '同步并移除 ' + affected + ' 项' : '同步并移入废纸篓 ' + trash + ' 项';
-    else if (moves) label = `同步并移除 ${affected} 个云端旧路径`;
+    else if (pending) label = '仅同步其他文件（不删除）';
+    else if (trash) label = selected ? '同步并移除 ' + affected + ' 项' : '同步并移入废纸篓 ' + trash + ' 项';
     else if (selected) label = `同步并删除云端 ${selected} 项`;
     if ([...plugins, ...configs].some(p => p.choice !== 'skip') && label === '确认完成') label = '执行同步';
     if (plugins.some(p => p.choice === 'down') && label === '执行同步') {
       label = plugins.some(p => p.choice === 'down' && !p.localHash) ? '确认安装并同步' : '确认更新并同步';
     }
     this.actions.setName(singleSided && pending ? '移除前请在顶部确认' :
-      hidden && !pending ? '含筛选外的 ' + hidden + ' 项移除或移动' : '');
+      hidden && !pending ? '含筛选外的 ' + hidden + ' 项移除' : '');
     this.execute.setButtonText(label);
     this.execute.buttonEl.classList.toggle('yj-destructive', Boolean(affected && !pending));
   }
@@ -320,7 +320,7 @@ class Preview extends SyncModal {
         else for (const [choice, label] of missingChoices(Boolean(row.entry))) d.addOption(choice, label);
         if (choosingVersion) {
           if (row.action === 'review' && row.hash) d.addOption('verify', '只核对内容（下载比对）');
-          for (const [k, label] of Object.entries(options)) d.addOption(k, label);
+          if (!row.verifyOnly) for (const [k, label] of Object.entries(options)) d.addOption(k, label);
         } else if (removal && !row.folder) {
           if (!row.entry) d.addOption('up', '恢复到云端');
           else d.addOption('down', '恢复到本地');
@@ -328,7 +328,7 @@ class Preview extends SyncModal {
         d.setValue(row.choice || '').onChange(v => {
           row.choice = v;
           updateBadge();
-          if (removal || row.action === 'move' || missing) this.resetApproval();
+          if (!row.folder && (removal || missing)) this.resetApproval();
           this.updateDeleteReview();
         });
       });

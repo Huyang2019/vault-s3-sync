@@ -670,7 +670,7 @@ test('离线移动复用云端内容，已复制的目标可重试，旧路径�
   assert.deepEqual([...cloud.data.keys()], ['新/a.jpg']);
 });
 
-test('云端移动遵守自动删除策略，和普通删除共用批量保护', async () => {
+test('云端移动独立于删除策略和批量阈值，普通删除仍受保护', async () => {
   const local = device({ 'a.md': 'first', 'b.md': 'second' }), cloud = service(), base = new Map();
   await sync(local, cloud, base);
   local.content.set('new.md', local.content.get('a.md'));
@@ -682,18 +682,17 @@ test('云端移动遵守自动删除策略，和普通删除共用批量保护',
   cloud.assertVersion = (p, e) => assert.equal(cloud.data.get(p).etag, e.etag);
   const run = async options => applyPlan(await planSync(local, cloud, base), local, cloud, base,
     () => {}, undefined, { manual: false, deleteBatchLimit: 2, ...options });
-  assert.equal((await run({})).pendingMove, 1);
-  assert.deepEqual([...cloud.data.keys()], ['a.md', 'b.md']);
   local.content.delete('b.md');
-  const held = await run({ deleteMode: 'scheduled' });
-  assert.deepEqual([held.pendingMove, held.pendingDelete], [1, 1]);
+  const held = await run({ deleteBatchLimit: 1 });
+  assert.deepEqual([held.move, held.pendingDelete], [1, 1]);
+  assert.deepEqual([...cloud.data.keys()], ['b.md', 'new.md']);
   local.content.set('b.md', bytes('second'));
-  assert.equal((await run({ deleteMode: 'scheduled' })).pendingMove, 1);
-  assert.equal((await run({ manual: true })).move, 1);
   local.content.set('newer.md', local.content.get('new.md'));
   local.content.delete('new.md');
-  assert.equal((await run({ deleteMode: 'scheduled' })).move, 1);
-  assert.deepEqual([...cloud.data.keys()], ['b.md', 'newer.md']);
+  local.content.delete('b.md');
+  const done = await run({ manual: true });
+  assert.deepEqual([done.move, done.deleteRemote], [1, 1]);
+  assert.deepEqual([...cloud.data.keys()], ['newer.md']);
 });
 
 test('电脑改名后手机自动跟随，两端相同且不重复传输正文', async () => {
@@ -1035,3 +1034,186 @@ test('单侧移除手动删云端仍校验两侧，错误方向和超限选择�
   assert.deepEqual(cloud.data.get('a').bytes, bytes('再次编辑'));
   assert.ok(base.has('a'));
 });
+
+test('明确移动并编辑也遵守删除策略，用户跳过新路径时保留旧副本', async () => {
+  const local = device({ '旧.md': '原稿', '无关.md': '原稿' }), cloud = service(), base = new Map();
+  await sync(local, cloud, base);
+  cloud.copy = assert.fail;
+  local.content.delete('旧.md');
+  local.content.set('新.md', bytes('新稿'));
+  local.renames = new Map([['旧.md', { path: '新.md' }]]);
+  const rows = await planSync(local, cloud, base);
+  rows.find(r => r.path === '新.md').choice = 'skip';
+  assert.equal((await apply(rows, local, cloud, base)).pendingDelete, 1);
+  assert.ok(cloud.data.has('旧.md'));
+  const next = await planSync(local, cloud, base);
+  const result = await applyPlan(next, local, cloud, base, () => {}, undefined, { manual: false, deleteMode: 'manual' });
+  assert.deepEqual([result.up, result.pendingDelete], [1, 1]);
+  assert.ok(cloud.data.has('旧.md'));
+});
+
+test('删除已有同名同内容副本仍走删除保护，不当作云端移动', async () => {
+  const local = device({ 'A/笔记.md': 'abc', 'B/笔记.md': 'abc' }), cloud = service(), base = new Map();
+  await sync(local, cloud, base);
+  local.content.delete('A/笔记.md');
+  cloud.copy = cloud.remove = () => assert.fail('不应移动或删除');
+  const rows = await planSync(local, cloud, base);
+  assert.deepEqual(rows.map(r => r.action), ['deleteRemote', 'same']);
+  const n = await applyPlan(rows, local, cloud, base, () => {}, undefined, { manual: false });
+  assert.equal(n.pendingDelete, 1);
+  assert.equal(cloud.data.size, 2);
+});
+
+test('普通云端移动超过下载上限仍可复用原件，单独删除仍跳过', async () => {
+  const local = device({ old: 'a'.repeat(MIB + 1), keep: 'b'.repeat(MIB + 1) }), cloud = service(), base = new Map();
+  await sync(local, cloud, base);
+  local.content.set('new', local.content.get('old'));
+  local.content.delete('old');
+  local.content.delete('keep');
+  cloud.copy = async (from, entry, to) => { cloud.data.set(to, cloud.data.get(from)); return entry.etag; };
+  cloud.assertVersion = (p, e) => assert.equal(cloud.data.get(p).etag, e.etag);
+  cloud.get = cloud.put = () => assert.fail('不得传输正文');
+  const opts = { manual: false, downloadLimitMiB: 1, deleteMode: 'scheduled' };
+  const rows = await planSync(local, cloud, base, undefined, undefined, opts);
+  assert.deepEqual(rows.map(r => r.action), ['skip', 'move', 'moveSource']);
+  const n = await applyPlan(rows, local, cloud, base, () => {}, undefined, opts);
+  assert.equal(n.move, 1);
+  assert.deepEqual([...cloud.data.keys()], ['keep', 'new']);
+});
+
+test('已有空目录不计入删除阈值，文件等待确认时仍独立清理', async () => {
+  const local = device({ a: 'abc' }), cloud = service(), base = new Map();
+  await sync(local, cloud, base);
+  local.content.clear();
+  local.mobile = true;
+  local.emptyFolders = () => ['空目录'];
+  local.trashEmptyFolders = dirs => Number(dirs.has('空目录'));
+  const rows = await planSync(local, cloud, base, undefined, undefined, { manual: true });
+  for (const limit of [1, 2]) {
+    const n = await applyPlan(rows, local, cloud, base, () => {}, undefined, { deleteBatchLimit: limit });
+    assert.deepEqual([n.folders, n.pendingDelete, n.deleteRemote], [1, Number(limit === 1), Number(limit === 2)]);
+  }
+});
+
+test('仅超上传上限可只核对内容，不允许覆盖', async () => {
+  const local = device({ a: 'a'.repeat(MIB + 1) }), cloud = service(), base = new Map();
+  cloud.data.set('a', { bytes: local.content.get('a'), etag: 'opaque' });
+  const rows = await planSync(local, cloud, base, undefined, undefined, { manual: true, uploadLimitMiB: 1 });
+  assert.equal(rows[0].action, 'review');
+  for (const choice of ['up', 'down', 'verify']) {
+    rows[0].choice = choice;
+    const n = await apply(rows, local, cloud, base);
+    assert.equal(choice === 'verify' ? n.verify : n.skip, 1);
+  }
+  assert.equal(base.get('a').etag, 'opaque');
+});
+
+test('待确认的大文件不能因下载超限变成自动云端移动', async () => {
+  const local = device({ a: 'x'.repeat(MIB + 1) }), cloud = service(), base = new Map();
+  await sync(local, cloud, base);
+  const data = local.content.get('a');
+  local.content.clear();
+  await applyPlan(await planSync(local, cloud, base), local, cloud, base, () => {}, undefined,
+    { manual: false, deleteBatchLimit: 1 });
+  local.content.set('b', data);
+  cloud.copy = cloud.remove = assert.fail;
+  const opts = { manual: false, downloadLimitMiB: 1, deleteMode: 'scheduled' };
+  const rows = await planSync(local, cloud, base, undefined, undefined, opts);
+  assert.deepEqual(rows.map(r => r.action), ['skip', 'up']);
+  await applyPlan(rows, local, cloud, base, () => {}, undefined, opts);
+  assert.equal(cloud.data.size, 2);
+});
+
+for (const changed of ['不变', '预览前变更', '预览后变更', '本地变更']) {
+  test('复制成功但核验前断网，重启后目标' + changed, async () => {
+    const local = device({ old: 'abc' }), cloud = service(), base = new Map();
+    await sync(local, cloud, base);
+    local.content.set('new', local.content.get('old'));
+    local.content.delete('old');
+    let checks = 0;
+    const saved = new Map(base), opts = { manual: false, deleteMode: 'scheduled' };
+    const checkpoint = changes => {
+      for (const [p, v] of changes) v ? saved.set(p, structuredClone(v)) : saved.delete(p);
+    };
+    const remove = cloud.remove;
+    cloud.copy = async () => {
+      cloud.data.set('new', { bytes: bytes('abc'), etag: '"opaque"' });
+      return '"opaque"';
+    };
+    cloud.remove = () => { throw Error('断网'); };
+    await assert.rejects(applyPlan(await planSync(local, cloud, base), local, cloud, base, checkpoint, undefined, opts), /断网/);
+    assert.equal(saved.get('old').copiedEtag, '"opaque"');
+    cloud.remove = remove;
+    cloud.copy = cloud.get = cloud.put = () => assert.fail('不得再次传输或复制');
+    cloud.assertVersion = (path, item) => {
+      checks++;
+      if (cloud.data.get(path).etag !== item.etag) throw Error('版本已变');
+    };
+    const change = () => cloud.data.set('new', { bytes: bytes('xyz'), etag: '"later"' });
+    if (changed === '预览前变更') change();
+    if (changed === '本地变更') local.content.set('new', bytes('xyz'));
+    const restart = new Map(saved);
+    const rows = await planSync(local, cloud, restart, undefined, undefined, { manual: true });
+    const run = () => applyPlan(rows, local, cloud, restart, checkpoint, undefined, opts);
+    if (changed === '预览前变更' || changed === '本地变更') {
+      assert.ok(!rows.some(r => r.action === 'move'));
+      await run();
+    } else {
+      assert.equal(rows.find(r => r.path === 'new').action, 'move');
+      if (changed === '预览后变更') { change(); await assert.rejects(run(), /版本已变/); }
+      else assert.equal((await run()).move, 1);
+      assert.equal(checks, 1);
+    }
+    assert.equal(cloud.data.has('old'), changed !== '不变');
+    assert.equal(cloud.data.get('new').etag, changed.startsWith('预览') ? '"later"' : '"opaque"');
+  });
+}
+
+for (const scenario of ['同内容候选不唯一', '超过下载上限', '用户确认移除', '目标恢复到本地']) {
+  test('连续移动保护 · ' + scenario, async () => {
+    const content = 'x'.repeat(scenario === '超过下载上限' ? MIB + 1 : 3);
+    const local = device({ a: content }), cloud = service(), base = new Map();
+    await sync(local, cloud, base);
+    const { etag, bytes: data } = cloud.data.get('a');
+    local.content.clear();
+    cloud.data.set('b', { etag, bytes: data });
+    Object.assign(base.get('a'), { copiedTo: 'b', copiedEtag: etag });
+    const opts = { manual: false, downloadLimitMiB: 1, deleteMode: 'scheduled' };
+    cloud.copy = async (from, entry, to) => {
+      assert.ok(!cloud.data.has(to));
+      cloud.data.set(to, cloud.data.get(from));
+      return entry.etag;
+    };
+    cloud.assertVersion = (p, item) => assert.equal(cloud.data.get(p)?.etag, item.etag);
+    const plan = () => planSync(local, cloud, base, undefined, undefined, opts);
+    const run = (rows, settings = opts) => applyPlan(rows, local, cloud, base, () => {}, undefined, settings);
+    if (scenario === '同内容候选不唯一') {
+      local.content.set('c', data);
+      local.content.set('d', data);
+      const rows = await plan();
+      assert.equal(rows.find(r => r.path === 'b').action, 'missing');
+      assert.ok(!rows.some(r => r.action === 'move'));
+    } else if (scenario === '用户确认移除') {
+      const rows = await plan();
+      rows.find(r => r.path === 'b').choice = 'deleteRemote';
+      assert.equal((await run(rows)).missing, 1);
+      assert.equal((await run(rows, { manual: true })).pendingDelete, 1);
+      assert.equal(cloud.data.size, 2);
+      assert.equal((await run(rows, { manual: true, batchApproved: true })).deleteRemote, 1);
+      assert.deepEqual([...cloud.data.keys()], ['a']);
+    } else {
+      local.content.set('c', data);
+      const rows = await plan();
+      assert.equal(rows.find(r => r.path === 'c').action, 'move');
+      cloud.put = cloud.get = assert.fail;
+      if (scenario === '目标恢复到本地') {
+        local.content.set('b', bytes('新内容'));
+        await assert.rejects(run(rows), /本地文件已变更/);
+        assert.deepEqual([...cloud.data.keys()], ['a', 'b']);
+      } else {
+        assert.equal((await run(rows)).move, 1);
+        assert.deepEqual([...cloud.data.keys()], ['c']);
+      }
+    }
+  });
+}

@@ -81,7 +81,8 @@ export function progressText(info, state) {
 
 // Use one non-blocking Obsidian notice on desktop and mobile.
 export class ProgressPanel {
-  constructor(Notice, status, manual) {
+  constructor(Notice, status, manual, Menu) {
+    this.Menu = Menu;
     this.Notice = Notice;
     this.status = status;
     this.job = new SyncProgress((info, state) => this.paint(info, state));
@@ -100,41 +101,69 @@ export class ProgressPanel {
       this.bar = add('progress');
       this.bar.style.width = '100%';
       this.bar.setAttribute('aria-label', '云笺同步进度');
-      this.detail = add('small');
-      this.file = add('div');
-      Object.assign(this.file.style, { maxHeight: '4.5em', overflow: 'auto' });
-      const buttons = add('div');
-      Object.assign(buttons.style, { display: 'flex', gap: '8px', flexWrap: 'wrap' });
-      const button = (label, click) => {
-        const b = buttons.appendChild(document.createElement('button'));
-        b.textContent = label;
-        b.onclick = click;
-        return b;
-      };
-      this.toggle = button('暂停', () => this.job.toggle());
-      this.stop = button('结束本轮', () => this.job.cancel());
-      button('收起', () => this.hide());
+      if (this.Menu) {
+        root.className += ' yj-sync-notice';
+        const more = add('button');
+        more.textContent = '⋯';
+        more.setAttribute('aria-label', '同步操作');
+        more.setAttribute('aria-haspopup', 'menu');
+        more.onclick = event => this.showMenu(event);
+      } else {
+        this.detail = add('small');
+        this.file = add('div');
+        Object.assign(this.file.style, { maxHeight: '4.5em', overflow: 'auto' });
+        const buttons = add('div');
+        Object.assign(buttons.style, { display: 'flex', gap: '8px', flexWrap: 'wrap' });
+        const button = (label, click) => {
+          const b = buttons.appendChild(document.createElement('button'));
+          b.textContent = label;
+          b.onclick = click;
+          return b;
+        };
+        this.toggle = button('暂停', () => this.job.toggle());
+        this.stop = button('结束本轮', () => this.job.cancel());
+        button('收起', () => this.hide());
+      }
       fragment.appendChild(root);
       this.notice = new this.Notice(fragment, 0);
     }
     this.paint(this.job.info, this.job.state);
+  }
+  showMenu(event) {
+    this.menu?.hide();
+    const menu = this.menu = new this.Menu();
+    const add = (title, click, disabled = false) =>
+      menu.addItem(item => item.setTitle(title).setDisabled(disabled).onClick(click));
+    add(this.toggleLabel, () => this.job.toggle(), this.stopping);
+    add('结束本轮', () => this.job.cancel(), this.stopping);
+    add('收起', () => this.hide());
+    menu.showAtMouseEvent(event);
   }
   paint(info, state) {
     const text = progressText(info, state);
     this.status?.setText(text.title);
     if (!this.root) return;
     this.title.textContent = text.title;
-    this.detail.textContent = text.detail;
-    this.file.textContent = text.file;
     if (info.total) {
       this.bar.max = info.total;
       this.bar.value = info.done;
     } else this.bar.removeAttribute('value');
-    this.toggle.textContent = state === 'paused' ? '继续' : state === 'pausing' ? '取消暂停' : '暂停';
-    this.toggle.disabled = this.stop.disabled = state === 'stopping';
+    if (this.Menu && state !== this.menuState) {
+      this.menu?.hide();
+      this.menuState = state;
+    }
+    this.toggleLabel = state === 'paused' ? '继续' : state === 'pausing' ? '取消暂停' : '暂停';
+    this.stopping = state === 'stopping';
+    if (this.Menu) return;
+    this.detail.textContent = text.detail;
+    this.file.textContent = text.file;
+    this.toggle.textContent = this.toggleLabel;
+    this.toggle.disabled = this.stop.disabled = this.stopping;
   }
   hide() {
     window.clearTimeout(this.timer);
+    this.menu?.hide();
+    this.menu = null;
     this.notice?.hide();
     this.root = this.notice = null;
   }

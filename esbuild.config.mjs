@@ -17,7 +17,7 @@ await build({
   platform: 'browser',
   target: 'es2020',
   format: 'cjs',
-  external: ['obsidian', 'fs', 'crypto', 'http', 'os'],
+  external: ['obsidian', 'fs', 'crypto'],
   outfile: 'main.js',
   legalComments: 'inline',
   banner: { js: notices },

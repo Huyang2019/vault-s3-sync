@@ -1,5 +1,5 @@
 import { invalidateRestore } from './cloud-index.js';
-import { Notice, Platform, Plugin, requestUrl, TFolder } from 'obsidian';
+import { Menu, Notice, Platform, Plugin, requestUrl, TFolder } from 'obsidian';
 import styles from './styles.css';
 import { isHistoryPath, isCanvas } from './history.js';
 import { noteText, commitNote } from './merge.js';
@@ -10,7 +10,6 @@ import { CONFIG_PREFIX } from './config-schema.js';
 import { configCatalog, readConfigSelection, saveConfigSelection, planConfig, applyConfig } from './config-sync.js';
 import { cleanPluginBackups, pluginCatalog, readSelection, saveSelection, planPlugins, applyPlugins, recoverPluginInstall } from './plugins.js';
 import { MIB, DEFAULT_LIMIT_MIB, DEFAULT_DELETE_BATCH_LIMIT, validLimitMiB, validDeleteBatchLimit, compileExclusions, pathIssue, carryBaselines, planSync, applyPlan } from './sync.js';
-import { Lan, downloads } from './lan.js';
 import { LocalVault } from './local.js';
 import { openIndex, forgetMatchingBaselines } from './state.js';
 import { DigestCache } from './digests.js';
@@ -58,7 +57,7 @@ export default class VaultS3Sync extends Plugin {
       this.registerEvent(this.app.workspace.on('layout-change', () => this.placeholders.schedule()));
     }
     this.scheduler = new SyncScheduler(() => this.run(false));
-    this.lan = new Lan(this, requestUrl, () => ({ http: require('http'), os: require('os') }));
+    const included = path => path && !pathIssue(path, this.local.configDir) && !this.excluded(path);
     const changed = (file, oldPath, modified) => {
       if (modified === true && !(file instanceof TFolder)) this.scan.modified(file);
       else this.scan.changed(file.path, oldPath, file instanceof TFolder);
@@ -69,7 +68,6 @@ export default class VaultS3Sync extends Plugin {
       if (this.local.writing.has(file.path)) return;
       if (oldPath) this.local.renamed(file, oldPath);
       if (!this.settings.idleSeconds || (!oldPath && file instanceof TFolder)) return;
-      const included = path => path && !pathIssue(path, this.local.configDir) && !this.excluded(path);
       if (included(file.path) || included(oldPath)) this.scheduler.changed();
     };
     this.excluded = compileExclusions(this.settings);
@@ -77,7 +75,12 @@ export default class VaultS3Sync extends Plugin {
       this.registerEvent(this.app.vault.on(event, file => changed(file, undefined, event === 'modify')));
     }
     this.registerEvent(this.app.vault.on('rename', changed));
-    const foreground = () => { if (!document.hidden) { this.scheduler.foreground(); this.lan.poll(); } };
+    // Edits can precede the vault's next save. Only reset the timer here.
+    this.registerEvent(this.app.workspace.on('editor-change', (_, info) => {
+      const path = info?.file?.path;
+      if (this.settings.idleSeconds && !this.local.writing.has(path) && included(path)) this.scheduler.changed();
+    }));
+    const foreground = () => { if (!document.hidden) this.scheduler.foreground(); };
     this.registerDomEvent(window, 'focus', foreground);
     this.registerDomEvent(document, 'visibilitychange', foreground);
     this.summary = this.app.loadLocalStorage(NS + 'summary') || '';
@@ -117,7 +120,6 @@ export default class VaultS3Sync extends Plugin {
       this.placeholders?.restore();
       this.scheduler.configure(this.settings);
       this.scheduler.opened();
-      this.lan.restore();
     });
   }
   onunload() {
@@ -125,7 +127,6 @@ export default class VaultS3Sync extends Plugin {
     this.placeholders?.close();
     this.browserPage?.close();
     this.dialog?.close();
-    this.lan?.stop();
     this.scheduler?.stop();
     this.progress?.job.cancel();
     this.progress?.hide();
@@ -146,7 +147,6 @@ export default class VaultS3Sync extends Plugin {
     this.app.saveLocalStorage(NS + 'settings', next);
     this.settings = next;
     if (key === 'pathStyle') {
-      this.lan.restore();
       this.resetSummary();
       this.placeholders?.restore();
     }
@@ -363,7 +363,6 @@ export default class VaultS3Sync extends Plugin {
         }
       }
       this.excluded = excluded;
-      if (!sameTarget || pinned !== draft.encryptionId || switched) this.lan.restore();
       this.placeholders?.restore();
       this.scheduler.configure(this.settings);
     });
@@ -579,6 +578,10 @@ export default class VaultS3Sync extends Plugin {
     }
     return this.withTask(() => this.sync(manual, only, beforePreview, forceDigests));
   }
+  syncPanel(manual) {
+    return new ProgressPanel(Notice, this.status, manual, Menu);
+  }
+
   async sync(manual, only, beforePreview, forceDigests) {
     const pluginsOnly = only === true, settingsOnly = only === 'settings';
     let index;
@@ -590,7 +593,7 @@ export default class VaultS3Sync extends Plugin {
       const lastSync = this.app.loadLocalStorage(readyKey);
       if (!manual && !lastSync) return;
       const startedAt = activity.run.start;
-      this.progress = new ProgressPanel(Notice, this.status, manual);
+      this.progress = this.syncPanel(manual);
       // The settings button shows progress during this check instead of a second notice.
       if (beforePreview) this.progress.hide();
       this.status?.setText('云笺 · 正在比较');
@@ -649,9 +652,10 @@ export default class VaultS3Sync extends Plugin {
         new Notice('所选插件已一致。');
         return;
       }
-      // A settings check is not a confirmed first sync. 'forget' only refers
-      // to an old index entry whose file is absent on both sides.
-      if (beforePreview && !(remote.mixed && !lastSync) && !plugins.length && !configs.length && rows.every(row => row.action === 'same' || row.action === 'forget')) {
+      // Keep the first confirmation over Settings, even for an empty vault.
+      const settled = !plugins.length && !configs.length && rows.every(row => row.action === 'same' || row.action === 'forget');
+      const firstSync = !only && !lastSync && settled;
+      if (beforePreview && lastSync && settled) {
         new Notice('两端文件内容一致。' + (remote.digestWarning || ''));
         return;
       }
@@ -659,10 +663,10 @@ export default class VaultS3Sync extends Plugin {
       if (manual) {
         this.progress.hide();
         this.progress = null;
-        beforePreview?.();
+        if (!firstSync) beforePreview?.();
         this.status?.setText('云笺 · 等待确认');
         approval = await preview(this.app, rows, (remote.mixed ? '混合同步 · 新增和修改将加密 · ' : remote.encrypted ? '🔒 端到端加密 · ' : '') + remote.root + '/' + remote.prefix, this,
-          { plugins, pluginsOnly, configs, settingsOnly, hits: cache.hits, reads: cache.reads, unchanged: cache.unchanged, verifiedByOssCrc64: verified.length,
+          { plugins, pluginsOnly, configs, settingsOnly, firstSync, hits: cache.hits, reads: cache.reads, unchanged: cache.unchanged, verifiedByOssCrc64: verified.length,
             digestMatches: cache.digestMatches, digestWarning: remote.digestWarning });
         if (!approval) {
           this.scheduler.configure(this.settings);
@@ -672,14 +676,14 @@ export default class VaultS3Sync extends Plugin {
         if (remote.encrypted) await remote.assertMode();
         else await remote.assertPlain?.();
         active();
-        this.progress = new ProgressPanel(Notice, this.status, true);
+        this.progress = this.syncPanel(true);
       }
       active();
       this.status?.setText('云笺 · 正在同步');
       if (previous && baseline.size) await index.save(baseline);
       // A failed background plugin update must not prevent syncing notes.
       const syncNotes = () => applyPlan(rows, local, remote, baseline, checkpoint, active,
-        { ...this.settings, manual, cloudIndex: true, lanDownload: downloads(this.lan, remote), onFile: activity.record, archive: index.archive, batchApproved: approval?.batchApproved, progress: this.progress.job });
+        { ...this.settings, manual, cloudIndex: true, onFile: activity.record, archive: index.archive, batchApproved: approval?.batchApproved, progress: this.progress.job });
       let n;
       if (!manual && !only) n = await syncNotes();
       let packageSummary = '';
@@ -712,10 +716,8 @@ export default class VaultS3Sync extends Plugin {
       }
       active();
       this.app.saveLocalStorage(readyKey, startedAt);
-      this.lan.published(remote.scope, baseline, n);
       const pending = (n.pendingTrash ? ' · 待确认移入废纸篓 ' + n.pendingTrash : '') +
-        (n.pendingDelete ? ' · 待确认删除 ' + n.pendingDelete : '') +
-        (n.pendingMove ? ' · 待确认云端移动 ' + n.pendingMove : '');
+        (n.pendingDelete ? ' · 待确认删除 ' + n.pendingDelete : '');
       if (!manual && pending && !this.summary.endsWith(pending)) {
         new Notice('云笺' + pending + '。请打开同步预览。');
       }
@@ -726,7 +728,6 @@ export default class VaultS3Sync extends Plugin {
         (n.merge ? ' · 合并 ' + n.merge : '') +
         (n.moveLocal ? ' · 本地移动 ' + n.moveLocal : '') +
         ' ↑' + n.up + ' ↓' + n.down + (n.move ? ' · 云端移动 ' + n.move : '') + (n.deleteRemote ? ' · 删除云端 ' + n.deleteRemote : '') + (n.conflict ? ' · 冲突 ' + n.conflict : '') +
-        (n.lan ? ' · 局域网直传 ' + n.lan : '') +
         (n.review ? ' · 待核对 ' + n.review : '') + (n.missing ? ' · 单侧移除 ' + n.missing : '') +
         (n.skip ? ' · 跳过 ' + n.skip : '') + (n.excluded ? ' · 按规则排除 ' + n.excluded : '') +
         (verified.length ? ' · OSS 校验一致 ' + verified.length : '') +
@@ -735,7 +736,7 @@ export default class VaultS3Sync extends Plugin {
         (remote.digestWarning ? ' · ' + remote.digestWarning : '');
       this.app.saveLocalStorage(NS + 'summary', this.summary);
       activity.run.skipped = (activity.run.skipped || 0) + n.skip + n.excluded;
-      activity.run.pending = pendingConfig + n.conflict + n.review + n.missing + n.pendingDelete + n.pendingTrash + n.pendingMove;
+      activity.run.pending = pendingConfig + n.conflict + n.review + n.missing + n.pendingDelete + n.pendingTrash;
       this.logActivity(activity, 'ok');
       if (manual) new Notice(this.summary);
     } catch (err) {

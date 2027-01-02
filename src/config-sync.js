@@ -1,3 +1,4 @@
+import { snippetPart, snippetParts, snippetSettings, snippetStatus, checkOptionalLink } from './snippets.js';
 import { sha256 } from './s3.js';
 import { MIB } from './sync.js';
 import { validId, manifest, checkLink } from './plugins.js';
@@ -109,6 +110,11 @@ function belongs(part, key) {
 }
 
 function project(part, data, cloud = false) {
+  if (part.snippet) {
+    if (!cloud && !Object.keys(data).length) return {};
+    if (typeof data.css !== 'string' || typeof data.enabled !== 'boolean' || Object.keys(data).length !== 2) throw invalid();
+    return data;
+  }
   const values = [];
   for (const [key, value] of Object.entries(data)) {
     if (!belongs(part, key)) {
@@ -144,18 +150,22 @@ async function localSnapshot(plugin, part) {
     catch { throw Error('本机插件不可用，请检查是否已安装且兼容'); }
   }
   const path = local.configDir + '/' + part.file;
+  if (part.snippet) await checkOptionalLink(local, local.configDir + '/snippets');
   const stat = await adapter.stat(path);
   // A dangling link may appear absent through stat. Check the link itself
   // before allowing a first write to a desktop configuration file.
-  if (!stat && local.fs) {
-    try { await checkLink(local, path); }
-    catch (error) { if (error.code !== 'ENOENT') throw error; }
-  }
+  if (!stat) await checkOptionalLink(local, path);
   let text;
   if (stat) {
     if (stat.type !== 'file' || stat.size > 4 * MIB) throw Error('本机设置文件异常或超过 4 MiB');
     await checkLink(local, path);
     text = await adapter.read(path);
+  }
+  if (part.snippet) {
+    const appearance = await localSnapshot(plugin, snippetSettings);
+    const enabled = appearance.value.enabledCssSnippets?.includes(part.snippet.slice(0, -4)) ?? false;
+    const data = stat ? { css: text, enabled } : {};
+    return { ...await snapshot(part, data, false), path, text, appearance };
   }
   const data = stat ? parse(text) : {};
   return { ...await snapshot(part, data, false), path, text, data };
@@ -174,6 +184,10 @@ export async function planConfig(plugin, remote, entries, active, manual = true)
   if (!selected.enabled) return [];
   const rows = [];
   const items = parts(selected.ids);
+  if (selected.ids.includes('snippets')) {
+    try { items.push(...await snippetParts(plugin.local, entries)); }
+    catch (error) { items.push({ name: 'CSS 代码片段', error: error.message }); }
+  }
   for (const [done, part] of items.entries()) {
     const path = 'Obsidian 设置/' + part.name;
     await plugin.progress?.job.step({ stage: 'settings', done, total: items.length, path });
@@ -181,6 +195,8 @@ export async function planConfig(plugin, remote, entries, active, manual = true)
     const entry = entries.get(objectKey(part.id));
     const row = { id: part.id, name: part.name, path, entry, choice: 'skip' };
     try {
+      if (part.error) throw Error(part.error);
+      if (part.snippet) row.snippet = part.snippet;
       const base = app.loadLocalStorage(recordKey(remote.scope, part.id));
       const here = await localSnapshot(plugin, part);
       if (!entry && !here.count) continue;
@@ -192,9 +208,13 @@ export async function planConfig(plugin, remote, entries, active, manual = true)
       }
       row.localHash = here.hash;
       row.cloudHash = there?.hash;
-      row.up = Boolean(here.text && (here.count || base) && here.bytes.byteLength <= Math.min(4, settings.uploadLimitMiB) * MIB);
+      row.up = Boolean(here.text !== undefined && (here.count || base) && here.bytes.byteLength <= Math.min(4, settings.uploadLimitMiB) * MIB);
       row.down = Boolean(there);
       row.reason = '本机 ' + here.count + ' 项 · 云端 ' + (there ? there.count + ' 项' : '暂无');
+      if (part.snippet) {
+        row.reason = '本机' + snippetStatus(here.count ? here.value : null) + ' · 云端' + snippetStatus(there?.value);
+        if (here.count && there && here.value.css !== there.value.css) row.reason += ' · 内容不同';
+      }
       if (!row.up && here.count) row.reason += ' · 超过设置上传上限';
       if (!base && !manual) row.reason += ' · 首次同步请手动预览';
       else if (!base && !entry && row.up) row.choice = 'up';
@@ -217,7 +237,8 @@ async function backup(local, part, side, old) {
   const dir = local.configDir + '/yunjian-settings-backups';
   if (!await adapter.exists(dir)) await adapter.mkdir(dir);
   await checkLink(local, dir);
-  const path = dir + '/' + part.id + '-' + side + '-' + old.hash + '.json';
+  const label = part.snippet ? 'css-' + await sha256(encoder.encode(part.snippet)) : part.id;
+  const path = dir + '/' + label + '-' + side + '-' + old.hash + '.json';
   const text = decoder.decode(old.bytes);
   if (!await adapter.exists(path)) {
     if (local.fs) await local.fs.promises.writeFile(adapter.getFullPath(path), text, { flag: 'wx' });
@@ -227,10 +248,9 @@ async function backup(local, part, side, old) {
   if (await adapter.read(path) !== text) throw Error('设置备份校验失败');
 }
 
-async function replaceLocal(plugin, part, here, there, active) {
+async function writeLocal(plugin, here, text, active) {
   const { adapter } = plugin.local.vault;
-  const keep = Object.entries(here.data).filter(([key]) => !belongs(part, key));
-  const text = JSON.stringify({ ...Object.fromEntries(keep), ...there.value }, null, 2);
+  if (here.text === text) return;
   if (encoder.encode(text).byteLength > 4 * MIB) throw Error('合并后的设置超过 4 MiB');
   if (here.text === undefined) {
     if (await adapter.exists(here.path)) throw changed();
@@ -244,6 +264,27 @@ async function replaceLocal(plugin, part, here, there, active) {
       return text;
     });
   }
+}
+
+async function replaceLocal(plugin, part, here, there, active) {
+  if (!part.snippet) {
+    const keep = Object.entries(here.data).filter(([key]) => !belongs(part, key));
+    const text = JSON.stringify({ ...Object.fromEntries(keep), ...there.value }, null, 2);
+    await writeLocal(plugin, here, text, active);
+  } else {
+    const { adapter } = plugin.local.vault;
+    const root = plugin.local.configDir + '/snippets';
+    if (!await adapter.exists(root)) await adapter.mkdir(root);
+    await checkLink(plugin.local, root);
+    await writeLocal(plugin, here, there.value.css, active);
+    const name = part.snippet.slice(0, -4);
+    const appearance = here.appearance;
+    const ids = appearance.value.enabledCssSnippets || [];
+    if (ids.includes(name) !== there.value.enabled) {
+      const enabledCssSnippets = there.value.enabled ? [...ids, name] : ids.filter(id => id !== name);
+      await replaceLocal(plugin, snippetSettings, appearance, await snapshot(snippetSettings, { enabledCssSnippets }), active);
+    }
+  }
   if ((await localSnapshot(plugin, part)).hash !== there.hash) throw Error('本机设置回读校验失败');
 }
 
@@ -256,8 +297,9 @@ export async function applyConfig(plugin, remote, rows, active, record) {
     await plugin.progress?.job.step({ stage: 'sync', done, total: work.length, path: row.path, action: choice });
     active();
     const selected = readConfigSelection(app, remote.scope);
-    const part = parts(selected.ids).find(item => item.id === id);
-    if (!selected.enabled || !part || !['up', 'down'].includes(choice) || !row[choice]) throw changed();
+    const part = row.snippet && selected.ids.includes('snippets') ? snippetPart(row.snippet) :
+      parts(selected.ids).find(item => item.id === id);
+    if (!selected.enabled || !part || part.id !== id || !['up', 'down'].includes(choice) || !row[choice]) throw changed();
     try {
       const there = await cloudSnapshot(remote, part, entry, settings);
       if (there?.hash !== row.cloudHash) throw changed();
@@ -266,7 +308,7 @@ export async function applyConfig(plugin, remote, rows, active, record) {
       active();
       let etag, hash;
       if (choice === 'up') {
-        if (!here.text || here.bytes.byteLength > Math.min(4, settings.uploadLimitMiB) * MIB) throw changed();
+        if (here.text === undefined || here.bytes.byteLength > Math.min(4, settings.uploadLimitMiB) * MIB) throw changed();
         await backup(local, part, 'cloud', there);
         await remote.verifyWrites();
         if ((await localSnapshot(plugin, part)).hash !== here.hash) throw changed();
@@ -278,6 +320,7 @@ export async function applyConfig(plugin, remote, rows, active, record) {
         await backup(local, part, 'local', here);
         await remote.assertVersion(objectKey(id), entry);
         active();
+        if (part.snippet && (await localSnapshot(plugin, part)).hash !== here.hash) throw changed();
         await replaceLocal(plugin, part, here, there, active);
         etag = entry.etag;
         hash = there.hash;

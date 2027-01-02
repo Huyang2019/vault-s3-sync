@@ -191,8 +191,23 @@ test('预览分类和路径筛选叠加，批量调整只影响筛选内各页�
   assert.equal((await approval).batchApproved, false);
 });
 
-test('移动筛选合并两个方向，搜索新旧路径，云端移动参与删除确认，本地移动不计入', async () => {
-  const plugin = { settings: { deleteBatchLimit: 2 } };
+test('仅云端移动达到阈值时可直接执行，也可跳过', async () => {
+  const plugin = { settings: { deleteBatchLimit: 1 } };
+  const rows = [{ path: '新.md', source: '旧.md', action: 'move' }];
+  const approval = preview({}, rows, 'notes', plugin, { hits: 0, reads: 0 });
+  const { list, execute, deleteReview, summary } = plugin.dialog;
+  assert.equal(deleteReview.settingEl.style.display, 'none');
+  assert.equal(execute.text, '执行同步');
+  assert.match(summaryText(summary), /云端移动 1/);
+  list.children[0].fields[0].change('skip');
+  assert.equal(execute.text, '确认完成');
+  list.children[0].fields[0].change('');
+  execute.click();
+  assert.equal((await approval).batchApproved, false);
+});
+
+test('移动筛选合并两个方向，搜索新旧路径，两个方向均不计入删除确认', async () => {
+  const plugin = { settings: { deleteBatchLimit: 1 } };
   const rows = [
     { path: '原位置/旧.md', action: 'moveSource' },
     { path: '新/Café.md', source: '原位置/旧.md', action: 'move' },
@@ -208,18 +223,18 @@ test('移动筛选合并两个方向，搜索新旧路径，云端移动参与�
   input.change('旧图');
   assert.equal(list.children[0].name, '新图.jpg');
   assert.match(list.children[0].desc, /旧图.jpg/);
-  assert.match(deleteReview.desc, /删除 1 项，云端移动 1 项/);
-  assert.match(summaryText(summary), /待确认云端移动 1/);
+  assert.match(deleteReview.desc, /已选 1 项。云端删除 1 项/);
+  assert.doesNotMatch(summaryText(summary), /待确认云端移动/);
   batchToggle.change(true);
   list.children[0].fields[0].change('skip');
   assert.equal(batchToggle.value, true);
-  assert.match(execute.text, /移除 2 个云端旧路径/);
+  assert.match(execute.text, /删除云端 1 项/);
   input.change('Cafe\u0301');
   assert.equal(list.children[0].name, '新/Café.md');
   input.change('原位置/旧');
   list.children[0].fields[0].change('skip');
-  assert.equal(batchToggle.value, false);
-  assert.match(summaryText(summary), /待确认删除 1/);
+  assert.equal(batchToggle.value, true);
+  assert.match(summaryText(summary), /删除云端 1/);
   plugin.dialog.close();
   assert.equal(await approval, null);
 });
@@ -1046,6 +1061,12 @@ test('设置选择即时保存、返回保留、保存失败回退，空列表�
   const first = open();
   assert.equal(first.preview.disabled, true);
   assert.ok(first.contentEl.children.some(c => c.text?.includes('暂无可选插件')));
+  const names = first.contentEl.children.map(c => c.name);
+  assert.equal(names[names.indexOf('外观与主题') + 1], 'CSS 代码片段');
+  field(first, 'CSS 代码片段').change(true);
+  assert.deepEqual([...state.ids], ['snippets']);
+  assert.equal(field(first, '外观与主题').value, false);
+  field(first, 'CSS 代码片段').change(false);
   field(first, '编辑器').change(true);
   assert.equal(first.toggle.value, true);
   assert.equal(first.preview.disabled, false);
@@ -1176,46 +1197,6 @@ test('混合同步默认关闭，开启后隐藏全量迁移入口，退出前�
   }
 });
 
-test('局域网加速仅显示本机角色对应的配对操作，错误回滚并清空输入', async () => {
-  for (const mobile of [true, false]) {
-    const lan = {
-      mobile, status: '已关闭', enable(on) { this.enabled = on; this.changed(); },
-      pair(code) { if (code !== 'valid') throw Error('配对失败'); this.peer = {}; this.changed(); },
-      forget() { this.peer = null; this.changed(); }
-    };
-    const plugin = { lan, settings: { bucket: 'notes' }, secrets: () => ({}) };
-    const tab = new SyncSettings({}, plugin);
-    tab.display();
-    const group = tab.containerEl.children[0].children.find(c => c.children?.some(d => d.name === '启用局域网加速'));
-    const [, toggle, details] = group.children;
-    assert.equal(details.style.display, 'none');
-    toggle.fields[0].change(true);
-    assert.equal(details.style.display, '');
-    const copy = findControl(details, '复制配对码'), pair = findControl(details, '配对');
-    assert.equal(!!copy, !mobile);
-    assert.equal(!!pair, mobile);
-    if (mobile) {
-      const input = details.children[0].fields[0];
-      assert.equal(input.inputEl.type, 'password');
-      input.change('wrong');
-      await pair();
-      assert.equal(input.value, '');
-      assert.equal(lan.peer, undefined);
-      input.change('valid');
-      await pair();
-      assert.equal(input.value, '');
-    } else { lan.peer = {}; lan.changed(); }
-    assert.equal(details.children[0].settingEl.style.display, 'none');
-    assert.equal(details.children.at(-1).settingEl.style.display, '');
-    findControl(details, '解除配对')();
-    assert.equal(details.children[0].settingEl.style.display, '');
-    toggle.fields[0].change(false);
-    assert.equal(details.style.display, 'none');
-    tab.hide();
-    assert.equal(lan.changed, null);
-  }
-});
-
 test('忘记密码入口可取消、清空输入并独立提交重设，不触发同步', async () => {
   const calls = [];
   const plugin = { settings: { bucket: 'notes', prefix: 'test', encryptionId: 'a'.repeat(64) },
@@ -1340,4 +1321,25 @@ test('清理独立于同步开关，跨页全选、搜索、返回修改及二�
   confirm();
   confirm();
   assert.deepEqual(calls.map(rows => Array.from(rows, r => r.id)), [['demo-1']]);
+});
+
+test('空目录独立清理，批量选版不覆盖仅可核对的项目', async () => {
+  const plugin = { settings: { deleteBatchLimit: 2 } };
+  const rows = [
+    { path: '空目录', folder: true, action: 'trashLocal' },
+    { path: '旧.md', action: 'deleteRemote', entry: {} },
+    { path: '大附件', action: 'review', hash: 'abc', verifyOnly: true, blocked: { up: '超限' } },
+    { path: '冲突.md', action: 'conflict' }
+  ];
+  const approval = preview({}, rows, 'notes', plugin, { hits: 0, reads: 0 });
+  const { list, summary, deleteReview, versionBulk } = plugin.dialog;
+  assert.equal(deleteReview.settingEl.style.display, 'none');
+  assert.match(summaryText(summary), /清理空目录 1/);
+  const check = list.children[2].fields[0];
+  assert.deepEqual(check.options, ['', 'skip', 'verify']);
+  check.change('verify');
+  versionBulk.fields.find(b => b.text === '采用本地').click();
+  assert.deepEqual(rows.slice(2).map(r => r.choice), ['verify', 'up']);
+  plugin.dialog.close();
+  assert.equal(await approval, null);
 });

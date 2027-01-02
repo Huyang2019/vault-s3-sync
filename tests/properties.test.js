@@ -253,8 +253,9 @@ test(`property seed ${SEED}: preview choices never weaken skip, exclusion, or or
         const executed = executionAction(row, baseline, {
           manual: true, batch: isDeleteBatch(plan, limit), batchApproved: false, deleteMode: 'manual'
         });
-        if (isDeleteBatch(plan, limit) && (selectedAction(row) === 'deleteRemote' || selectedAction(row) === 'move')) {
-          assert.ok(executed === 'pendingDelete' || executed === 'pendingMove' || executed === 'skip');
+        if (selectedAction(row) === 'move') assert.equal(executed, 'move');
+        if (isDeleteBatch(plan, limit) && selectedAction(row) === 'deleteRemote') {
+          assert.ok(executed === 'pendingDelete' || executed === 'skip');
         }
       }
     }

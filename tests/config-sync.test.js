@@ -167,3 +167,41 @@ test('常用字段在手动预览中展示中文差异，目录和插件自由�
   assert.match(links.reason, /附件目录/);
   assert.doesNotMatch(links.reason, /私人路径/);
 });
+
+test('CSS 单独选择，拒绝越界路径、同名冲突和异常内容', async () => {
+  const f = fixture(['appearance']);
+  const key = name => 'css-' + Buffer.from(name).toString('hex');
+  f.put(key('../outside.css'), { css: 'x', enabled: true });
+  f.put(key('test.css'), { css: 'a', enabled: true });
+  f.put(key('bad.css'), { css: 12, enabled: true });
+  f.files.set('.custom/snippets/Test.css', 'b');
+  f.adapter.exists = path => path === '.custom/snippets' || f.files.has(path);
+  f.adapter.list = () => ({ files: ['.custom/snippets/Test.css'] });
+  assert.deepEqual(await f.plan(), []);
+  f.select(['snippets']);
+  const rows = await f.plan();
+  assert.equal(rows.length, 3);
+  assert.ok(rows.every(r => r.choice === 'skip' && !r.up && !r.down));
+  assert.match(rows[0].reason, /冲突/);
+  assert.equal((await f.apply(rows)).skipped, 3);
+  assert.equal(f.files.size, 1);
+});
+
+test('CSS 仅切换启用状态保留片段原文、主题和其他启用项', async () => {
+  const f = fixture(['snippets', 'appearance']);
+  f.put('css-' + Buffer.from('test.css').toString('hex'), { css: 'a', enabled: true });
+  f.files.set('.custom/snippets/test.css', 'a');
+  f.set('appearance.json', { theme: 'dark', enabledCssSnippets: ['other'] });
+  const rows = await f.plan();
+  const row = rows.find(r => r.snippet);
+  assert.equal(row.choice, 'skip');
+  const process = f.adapter.process;
+  f.adapter.process = (path, fn) => {
+    assert.equal(path, '.custom/appearance.json');
+    process(path, fn);
+  };
+  row.choice = 'down';
+  await f.apply([row]);
+  assert.deepEqual(JSON.parse(f.files.get('.custom/appearance.json')), { theme: 'dark', enabledCssSnippets: ['other', 'test'] });
+  assert.deepEqual((await f.plan()).map(r => r.id), ['appearance']);
+});

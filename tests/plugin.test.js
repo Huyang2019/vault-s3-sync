@@ -370,7 +370,7 @@ test('手机漏收同大小同时间的编辑，完整检查命令重读正文�
   plugin.unload();
 });
 
-test('保存并预览仅在两端一致时跳过预览，支持空库、首次核对和增量检查', async () => {
+test('保存并预览首次一致在设置页确认，取消不启用，完成后跳过一致预览', async () => {
   const { app, plugin, file, data } = await harness({}, false, true);
   app.ready();
   const events = [];
@@ -388,9 +388,18 @@ test('保存并预览仅在两端一致时跳过预览，支持空库、首次�
   app.baseline = [[path, { hash: await sha256(data), etag }]];
   await check();
   assert.equal(scans, 1);
-  assert.deepEqual(events, []);
-  assert.deepEqual(app.notices, Array(3).fill('两端文件内容一致。'));
+  assert.deepEqual(events, [undefined, 'same', undefined]);
   assert.equal(app.loadLocalStorage('vault-s3-sync-activity-v1'), undefined);
+  events.length = 0;
+  const cancel = app.preview;
+  app.preview = () => ({});
+  await check();
+  assert.ok(app.loadLocalStorage('vault-s3-sync-ready-test'));
+  app.preview = cancel;
+  app.notices.length = 0;
+  await check();
+  assert.deepEqual(events, []);
+  assert.deepEqual(app.notices, ['两端文件内容一致。']);
   assert.equal(plugin.busy, false);
   assert.equal(plugin.progress, null);
   entry.etag = 'changed';
@@ -398,7 +407,7 @@ test('保存并预览仅在两端一致时跳过预览，支持空库、首次�
   app.baseline = [];
   await check();
   assert.deepEqual(events, ['close', 'down', 'close', 'review']);
-  assert.equal(app.notices.length, 3);
+  assert.equal(app.notices.length, 1);
   plugin.unload();
 });
 
@@ -466,8 +475,8 @@ test('所选插件全部一致只提示，有差异或读取失败时仍预览�
   await plugin.run(true);
   assert.equal(events.pop().pluginsOnly, false);
   await plugin.run(true, false, () => events.push('close'));
+  assert.equal(events.pop().firstSync, true);
   assert.deepEqual(events, []);
-  assert.equal(app.notices.pop(), '两端文件内容一致。');
   for (const etag of ['changed', 'error']) {
     entry.etag = etag;
     for (const pluginsOnly of [true, false]) {
@@ -1323,5 +1332,36 @@ test('普通预览沿用12小时检查时间，重建会话不延后，完整检
   assert.equal(reads, 2);
   await plugin.commands.get('full-preview-sync')();
   assert.equal(reads, 3);
+  plugin.unload();
+});
+
+test('连续输入即使尚未保存也重置空闲倒计时，移动后仍只同步一次', async () => {
+  const { plugin, app, file, emit, fire, calls, timers } = await harness({ idleSeconds: 10, excludedFolders: '忽略/' });
+  app.ready();
+  file.path = '新建.md';
+  emit('create', file);
+  const edit = file => emit('editor-change', {}, { file });
+  for (let i = 0; i < 3; i++) {
+    if (i === 1) app.vault.rename(file, '目录/新建.md');
+    const previous = plugin.scheduler.trigger;
+    edit(file);
+    assert.notEqual(plugin.scheduler.trigger, previous);
+    assert.deepEqual([...timers.values()], [10000]);
+    assert.equal(calls.length, 0);
+  }
+  const current = plugin.scheduler.trigger;
+  edit(null);
+  edit({ path: '忽略/a.md' });
+  plugin.local.writing.add(file.path);
+  edit(file);
+  plugin.local.writing.clear();
+  assert.equal(plugin.scheduler.trigger, current);
+  emit('modify', file);
+  assert.notEqual(plugin.scheduler.trigger, current);
+  await fire(10000);
+  assert.deepEqual(calls, ['list']);
+  plugin.saveOption('idleSeconds', 0);
+  edit(file);
+  assert.equal(timers.size, 0);
   plugin.unload();
 });
